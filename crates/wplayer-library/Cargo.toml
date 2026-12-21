@@ -1,0 +1,15 @@
+[package]
+name = "wplayer-library"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Local media library: scanning, tags, covers and SQLite persistence for WPlayer"
+
+[dependencies]
+wplayer-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rusqlite = { version = "0.44", features = ["bundled"] }
+lofty = "0.26"
+base64 = "0.22"

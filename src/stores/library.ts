@@ -1,0 +1,71 @@
+import { defineStore } from 'pinia'
+import { api, isTauri, pickFolders, type Track, type VideoItem, type AlbumSummary, type ArtistSummary, type Playlist, type MediaItem } from '@/api'
+
+export const useLibraryStore = defineStore('library', {
+  state: () => ({
+    tracks: [] as Track[],
+    videos: [] as VideoItem[],
+    albums: [] as AlbumSummary[],
+    artists: [] as ArtistSummary[],
+    playlists: [] as Playlist[],
+    folders: [] as string[],
+    scanning: false,
+    loaded: false,
+    neteaseAccount: null as null | { uid: number; nickname: string; avatarUrl: string; vipType: number },
+    biliNav: null as null | { loggedIn: boolean; uname: string; mid: number; face: string; level: number },
+    likedIds: [] as number[],
+  }),
+  getters: {
+    hasLocal(state): boolean { return state.tracks.length > 0 || state.videos.length > 0 },
+  },
+  actions: {
+    async init() {
+      try {
+        if (isTauri()) {
+          const info = await api.appInfo()
+          const f = (info.prefs as { folders?: string[] }).folders
+          if (Array.isArray(f)) this.folders = f
+        } else { const raw = localStorage.getItem('wplayer.folders'); if (raw) this.folders = JSON.parse(raw) }
+        await this.refresh()
+        if (isTauri() && this.folders.length && this.tracks.length === 0 && this.videos.length === 0) { await this.scan() }
+      } catch { /* browser preview */ }
+      this.loaded = true
+      if (isTauri()) {
+        void this.refreshNeteaseAccount(); void this.refreshBiliNav()
+      }
+    },
+    async refresh() {
+      if (!isTauri()) { this.tracks = []; this.videos = []; return }
+      const [t, v, a, ar, pl] = await Promise.allSettled([api.tracks(), api.videos(), api.albums(), api.artists(), api.playlists()])
+      if (t.status === 'fulfilled') this.tracks = t.value
+      if (v.status === 'fulfilled') this.videos = v.value
+      if (a.status === 'fulfilled') this.albums = a.value
+      if (ar.status === 'fulfilled') this.artists = ar.value
+      if (pl.status === 'fulfilled') this.playlists = pl.value
+    },
+    async addFolders() {
+      const picked = await pickFolders()
+      if (!picked.length) return null
+      this.folders = Array.from(new Set([...this.folders, ...picked]))
+      localStorage.setItem('wplayer.folders', JSON.stringify(this.folders))
+      try { const info = await api.appInfo(); await api.savePrefs({ ...info.prefs, folders: this.folders }) } catch { /* ignore */ }
+      return this.scan()
+    },
+    async scan() {
+      if (!isTauri()) return null
+      this.scanning = true
+      try { const rep = await api.scanConfigured(); await this.refresh(); return rep } finally { this.scanning = false }
+    },
+    async refreshNeteaseAccount() {
+      try { this.neteaseAccount = await api.neAccount(); if (this.neteaseAccount) await this.refreshLikes() } catch { /* ignore */ }
+    },
+    async refreshLikes() { if (!this.neteaseAccount) return; try { this.likedIds = await api.neLikelist(this.neteaseAccount.uid) } catch { /* ignore */ } },
+    async refreshBiliNav() { try { this.biliNav = await api.biliNav() } catch { this.biliNav = null } },
+    trackToItem(t: Track): MediaItem {
+      return { id: t.id, source: 'local', kind: 'audio', title: t.title, subtitle: t.artist, artists: [{ name: t.artist }], album: t.album || null, coverUrl: t.cover ?? null, durationMs: t.durationMs, badges: [t.format, ...(t.bitDepth >= 24 ? ['Hi-Res'] : [])].filter(Boolean), nativeId: t.id, localPath: t.filePath, webUrl: null }
+    },
+    videoToItem(v: VideoItem): MediaItem {
+      return { id: v.id, source: 'local', kind: 'video', title: v.title, subtitle: v.format + ' 本地视频', artists: [], album: null, coverUrl: null, durationMs: v.durationMs, badges: ['本地视频', v.format], nativeId: v.id, localPath: v.filePath, webUrl: null }
+    },
+  },
+})

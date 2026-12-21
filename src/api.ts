@@ -1,0 +1,147 @@
+// Typed bridge to the Rust host. In a plain browser (vite dev without Tauri)
+// every call rejects with a descriptive error so the UI can fall back gracefully.
+
+export interface Artist { name: string; id?: string }
+export interface MediaItem {
+  id: string; source: 'local' | 'netease' | 'bilibili'; kind: 'audio' | 'video';
+  title: string; subtitle: string; artists?: Artist[]; album?: string | null;
+  coverUrl?: string | null; durationMs: number; badges: string[];
+  nativeId?: string | null; cid?: number | null; webUrl?: string | null; localPath?: string | null;
+}
+export interface Track {
+  id: string; title: string; artist: string; album: string; albumArtist: string; genre: string;
+  year?: number | null; trackNo?: number | null; durationMs: number; format: string;
+  sampleRate: number; bitrate: number; bitDepth: number; filePath: string; fileSize: number;
+  cover?: string | null; addedAt: number; playCount: number; lastPlayedAt?: number | null;
+}
+export interface VideoItem { id: string; title: string; filePath: string; fileSize: number; durationMs: number; format: string; addedAt: number; playCount: number; lastPlayedAt?: number | null }
+export interface AlbumSummary { name: string; artist: string; cover?: string | null; year?: number | null; trackCount: number; durationMs: number }
+export interface ArtistSummary { name: string; trackCount: number; albumCount: number; cover?: string | null }
+export interface Playlist { id: string; name: string; description: string; cover?: string | null; createdAt: number; updatedAt: number; trackCount: number }
+export interface PlayEntry { trackId: string; title: string; itemJson: string; addedAt: number; position: number }
+export interface ScanReport { audioAdded: number; videoAdded: number; removed: number; skipped: number }
+export interface AudioStatus { state: 'idle' | 'loading' | 'playing' | 'paused' | 'stopped' | 'ended' | 'error'; positionMs: number; durationMs: number; volume: number; trackId?: string | null }
+export interface LyricWord { startMs: number; endMs: number; text: string }
+export interface LyricLine { startMs: number; endMs?: number | null; text: string; translation?: string | null; romanization?: string | null; words: LyricWord[] }
+export interface Lyrics { synced: boolean; lines: LyricLine[]; raw?: string | null; provider?: string | null; instrumental: boolean }
+export interface ResolvedAudio { item: MediaItem; url: string; headers: [string, string][]; quality: string; trial: boolean; restricted: boolean; reason?: string | null }
+export interface NeteaseAccount { uid: number; nickname: string; avatarUrl: string; vipType: number }
+export interface PlaylistInfo { id: number; name: string; coverUrl: string; description: string; trackCount: number; playCount: number; creator: string; updateFrequency: string }
+export interface NeComment { id: string; user: string; avatar: string; content: string; likedCount: number; timeMs: number; repliedUser?: string | null }
+export interface CloudSong { item: MediaItem; songId: number; fileName: string; fileSize: number }
+export interface BiliNav { loggedIn: boolean; uname: string; mid: number; face: string; level: number }
+export interface StreamInfo { url: string; backupUrls: string[]; codecs: string; codecid: number; mimeType: string; width: number; height: number; bandwidth: number; id: number; frameRate: string }
+export interface PlayInfo { quality: number; acceptQuality: number[]; acceptDesc: string[]; videos: StreamInfo[]; audios: StreamInfo[]; progressive: StreamInfo[] }
+export interface Danmaku { timeMs: number; mode: number; color: number; fontSize: number; text: string }
+export interface SubtitleInfo { lan: string; lanDoc: string; url: string }
+export interface VideoDetail { item: MediaItem; aid: number; desc: string; pages: { cid: number; page: number; title: string; durationMs: number }[] }
+export interface QrSession { key: string; url: string }
+export interface QrStatus { code: number; message: string; loggedIn: boolean; account?: NeteaseAccount | null }
+export interface BiliQr { url: string; key: string }
+export interface BiliQrPoll { code: number; message: string; loggedIn: boolean }
+export interface AppInfo { version: string; dataDir: string; platform: string; arch: string; prefs: Record<string, unknown> }
+
+export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
+
+async function core(): Promise<typeof import('@tauri-apps/api/core')> { return import('@tauri-apps/api/core') }
+
+async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T> {
+  if (!isTauri()) throw new Error('WPlayer 桌面端未连接（当前为浏览器预览模式）')
+  const { invoke: inv } = await core()
+  try { return await inv<T>(cmd, args) } catch (e) { throw new Error(typeof e === 'string' ? e : (e as Error)?.message ?? String(e)) }
+}
+
+export const api = {
+  ping: () => invoke<string>('ping'),
+  appInfo: () => invoke<AppInfo>('app_info'),
+  savePrefs: (prefs: Record<string, unknown>) => invoke<void>('save_prefs', { prefs }),
+  openExternal: (url: string) => invoke<void>('open_external', { url }),
+  fetchCover: (url: string, referer?: string) => invoke<string>('fetch_cover', { url, referer }),
+  proxyUrl: (url: string, referer?: string) => invoke<string>('proxy_url', { url, referer }),
+
+  // local
+  tracks: () => invoke<Track[]>('library_tracks'),
+  videos: () => invoke<VideoItem[]>('library_videos'),
+  albums: () => invoke<AlbumSummary[]>('library_albums'),
+  artists: () => invoke<ArtistSummary[]>('library_artists'),
+  scan: (folders: string[]) => invoke<ScanReport>('library_scan', { folders }),
+  scanConfigured: () => invoke<ScanReport>('library_scan_configured'),
+  markPlayed: (id: string, kind: 'audio' | 'video') => invoke<void>('library_mark_played', { id, kind }),
+  setVideoDuration: (id: string, durationMs: number) => invoke<void>('library_set_video_duration', { id, durationMs }),
+
+  // playlists
+  playlists: () => invoke<Playlist[]>('playlists'),
+  playlistCreate: (name: string) => invoke<Playlist>('playlist_create', { name }),
+  playlistDelete: (id: string) => invoke<void>('playlist_delete', { id }),
+  playlistItems: (id: string) => invoke<PlayEntry[]>('playlist_items', { id }),
+  playlistAdd: (id: string, item: MediaItem) => invoke<void>('playlist_add', { id, item }),
+  playlistRemove: (id: string, position: number) => invoke<void>('playlist_remove', { id, position }),
+
+  // audio engine
+  audioLoad: (path: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number) => invoke<void>('audio_load', { path, trackId, autoplay, startMs, durationMs }),
+  audioLoadUrl: (url: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number, ext = 'mp3') => invoke<string>('audio_load_url', { url, trackId, autoplay, startMs, durationMs, ext }),
+  audioPlay: () => invoke<void>('audio_play'),
+  audioPause: () => invoke<void>('audio_pause'),
+  audioToggle: () => invoke<void>('audio_toggle'),
+  audioStop: () => invoke<void>('audio_stop'),
+  audioSeek: (ms: number) => invoke<void>('audio_seek', { ms }),
+  audioSetVolume: (volume: number) => invoke<void>('audio_set_volume', { volume }),
+  audioStatus: () => invoke<AudioStatus>('audio_status'),
+  audioSpectrum: () => invoke<number[]>('audio_spectrum'),
+
+  // netease
+  neSearch: (keywords: string, limit = 30, offset = 0) => invoke<MediaItem[]>('ne_search', { keywords, limit, offset }),
+  neHotSearch: () => invoke<string[]>('ne_hot_search'),
+  neSongUrl: (id: number, quality = 'exhigh') => invoke<ResolvedAudio>('ne_song_url', { id, quality }),
+  neLyric: (id: number) => invoke<Lyrics>('ne_lyric', { id }),
+  neToplist: () => invoke<PlaylistInfo[]>('ne_toplist'),
+  nePlaylist: (id: number) => invoke<[PlaylistInfo, MediaItem[]]>('ne_playlist', { id }),
+  neRecommended: () => invoke<PlaylistInfo[]>('ne_recommended'),
+  neRecommendSongs: () => invoke<MediaItem[]>('ne_recommend_songs'),
+  neAccount: () => invoke<NeteaseAccount | null>('ne_account'),
+  neQrKey: () => invoke<QrSession>('ne_qr_key'),
+  neQrCheck: (key: string) => invoke<QrStatus>('ne_qr_check', { key }),
+  neLoginPhone: (phone: string, password: string, countrycode = '86') => invoke<NeteaseAccount>('ne_login_phone', { phone, password, countrycode }),
+  neLogout: () => invoke<void>('ne_logout'),
+  neLike: (id: number, like: boolean) => invoke<void>('ne_like', { id, like }),
+  neLikelist: (uid: number) => invoke<number[]>('ne_likelist', { uid }),
+  neComments: (id: number, limit = 30, offset = 0) => invoke<NeComment[]>('ne_comments', { id, limit, offset }),
+  neCloudDrive: (limit = 50, offset = 0) => invoke<CloudSong[]>('ne_cloud_drive', { limit, offset }),
+  neUserPlaylists: (uid: number, limit = 50, offset = 0) => invoke<PlaylistInfo[]>('ne_user_playlists', { uid, limit, offset }),
+
+  // bilibili
+  biliPopular: (limit = 24) => invoke<MediaItem[]>('bili_popular', { limit }),
+  biliRanking: (limit = 24) => invoke<MediaItem[]>('bili_ranking', { limit }),
+  biliSearch: (keyword: string, limit = 24, page = 1) => invoke<MediaItem[]>('bili_search', { keyword, limit, page }),
+  biliView: (bvid: string) => invoke<VideoDetail>('bili_view', { bvid }),
+  biliPlayurl: (bvid: string, cid: number, qn = 80, progressive = false) => invoke<PlayInfo>('bili_playurl', { bvid, cid, qn, progressive }),
+  biliDanmaku: (cid: number, durationMs = 0) => invoke<Danmaku[]>('bili_danmaku', { cid, durationMs }),
+  biliSubtitles: (bvid: string, cid: number, aid: number) => invoke<SubtitleInfo[]>('bili_subtitles', { bvid, cid, aid }),
+  biliSubtitle: (url: string) => invoke<Lyrics>('bili_subtitle', { url }),
+  biliNav: () => invoke<BiliNav>('bili_nav'),
+  biliQrGenerate: () => invoke<BiliQr>('bili_qr_generate'),
+  biliQrPoll: (key: string) => invoke<BiliQrPoll>('bili_qr_poll', { key }),
+  biliLogout: () => invoke<void>('bili_logout'),
+}
+
+export async function listen<T>(event: string, handler: (payload: T) => void): Promise<() => void> {
+  if (!isTauri()) return () => {}
+  const { listen: l } = await import('@tauri-apps/api/event')
+  return l<T>(event, (e) => handler(e.payload))
+}
+
+export async function pickFolders(): Promise<string[]> {
+  if (!isTauri()) return []
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const r = await open({ directory: true, multiple: true, title: '选择音乐 / 视频文件夹' })
+  if (!r) return []
+  return Array.isArray(r) ? r : [r]
+}
+
+export async function pickFiles(exts: string[]): Promise<string[]> {
+  if (!isTauri()) return []
+  const { open } = await import('@tauri-apps/plugin-dialog')
+  const r = await open({ multiple: true, title: '选择文件', filters: [{ name: '媒体文件', extensions: exts }] })
+  if (!r) return []
+  return Array.isArray(r) ? r : [r]
+}

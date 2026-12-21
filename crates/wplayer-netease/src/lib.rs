@@ -1,0 +1,471 @@
+//! NetEase Cloud Music provider for WPlayer.
+//!
+//! Transport is the crates.io ncm-api-rs SDK (weapi/eapi + reqwest client).
+//! Responses are normalised into provider-neutral wplayer_core types, and LRC /
+//! YRC lyrics are parsed here. A session cookie can be persisted to a caller
+//! supplied path (the desktop host stores it in the OS credential vault).
+
+pub mod transport;
+
+use std::sync::{Arc, Mutex};
+
+use ncm_api_rs::{create_client, ApiClient, ApiResponse, Query};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use wplayer_core::lyrics::{parse_lrc, LyricLine, LyricWord, Lyrics};
+use wplayer_core::{format_duration, Artist, MediaItem, MediaKind, ResolvedAudio, Result, Source, WPlayerError};
+
+fn net_err(e: impl std::fmt::Display) -> WPlayerError { WPlayerError::Network(e.to_string()) }
+fn prov_err(msg: impl Into<String>) -> WPlayerError { WPlayerError::Provider(msg.into()) }
+
+/// Standard quality levels accepted by the NetEase v1 url endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Quality { Standard, Higher, Exhigh, Lossless, Hires }
+impl Quality {
+    pub fn as_str(self) -> &'static str {
+        match self { Quality::Standard => "standard", Quality::Higher => "higher", Quality::Exhigh => "exhigh", Quality::Lossless => "lossless", Quality::Hires => "hires" }
+    }
+    pub fn from_str_loose(s: &str) -> Self {
+        match s.to_ascii_lowercase().as_str() { "standard" => Self::Standard, "higher" => Self::Higher, "lossless" => Self::Lossless, "hires" => Self::Hires, _ => Self::Exhigh }
+    }
+    pub fn bitrate(self) -> u32 { match self { Self::Standard => 128000, Self::Higher => 192000, Self::Exhigh => 320000, Self::Lossless | Self::Hires => 999000 } }
+}
+
+/// Logged-in account summary.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Account { pub uid: i64, pub nickname: String, pub avatar_url: String, pub vip_type: i32 }
+
+/// A NetEase playlist / chart card.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PlaylistInfo {
+    pub id: i64, pub name: String, pub cover_url: String, pub description: String,
+    pub track_count: u32, pub play_count: u64, pub creator: String, pub update_frequency: String,
+}
+impl PlaylistInfo {
+    pub fn to_media_item(&self) -> MediaItem {
+        MediaItem { id: format!("ne:pl:{}", self.id), source: Source::Netease, kind: MediaKind::Audio, title: self.name.clone(), subtitle: self.creator.clone(),
+            artists: vec![], album: None, cover_url: Some(self.cover_url.clone()), duration_ms: 0, badges: vec![format!("{} 首", self.track_count)], native_id: Some(self.id.to_string()), cid: None, web_url: Some(format!("https://music.163.com/#/playlist?id={}", self.id)), local_path: None }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Comment { pub id: String, pub user: String, pub avatar: String, pub content: String, pub liked_count: u32, pub time_ms: i64, pub replied_user: Option<String> }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CloudSong { pub item: MediaItem, pub song_id: i64, pub file_name: String, pub file_size: u64 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrSession { pub key: String, pub url: String }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QrStatus { pub code: i32, pub message: String, pub logged_in: bool, pub account: Option<Account> }
+
+/// NetEase client holding an optional session cookie.
+#[derive(Clone)]
+pub struct NeteaseClient {
+    inner: Arc<Mutex<NeteaseInner>>,
+}
+struct NeteaseInner { client: ApiClient, cookie: Option<String>, cookie_path: Option<String>, http: reqwest::Client }
+
+impl NeteaseClient {
+    pub fn new(cookie: Option<String>) -> Self {
+        Self { inner: Arc::new(Mutex::new(NeteaseInner { client: create_client(cookie.clone()), cookie, cookie_path: None, http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().expect("http client") })) }
+    }
+    /// Create a client that persists refreshed cookies to a file (one "k=v; ..." string).
+    pub fn with_cookie_store(cookie: Option<String>, path: impl Into<String>) -> Self {
+        let c = Self::new(cookie);
+        c.inner.lock().unwrap().cookie_path = Some(path.into());
+        c
+    }
+    pub fn cookie(&self) -> Option<String> { self.inner.lock().unwrap().cookie.clone() }
+    pub fn set_cookie(&self, cookie: Option<String>) { let mut g = self.inner.lock().unwrap(); g.client = create_client(cookie.clone()); g.cookie = cookie; }
+    fn client(&self) -> ApiClient { self.inner.lock().unwrap().client.clone() }
+    fn absorb(&self, resp: &ApiResponse) {
+        if resp.cookie.is_empty() { return; }
+        let mut g = self.inner.lock().unwrap();
+        let mut parts: Vec<(String, String)> = g.cookie.as_deref().unwrap_or("").split(';').filter_map(|kv| { let (k, v) = kv.trim().split_once('=')?; Some((k.to_string(), v.to_string())) }).collect();
+        for kv in &resp.cookie {
+            let c = kv.split(';').next().unwrap_or(kv).trim();
+            if let Some((k, v)) = c.split_once('=') { if let Some(p) = parts.iter_mut().find(|(pk, _)| pk == k) { p.1 = v.to_string(); } else { parts.push((k.to_string(), v.to_string())); } }
+        }
+        let merged = parts.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
+        g.client = create_client(Some(merged.clone()));
+        g.cookie = Some(merged.clone());
+        if let Some(path) = g.cookie_path.clone() { let _ = std::fs::write(path, merged); }
+    }
+    async fn call(&self, path: &str, data: Value) -> Result<Value> {
+        self.call_with(path, data, "weapi").await
+    }
+    async fn call_with(&self, path: &str, data: Value, crypto: &str) -> Result<Value> {
+        let q = Query::new().param("uri", path).param("data", &data.to_string()).param("crypto", crypto);
+        let resp = self.client().api(&q).await.map_err(net_err)?;
+        self.absorb(&resp);
+        Ok(resp.body)
+    }
+
+    // ── Login ─────────────────────────────────────────────────────────
+    /// Request a QR login key; render url as a QR code in the UI.
+    pub async fn qr_key(&self) -> Result<QrSession> {
+        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let resp = self.client().login_qr_key(&q).await.map_err(net_err)?;
+        let key = resp.body.get("unikey").and_then(Value::as_str).ok_or_else(|| prov_err("missing unikey"))?.to_string();
+        Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key })
+    }
+    /// Poll QR login state: 800 expired, 801 waiting, 802 scanned, 803 success.
+    pub async fn qr_check(&self, key: &str) -> Result<QrStatus> {
+        let q = Query::new().param("key", key).param("timestamp", &now_ms().to_string());
+        let resp = self.client().login_qr_check(&q).await.map_err(net_err)?;
+        let code = resp.body.get("code").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let message = resp.body.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+        if code == 803 {
+            if let Some(cookie) = resp.body.get("cookie").and_then(Value::as_str) {
+                let mut g = self.inner.lock().unwrap();
+                let mut merged = cookie.to_string();
+                if let Some(old) = &g.cookie { for part in old.split(';') { let k = part.trim().split('=').next().unwrap_or(""); if !k.is_empty() && !merged.contains(&format!("{k}=")) { merged.push_str("; "); merged.push_str(part.trim()); } } }
+                g.client = create_client(Some(merged.clone())); g.cookie = Some(merged.clone());
+                if let Some(path) = g.cookie_path.clone() { let _ = std::fs::write(path, merged); }
+            }
+            let account = self.account().await.ok();
+            return Ok(QrStatus { code, message, logged_in: true, account });
+        }
+        Ok(QrStatus { code, message, logged_in: false, account: None })
+    }
+    /// Log in with phone + password. Uses the kaoyan-derived weapi transport because
+    /// the SDK eapi path is frequently risk-controlled (-460).
+    pub async fn login_cellphone(&self, phone: &str, password: &str, countrycode: &str) -> Result<Account> {
+        let mut hasher = md5::Md5::new();
+        use md5::Digest;
+        hasher.update(password.as_bytes());
+        let md5_password = format!("{:x}", hasher.finalize());
+        let data = serde_json::json!({"type": "1", "https": "true", "phone": phone, "countrycode": countrycode, "remember": "true", "password": md5_password});
+        let body = self.fallback("/w/login/cellphone", data, false).await?;
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
+        if code != 200 { return Err(WPlayerError::AuthRequired(body.get("message").and_then(Value::as_str).unwrap_or("login failed").to_string())); }
+        // The login response carries the session cookie inside body.cookie.
+        if let Some(cookie) = body.get("cookie").and_then(Value::as_str) {
+            let mut g = self.inner.lock().unwrap();
+            g.client = create_client(Some(cookie.to_string())); g.cookie = Some(cookie.to_string());
+            if let Some(path) = g.cookie_path.clone() { let _ = std::fs::write(path, cookie); }
+        }
+        self.account().await
+    }
+    /// Current logged-in account (profile + VIP type).
+    pub async fn account(&self) -> Result<Account> {
+        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let resp = self.client().user_account(&q).await.map_err(net_err)?;
+        self.absorb(&resp);
+        let body = &resp.body;
+        let profile = body.get("profile").or_else(|| body.get("data").and_then(|d| d.get("profile"))).ok_or_else(|| WPlayerError::AuthRequired("not logged in".into()))?;
+        Ok(Account { uid: profile.get("userId").and_then(Value::as_i64).unwrap_or(0), nickname: profile.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+            avatar_url: profile.get("avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(), vip_type: body.get("account").and_then(|a| a.get("vipType")).and_then(Value::as_i64).unwrap_or(0) as i32 })
+    }
+    pub async fn logout(&self) -> Result<()> { let _ = self.call("/logout", serde_json::json!({})).await; self.set_cookie(None); if let Some(path) = self.inner.lock().unwrap().cookie_path.clone() { let _ = std::fs::remove_file(path); } Ok(()) }
+
+    // ── Discovery ─────────────────────────────────────────────────────
+    /// Song search via cloudsearch, with fallback to older endpoints.
+    pub async fn search_songs(&self, keywords: &str, limit: u32, offset: u32) -> Result<Vec<MediaItem>> {
+        let q = Query::new().param("keywords", keywords).param("type", "1").param("limit", &limit.to_string()).param("offset", &offset.to_string());
+        let resp = self.client().cloudsearch(&q).await.map_err(net_err)?;
+        let mut songs = extract_songs(&resp.body);
+        if songs.is_empty() {
+            let data = serde_json::json!({"s": keywords, "type": 1, "limit": limit, "offset": offset, "total": true});
+            let body = self.call("/cloudsearch/get/web", data.clone()).await.unwrap_or(Value::Null);
+            songs = extract_songs(&body);
+            if songs.is_empty() { let body2 = self.call("/search/get/web", data).await.unwrap_or(Value::Null); songs = extract_songs(&body2); }
+        }
+        Ok(songs)
+    }
+    pub async fn hot_search(&self) -> Result<Vec<String>> {
+        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let resp = self.client().search_hot(&q).await.map_err(net_err)?;
+        let arr = resp.body.pointer("/result/hots").or_else(|| resp.body.get("data")).and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(arr.iter().filter_map(|v| v.get("first").and_then(Value::as_str).or_else(|| v.get("searchWord").and_then(Value::as_str)).map(str::to_string)).collect())
+    }
+    pub async fn song_detail(&self, ids: &[i64]) -> Result<Vec<MediaItem>> {
+        let joined = ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+        let q = Query::new().param("ids", &joined).param("timestamp", &now_ms().to_string());
+        let resp = self.client().song_detail(&q).await.map_err(net_err)?;
+        Ok(resp.body.get("songs").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(song_to_item).collect())
+    }
+    pub async fn user_playlists(&self, uid: i64, limit: u32, offset: u32) -> Result<Vec<PlaylistInfo>> {
+        let q = Query::new().param("uid", &uid.to_string()).param("limit", &limit.to_string()).param("offset", &offset.to_string()).param("timestamp", &now_ms().to_string());
+        let resp = self.client().user_playlist(&q).await.map_err(net_err)?;
+        Ok(resp.body.get("playlist").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
+    }
+    pub async fn playlist_detail(&self, id: i64) -> Result<(PlaylistInfo, Vec<MediaItem>)> {
+        let q = Query::new().param("id", &id.to_string()).param("s", "8");
+        let resp = self.client().playlist_detail(&q).await.map_err(net_err)?;
+        let pl = resp.body.get("playlist").ok_or_else(|| prov_err("missing playlist"))?;
+        let info = playlist_to_info(pl);
+        let tracks = pl.get("tracks").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(song_to_item).collect();
+        Ok((info, tracks))
+    }
+    pub async fn toplist(&self) -> Result<Vec<PlaylistInfo>> {
+        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let resp = self.client().toplist(&q).await.map_err(net_err)?;
+        Ok(resp.body.get("list").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
+    }
+    /// Recommended playlists for the current (or anonymous) session.
+    pub async fn recommended_playlists(&self) -> Result<Vec<PlaylistInfo>> {
+        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let resp = self.client().recommend_resource(&q).await.map_err(net_err)?;
+        let arr = resp.body.get("recommend").and_then(Value::as_array).cloned().unwrap_or_default();
+        if !arr.is_empty() { return Ok(arr.iter().map(playlist_to_info).collect()); }
+        let q2 = Query::new().param("limit", "12").param("timestamp", &now_ms().to_string());
+        let resp2 = self.client().personalized(&q2).await.map_err(net_err)?;
+        Ok(resp2.body.get("result").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
+    }
+    /// Daily recommended songs (requires login).
+    pub async fn recommend_songs(&self) -> Result<Vec<MediaItem>> {
+        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let resp = self.client().recommend_songs(&q).await.map_err(net_err)?;
+        Ok(extract_songs(&resp.body))
+    }
+
+    // ── Playback ──────────────────────────────────────────────────────
+    /// Resolve a playable URL for one song.
+    /// Chain: SDK v1 (eapi) → kaoyan-derived weapi v1 → SDK legacy → weapi legacy.
+    pub async fn song_url(&self, id: i64, quality: Quality) -> Result<ResolvedAudio> {
+        let item = self.song_detail(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))?;
+        let data_v1 = serde_json::json!({"ids": format!("[{id}]"), "level": quality.as_str(), "encodeType": "flac"});
+        // 1) SDK eapi v1
+        let q = Query::new().param("id", &id.to_string()).param("level", quality.as_str());
+        if let Ok(resp) = self.client().song_url_v1(&q).await { if let Some(a) = parse_url_response(&resp.body, item.clone(), quality) { return Ok(a); } }
+        // 2) kaoyan-derived weapi v1 (eapi may be risk-controlled)
+        if let Ok(body) = self.fallback("/song/enhance/player/url/v1", data_v1, false).await { if let Some(a) = parse_url_response(&body, item.clone(), quality) { return Ok(a); } }
+        // 3) SDK legacy enhance
+        let q2 = Query::new().param("id", &id.to_string()).param("br", &quality.bitrate().to_string());
+        if let Ok(resp2) = self.client().song_url(&q2).await { if let Some(mut a) = parse_url_response(&resp2.body, item.clone(), quality) { a.quality = format!("{} · legacy", a.quality); return Ok(a); } }
+        // 4) weapi legacy
+        let data_legacy = serde_json::json!({"ids": format!("[{id}]"), "br": quality.bitrate()});
+        if let Ok(body) = self.fallback("/song/enhance/player/url", data_legacy, false).await { if let Some(mut a) = parse_url_response(&body, item.clone(), quality) { a.quality = format!("{} · legacy", a.quality); return Ok(a); } }
+        Err(WPlayerError::Unavailable(format!("歌曲《{}》当前账号/地区暂无可播放地址（可能为 VIP 或版权受限）", item.title)))
+    }
+
+    // ── Lyrics ────────────────────────────────────────────────────────
+    /// Fetch and parse LRC + translation + romanisation + YRC word timings.
+    pub async fn lyric(&self, id: i64) -> Result<Lyrics> {
+        let q = Query::new().param("id", &id.to_string()).param("timestamp", &now_ms().to_string());
+        let resp = self.client().lyric(&q).await.map_err(net_err)?;
+        Ok(parse_lyric_body(&resp.body))
+    }
+
+    // ── Account actions ───────────────────────────────────────────────
+    pub async fn like(&self, id: i64, like: bool) -> Result<()> {
+        let q = Query::new().param("id", &id.to_string()).param("like", if like { "true" } else { "false" }).param("timestamp", &now_ms().to_string());
+        let resp = self.client().like(&q).await.map_err(net_err)?;
+        if resp.body.get("code").and_then(Value::as_i64).unwrap_or(200) != 200 { return Err(WPlayerError::AuthRequired("like failed (login required)".into())); }
+        Ok(())
+    }
+    pub async fn likelist(&self, uid: i64) -> Result<Vec<i64>> {
+        let q = Query::new().param("uid", &uid.to_string()).param("timestamp", &now_ms().to_string());
+        let resp = self.client().likelist(&q).await.map_err(net_err)?;
+        Ok(resp.body.get("ids").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(Value::as_i64).collect())
+    }
+    pub async fn comments(&self, song_id: i64, limit: u32, offset: u32) -> Result<Vec<Comment>> {
+        let q = Query::new().param("id", &song_id.to_string()).param("limit", &limit.to_string()).param("offset", &offset.to_string());
+        let resp = self.client().comment_music(&q).await.map_err(net_err)?;
+        Ok(parse_comments(&resp.body))
+    }
+    /// Songs stored in the user's NetEase cloud drive.
+    pub async fn cloud_drive(&self, limit: u32, offset: u32) -> Result<Vec<CloudSong>> {
+        let q = Query::new().param("limit", &limit.to_string()).param("offset", &offset.to_string()).param("timestamp", &now_ms().to_string());
+        let resp = self.client().user_cloud(&q).await.map_err(net_err)?;
+        let arr = resp.body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(arr.iter().filter_map(|s| { let mut item = song_to_item(s)?; item.badges.push("云盘".into()); let id = item.native_id.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0); Some(CloudSong { item, song_id: id, file_name: s.get("fileName").and_then(Value::as_str).unwrap_or("").to_string(), file_size: s.get("fileSize").and_then(Value::as_u64).unwrap_or(0) }) }).collect())
+    }
+    /// EAPI transport probe (client encryption, mobile-style headers).
+    pub async fn call_eapi(&self, path: &str, data: Value) -> Result<Value> { self.call_with(path, data, "eapi").await }
+    /// Generic passthrough for endpoints not wrapped yet (returns raw JSON).
+    pub async fn raw(&self, path: &str, data: Value) -> Result<Value> { self.call(path, data).await }
+    /// Fallback transport (kaoyan-helper-next derived eapi/weapi).
+    pub async fn fallback(&self, path: &str, data: Value, eapi: bool) -> Result<Value> {
+        let (http, cookie) = { let g = self.inner.lock().unwrap(); (g.http.clone(), g.cookie.clone().unwrap_or_default()) };
+        let res = if eapi { transport::post_eapi(&http, path, data.clone(), &cookie).await } else { transport::post_weapi(&http, path, data.clone(), &cookie).await };
+        res.map_err(|e| WPlayerError::Network(e))
+    }
+}
+
+fn now_ms() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
+
+fn upgrade_cover(url: &str) -> Option<String> {
+    if url.is_empty() { return None; }
+    let u = if let Some(rest) = url.strip_prefix("http://") { format!("https://{rest}") } else { url.to_string() };
+    Some(format!("{u}?param=500y500"))
+}
+
+fn artists_of(v: &Value) -> Vec<Artist> {
+    v.get("ar").or_else(|| v.get("artists")).and_then(Value::as_array).map(|arr| arr.iter().map(|a| Artist { name: a.get("name").and_then(Value::as_str).unwrap_or("").to_string(), id: a.get("id").and_then(Value::as_i64).map(|i| i.to_string()) }).filter(|a| !a.name.is_empty()).collect()).unwrap_or_default()
+}
+
+/// Convert a raw NetEase song object into a MediaItem.
+pub fn song_to_item(s: &Value) -> Option<MediaItem> {
+    let id = s.get("id").and_then(Value::as_i64)?;
+    let title = s.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+    let artists = artists_of(s);
+    let subtitle = if artists.is_empty() { "未知歌手".to_string() } else { artists.iter().map(|a| a.name.clone()).collect::<Vec<_>>().join(" / ") };
+    let album_obj = s.get("al").or_else(|| s.get("album"));
+    let album = album_obj.and_then(|a| a.get("name")).and_then(Value::as_str).map(str::to_string);
+    let cover = album_obj.and_then(|a| a.get("picUrl")).and_then(Value::as_str).and_then(upgrade_cover);
+    let duration_ms = s.get("dt").or_else(|| s.get("duration")).and_then(Value::as_u64).unwrap_or(0);
+    let mut badges = Vec::new();
+    let fee = s.get("fee").and_then(Value::as_i64).unwrap_or(0);
+    if s.get("privilege").and_then(|p| p.get("maxbr")).and_then(Value::as_u64).map(|b| b >= 999000).unwrap_or(false) { badges.push("SQ".into()); }
+    if fee == 1 { badges.push("VIP".into()); }
+    if s.get("mv").and_then(Value::as_i64).unwrap_or(0) > 0 { badges.push("MV".into()); }
+    let _ = format_duration(duration_ms);
+    Some(MediaItem { id: format!("ne:{id}"), source: Source::Netease, kind: MediaKind::Audio, title, subtitle, artists, album, cover_url: cover, duration_ms, badges, native_id: Some(id.to_string()), cid: None, web_url: Some(format!("https://music.163.com/#/song?id={id}")), local_path: None })
+}
+
+fn extract_songs(body: &Value) -> Vec<MediaItem> {
+    let arr = body.pointer("/result/songs").or_else(|| body.get("songs")).or_else(|| body.pointer("/data/songs")).and_then(Value::as_array).cloned().unwrap_or_default();
+    arr.iter().filter_map(song_to_item).collect()
+}
+
+fn playlist_to_info(v: &Value) -> PlaylistInfo {
+    PlaylistInfo { id: v.get("id").and_then(Value::as_i64).unwrap_or(0), name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+        cover_url: upgrade_cover(v.get("coverImgUrl").and_then(Value::as_str).unwrap_or("")).unwrap_or_default(), description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+        track_count: v.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as u32, play_count: v.get("playCount").and_then(Value::as_u64).unwrap_or(0),
+        creator: v.get("creator").and_then(|c| c.get("nickname")).and_then(Value::as_str).unwrap_or("网易云音乐").to_string(),
+        update_frequency: v.get("updateFrequency").and_then(Value::as_str).unwrap_or("").to_string() }
+}
+
+fn parse_url_response(body: &Value, item: MediaItem, quality: Quality) -> Option<ResolvedAudio> {
+    let d = body.get("data").and_then(Value::as_array)?.first()?;
+    let url = d.get("url").and_then(Value::as_str).filter(|s| !s.is_empty())?.to_string();
+    let br = d.get("br").and_then(Value::as_u64).unwrap_or(0);
+    let code = d.get("code").and_then(Value::as_i64).unwrap_or(200);
+    let trial = d.get("freeTrialInfo").map(|v| !v.is_null()).unwrap_or(false);
+    let restricted = code != 200 || (trial && br == 0);
+    let quality_label = match br { b if b >= 999000 => "Hi-Res / 无损", b if b >= 320000 => "320kbps", b if b >= 192000 => "192kbps", b if b > 0 => "128kbps", _ => quality.as_str() }.to_string();
+    Some(ResolvedAudio { item, url, headers: vec![], quality: quality_label, trial, restricted, reason: if trial { Some("当前账号或地区仅可试听片段".into()) } else if restricted { Some(format!("接口返回 code={code}")) } else { None } })
+}
+
+// ── Lyric parsing ─────────────────────────────────────────────────────────
+
+/// Parse a YRC line set: lines like "[start,duration](wstart,wdur,0)word..."
+fn parse_yrc(text: &str) -> Vec<(u64, Option<u64>, String, Vec<LyricWord>)> {
+    let mut out = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if !line.starts_with('[') { continue; }
+        let Some(close) = line.find(']') else { continue; };
+        let header = &line[1..close];
+        let Some((s, d)) = header.split_once(',') else { continue; };
+        let (Ok(start), Ok(dur)) = (s.parse::<u64>(), d.parse::<u64>()) else { continue; };
+        let mut words: Vec<LyricWord> = Vec::new();
+        let mut plain = String::new();
+        let mut rest = &line[close + 1..];
+        while let Some(open) = rest.find('(') {
+            let prefix = &rest[..open];
+            if !prefix.is_empty() { plain.push_str(prefix); if let Some(w) = words.last_mut() { w.text.push_str(prefix); } }
+            let Some(end) = rest[open..].find(')') else { break; };
+            let meta = &rest[open + 1..open + end];
+            rest = &rest[open + end + 1..];
+            let next_tag = rest.find('(').unwrap_or(rest.len());
+            let word_text = &rest[..next_tag];
+            let parts: Vec<&str> = meta.split(',').collect();
+            if parts.len() >= 2 {
+                if let (Ok(ws), Ok(wd)) = (parts[0].parse::<u64>(), parts[1].parse::<u64>()) {
+                    if word_text.is_empty() && words.is_empty() { continue; }
+                    words.push(LyricWord { start_ms: ws, end_ms: ws + wd, text: word_text.to_string() });
+                    plain.push_str(word_text);
+                }
+            }
+            rest = &rest[next_tag..];
+        }
+        if !plain.trim().is_empty() { out.push((start, Some(start + dur), plain, words)); }
+    }
+    out
+}
+
+/// Parse the JSON body returned by /song/lyric into Lyrics.
+pub fn parse_lyric_body(body: &Value) -> Lyrics {
+    let lrc_raw = body.pointer("/lrc/lyric").and_then(Value::as_str).unwrap_or("");
+    let tl_raw = body.pointer("/tlyric/lyric").and_then(Value::as_str).unwrap_or("");
+    let roma_raw = body.pointer("/romalrc/lyric").and_then(Value::as_str).unwrap_or("");
+    let yrc_raw = body.pointer("/yrc/lyric").and_then(Value::as_str).unwrap_or("");
+    let mut lines: Vec<LyricLine> = Vec::new();
+    let instrumental = body.get("nolyric").and_then(Value::as_bool).unwrap_or(false) || body.get("pureMusic").and_then(Value::as_bool).unwrap_or(false);
+    if !yrc_raw.trim().is_empty() {
+        for (start, end, text, words) in parse_yrc(yrc_raw) { lines.push(LyricLine { start_ms: start, end_ms: end, text, translation: None, romanization: None, words }); }
+    } else if !lrc_raw.trim().is_empty() {
+        for (ts, text) in parse_lrc(lrc_raw) { lines.push(LyricLine { start_ms: ts, end_ms: None, text, translation: None, romanization: None, words: vec![] }); }
+    }
+    let attach = |lines: &mut Vec<LyricLine>, raw: &str, slot: fn(&mut LyricLine) -> &mut Option<String>| {
+        if raw.trim().is_empty() { return; }
+        let parsed = parse_lrc(raw);
+        for (ts, text) in parsed {
+            if let Some(l) = lines.iter_mut().find(|l| l.start_ms == ts) { let s = slot(l); if s.is_none() { *s = Some(text); } }
+            else if let Some(l) = lines.iter_mut().min_by_key(|l| l.start_ms.abs_diff(ts)) { if l.start_ms.abs_diff(ts) <= 30 { let s = slot(l); if s.is_none() { *s = Some(text); } } }
+        }
+    };
+    attach(&mut lines, tl_raw, |l| &mut l.translation);
+    attach(&mut lines, roma_raw, |l| &mut l.romanization);
+    if lines.is_empty() && !lrc_raw.trim().is_empty() {
+        return Lyrics { synced: false, lines: vec![], raw: Some(lrc_raw.to_string()), provider: Some("netease".into()), instrumental };
+    }
+    lines.sort_by_key(|l| l.start_ms);
+    for i in 0..lines.len() { if lines[i].end_ms.is_none() { lines[i].end_ms = lines.get(i + 1).map(|n| n.start_ms); } }
+    Lyrics { synced: lines.iter().any(|l| l.start_ms > 0), lines, raw: if lrc_raw.is_empty() { None } else { Some(lrc_raw.to_string()) }, provider: Some("netease".into()), instrumental }
+}
+
+fn parse_comments(body: &Value) -> Vec<Comment> {
+    let arr = body.get("comments").or_else(|| body.get("hotComments")).and_then(Value::as_array).cloned().unwrap_or_default();
+    arr.iter().map(|c| Comment {
+        id: c.get("commentId").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+        user: c.pointer("/user/nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+        avatar: c.pointer("/user/avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(),
+        content: c.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+        liked_count: c.get("likedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+        time_ms: c.get("time").and_then(Value::as_i64).unwrap_or(0),
+        replied_user: c.pointer("/beReplied/0/user/nickname").and_then(Value::as_str).map(str::to_string),
+    }).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_yrc_with_translation_and_romanization() {
+        let body = json!({
+            "lrc": {"lyric": "[00:01.00]Hello world\n[00:05.00]Second line"},
+            "tlyric": {"lyric": "[00:01.00]你好世界\n[00:05.00]第二行"},
+            "romalrc": {"lyric": "[00:01.00]Ha lou"},
+            "yrc": {"lyric": "[1000,3000](1000,600,0)Hello (1600,900,0)world\n[5000,2500](5000,500,0)Second (5500,1000,0)line"}
+        });
+        let lyr = parse_lyric_body(&body);
+        assert!(lyr.synced);
+        assert_eq!(lyr.lines.len(), 2);
+        assert_eq!(lyr.lines[0].text, "Hello world");
+        assert_eq!(lyr.lines[0].translation.as_deref(), Some("你好世界"));
+        assert_eq!(lyr.lines[0].romanization.as_deref(), Some("Ha lou"));
+        assert_eq!(lyr.lines[0].words.len(), 2);
+        assert_eq!(lyr.lines[0].words[0], LyricWord { start_ms: 1000, end_ms: 1600, text: "Hello ".into() });
+        assert_eq!(lyr.lines[0].words[1].end_ms, 2500);
+        assert_eq!(lyr.lines[1].end_ms, Some(7500));
+    }
+
+    #[test]
+    fn normalises_song_and_lyric_fallback() {
+        let s = json!({"id": 186016, "name": "晴天", "ar": [{"id": 6452, "name": "周杰伦"}], "al": {"name": "叶惠美", "picUrl": "http://p1.music.126.net/a.jpg"}, "dt": 269000, "fee": 1, "mv": 100});
+        let item = song_to_item(&s).unwrap();
+        assert_eq!(item.id, "ne:186016");
+        assert_eq!(item.source, Source::Netease);
+        assert_eq!(item.subtitle, "周杰伦");
+        assert_eq!(item.cover_url.as_deref(), Some("https://p1.music.126.net/a.jpg?param=500y500"));
+        assert!(item.badges.contains(&"VIP".to_string()));
+        let lyr = parse_lyric_body(&json!({"lrc": {"lyric": "[00:02.00]line"}}));
+        assert_eq!(lyr.lines[0].start_ms, 2000);
+        assert!(lyr.lines[0].words.is_empty());
+    }
+}

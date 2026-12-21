@@ -1,0 +1,188 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import QRCode from 'qrcode'
+import { X, Cloud, Tv, RefreshCw, Smartphone, ShieldCheck, LoaderCircle, CheckCircle2, LogOut } from 'lucide-vue-next'
+import { api } from '@/api'
+import { useLibraryStore } from '@/stores/library'
+import { usePlayerStore } from '@/stores/player'
+
+const props = defineProps<{ initialProvider: 'netease' | 'bilibili' }>()
+const emit = defineEmits<{ close: [] }>()
+const library = useLibraryStore()
+const player = usePlayerStore()
+const provider = ref(props.initialProvider)
+const qrDataUrl = ref('')
+const qrKey = ref('')
+const statusText = ref('正在生成登录二维码…')
+const qrState = ref<'loading' | 'waiting' | 'scanned' | 'success' | 'expired' | 'error'>('loading')
+const phone = ref('')
+const password = ref('')
+const busy = ref(false)
+const errorMsg = ref('')
+const mode = ref<'qr' | 'phone'>('qr')
+let pollTimer = 0
+
+async function startQr() {
+  stopPoll()
+  qrState.value = 'loading'; qrDataUrl.value = ''; qrKey.value = ''; errorMsg.value = ''
+  try {
+    if (provider.value === 'netease') {
+      const s = await api.neQrKey(); qrKey.value = s.key
+      qrDataUrl.value = await QRCode.toDataURL(s.url, { width: 420, margin: 1, color: { dark: '#05070f', light: '#ffffff' }, errorCorrectionLevel: 'M' })
+      statusText.value = '请使用网易云音乐 App 扫码登录'; qrState.value = 'waiting'
+      pollTimer = window.setInterval(pollNetease, 2200)
+    } else {
+      const s = await api.biliQrGenerate(); qrKey.value = s.key
+      qrDataUrl.value = await QRCode.toDataURL(s.url, { width: 420, margin: 1, color: { dark: '#05070f', light: '#ffffff' }, errorCorrectionLevel: 'M' })
+      statusText.value = '请使用哔哩哔哩 App 扫码登录'; qrState.value = 'waiting'
+      pollTimer = window.setInterval(pollBili, 2400)
+    }
+  } catch (e) { qrState.value = 'error'; errorMsg.value = (e as Error).message || '二维码生成失败'; statusText.value = '二维码生成失败' }
+}
+async function pollNetease() {
+  if (!qrKey.value || qrState.value === 'success') return
+  try {
+    const r = await api.neQrCheck(qrKey.value)
+    if (r.code === 800) { qrState.value = 'expired'; statusText.value = '二维码已过期，请刷新'; stopPoll() }
+    else if (r.code === 801) { statusText.value = '等待扫码…' }
+    else if (r.code === 802) { qrState.value = 'scanned'; statusText.value = '已扫码，请在手机上确认登录' }
+    else if (r.code === 803 || r.loggedIn) {
+      qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
+      await library.refreshNeteaseAccount()
+      player.toast(`已登录网易云音乐 · ${r.account?.nickname ?? ''}`, 'success')
+      window.setTimeout(() => emit('close'), 700)
+    }
+  } catch { /* transient poll failure, keep trying */ }
+}
+async function pollBili() {
+  if (!qrKey.value || qrState.value === 'success') return
+  try {
+    const r = await api.biliQrPoll(qrKey.value)
+    if (r.code === 86038) { qrState.value = 'expired'; statusText.value = '二维码已过期，请刷新'; stopPoll() }
+    else if (r.code === 86101) { statusText.value = '等待扫码…' }
+    else if (r.code === 86090) { qrState.value = 'scanned'; statusText.value = '已扫码，请在手机上确认登录' }
+    else if (r.code === 0 || r.loggedIn) {
+      qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
+      await library.refreshBiliNav()
+      player.toast(`已登录哔哩哔哩 · ${library.biliNav?.uname ?? ''}`, 'success')
+      window.setTimeout(() => emit('close'), 700)
+    }
+  } catch { /* keep trying */ }
+}
+async function phoneLogin() {
+  if (!phone.value.trim() || !password.value) { errorMsg.value = '请输入手机号与密码'; return }
+  busy.value = true; errorMsg.value = ''
+  try {
+    const acc = await api.neLoginPhone(phone.value.trim(), password.value)
+    qrState.value = 'success'; statusText.value = '登录成功'
+    await library.refreshNeteaseAccount()
+    player.toast(`已登录网易云音乐 · ${acc.nickname}`, 'success')
+    window.setTimeout(() => emit('close'), 600)
+  } catch (e) { errorMsg.value = (e as Error).message || '登录失败' } finally { busy.value = false }
+}
+function stopPoll() { if (pollTimer) { window.clearInterval(pollTimer); pollTimer = 0 } }
+watch(provider, () => { mode.value = 'qr'; void startQr() })
+onMounted(() => { void startQr() })
+onBeforeUnmount(stopPoll)
+async function logout() {
+  try { if (provider.value === 'netease') { await api.neLogout(); await library.refreshNeteaseAccount() } else { await api.biliLogout(); await library.refreshBiliNav() } player.toast('已退出登录', 'success'); emit('close') } catch (e) { errorMsg.value = (e as Error).message }
+}
+const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.neteaseAccount : !!library.biliNav?.loggedIn)
+</script>
+
+<template>
+  <Teleport to="body">
+    <div class="login-backdrop" @pointerdown.self="emit('close')">
+      <div class="login glass-strong fade-up">
+        <button class="icon-btn close-btn" @click="emit('close')"><X :size="18" /></button>
+        <div class="login-head">
+          <div class="eyebrow mono">ACCOUNT</div>
+          <h2>连接你的声源</h2>
+          <p class="muted">登录后可同步歌单、喜欢、评论与个人推荐。凭据仅保存在本机系统凭据库。</p>
+        </div>
+        <div class="tabs">
+          <button class="tab" :class="{ on: provider === 'netease' }" @click="provider = 'netease'"><Cloud :size="16" /> 网易云音乐</button>
+          <button class="tab" :class="{ on: provider === 'bilibili' }" @click="provider = 'bilibili'"><Tv :size="16" /> 哔哩哔哩</button>
+        </div>
+
+        <div v-if="isLoggedIn" class="already">
+          <CheckCircle2 :size="34" />
+          <div>
+            <h3>{{ provider === 'netease' ? library.neteaseAccount?.nickname : library.biliNav?.uname }} 已登录</h3>
+            <p class="muted">你的会话已安全保存在本机。</p>
+          </div>
+          <button class="btn sm danger" @click="logout"><LogOut :size="14" /> 退出登录</button>
+        </div>
+        <template v-else>
+          <div class="mode-row" v-if="provider === 'netease'">
+            <button class="mode" :class="{ on: mode === 'qr' }" @click="mode = 'qr'">扫码登录</button>
+            <button class="mode" :class="{ on: mode === 'phone' }" @click="mode = 'phone'">手机号密码</button>
+          </div>
+          <div v-if="mode === 'qr' || provider === 'bilibili'" class="qr-area">
+            <div class="qr-box" :class="qrState">
+              <img v-if="qrDataUrl" :src="qrDataUrl" alt="登录二维码" />
+              <div v-else class="qr-placeholder"><LoaderCircle :size="30" class="spin" /></div>
+              <div v-if="qrState === 'expired' || qrState === 'error'" class="qr-overlay">
+                <button class="btn sm primary" @click="startQr"><RefreshCw :size="14" /> 刷新二维码</button>
+              </div>
+              <div v-if="qrState === 'success'" class="qr-overlay success"><CheckCircle2 :size="46" /></div>
+            </div>
+            <div class="qr-info">
+              <div class="status" :class="qrState"><LoaderCircle v-if="qrState === 'loading' || qrState === 'waiting'" :size="15" class="spin" /><ShieldCheck v-else :size="16" /><span>{{ statusText }}</span></div>
+              <ol class="steps">
+                <li>打开 <b>{{ provider === 'netease' ? '网易云音乐' : '哔哩哔哩' }}</b> 手机 App</li>
+                <li>点击扫一扫，扫描左侧二维码</li>
+                <li>在手机上确认授权，即可自动登录</li>
+              </ol>
+              <button class="btn sm" @click="startQr"><RefreshCw :size="14" /> 重新生成</button>
+              <p class="note muted">若二维码无法加载或接口触发风控，请稍后重试；游客模式下搜索、榜单、歌词与大部分试听仍可用。</p>
+            </div>
+          </div>
+          <div v-else class="phone-area">
+            <div class="field"><Smartphone :size="16" /><input v-model="phone" class="input" placeholder="手机号" inputmode="numeric" autocomplete="username" /></div>
+            <div class="field"><ShieldCheck :size="16" /><input v-model="password" class="input" type="password" placeholder="密码" autocomplete="current-password" @keydown.enter="phoneLogin" /></div>
+            <button class="btn primary" :disabled="busy" @click="phoneLogin"><LoaderCircle v-if="busy" :size="15" class="spin" /> 登录</button>
+            <p class="note muted">密码经 MD5 后加密传输，只发送给网易云官方接口，不会保存在本机。</p>
+          </div>
+          <div v-if="errorMsg" class="error">{{ errorMsg }}</div>
+        </template>
+      </div>
+    </div>
+  </Teleport>
+</template>
+
+<style scoped>
+.login-backdrop { position: fixed; inset: 0; z-index: 160; background: rgba(3,5,12,0.6); backdrop-filter: blur(10px); display: grid; place-items: center; }
+.login { position: relative; width: min(600px, 92vw); border-radius: 30px; padding: 30px 32px 28px; box-shadow: var(--shadow-deep); }
+.close-btn { position: absolute; right: 16px; top: 16px; }
+.eyebrow { font-size: 10.5px; letter-spacing: 0.24em; color: var(--accent-a); font-weight: 600; }
+.login-head h2 { margin: 6px 0 6px; font-size: 26px; font-weight: 750; letter-spacing: -0.02em; }
+.login-head p { margin: 0; font-size: 13px; line-height: 1.65; }
+.tabs { display: flex; gap: 8px; margin: 20px 0 18px; padding: 4px; border-radius: 16px; background: var(--glass-1); border: 1px solid var(--glass-stroke); }
+.tab { flex: 1; display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 38px; border-radius: 12px; font-size: 13.5px; font-weight: 600; color: var(--text-low); transition: all var(--dur-fast); }
+.tab:hover { color: var(--text-hi); }
+.tab.on { color: var(--text-hi); background: linear-gradient(110deg, color-mix(in srgb, var(--accent-a) 20%, transparent), color-mix(in srgb, var(--accent-b) 16%, transparent)); box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent-a) 30%, transparent); }
+.mode-row { display: flex; gap: 16px; margin-bottom: 14px; }
+.mode { font-size: 12.5px; color: var(--text-low); padding: 4px 0; border-bottom: 2px solid transparent; }
+.mode.on { color: var(--text-hi); border-color: var(--accent-a); font-weight: 600; }
+.qr-area { display: flex; gap: 24px; align-items: center; }
+.qr-box { position: relative; width: 196px; height: 196px; border-radius: 22px; padding: 10px; background: #fff; flex-shrink: 0; box-shadow: 0 16px 40px -14px rgba(0,0,0,0.6); }
+.qr-box img { width: 100%; height: 100%; border-radius: 12px; }
+.qr-placeholder { width: 100%; height: 100%; display: grid; place-items: center; color: #0b1022; }
+.qr-overlay { position: absolute; inset: 0; border-radius: 22px; background: rgba(255,255,255,0.9); display: grid; place-items: center; }
+.qr-overlay.success { color: #0fbf9a; }
+.qr-box.expired img, .qr-box.error img { opacity: 0.25; filter: blur(2px); }
+.qr-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
+.status { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 600; color: var(--text-hi); }
+.status.success { color: var(--accent-a); }
+.steps { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--text-mid); line-height: 1.9; }
+.note { margin: 0; font-size: 11.5px; line-height: 1.6; }
+.phone-area { display: flex; flex-direction: column; gap: 12px; max-width: 360px; }
+.field { display: flex; align-items: center; gap: 8px; color: var(--text-low); }
+.field .input { user-select: text; }
+.error { margin-top: 12px; color: #ff8a9c; font-size: 12.5px; }
+.already { display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: 18px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--accent-a); }
+.already h3 { margin: 0 0 2px; font-size: 16px; color: var(--text-hi); }
+.already p { margin: 0; font-size: 12.5px; }
+.already .grow { flex: 1; }
+</style>

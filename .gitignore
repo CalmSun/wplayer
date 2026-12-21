@@ -1,0 +1,20 @@
+# dependencies / build output
+node_modules/
+dist/
+target/
+src-tauri/gen/
+*.local
+.env
+.env.*
+!.env.example
+
+# logs & screenshots temp
+*.log
+coverage/
+test-results/
+playwright-report/
+.DS_Store
+Thumbs.db
+
+# local media used for manual testing
+demo-media/output/

@@ -1,0 +1,21 @@
+[package]
+name = "wplayer-netease"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "NetEase Cloud Music provider for WPlayer (adapter built on ncm-api-rs)"
+
+[dependencies]
+wplayer-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+reqwest.workspace = true
+ncm-api-rs = "0.1"
+aes = "0.8"
+md-5 = "0.10"
+rsa = { version = "0.9", features = ["pem"] }
+base64 = "0.22"
+rand = "0.8"
+urlencoding = "2"

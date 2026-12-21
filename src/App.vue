@@ -1,0 +1,110 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onMounted, ref, watchEffect } from 'vue'
+import { usePlayerStore } from '@/stores/player'
+import { useLibraryStore } from '@/stores/library'
+import { useNavStore } from '@/stores/nav'
+import TitleBar from '@/components/TitleBar.vue'
+import SideNav from '@/components/SideNav.vue'
+import PlayerBar from '@/components/PlayerBar.vue'
+import AuroraBackground from '@/components/AuroraBackground.vue'
+import ToastHost from '@/components/ToastHost.vue'
+import NowPlaying from '@/views/NowPlaying.vue'
+import VideoStage from '@/views/VideoStage.vue'
+import CommandPalette from '@/components/CommandPalette.vue'
+import QueuePanel from '@/components/QueuePanel.vue'
+import MiniLyricBar from '@/components/MiniLyricBar.vue'
+import LoginModal from '@/components/LoginModal.vue'
+
+const player = usePlayerStore()
+const library = useLibraryStore()
+const nav = useNavStore()
+const booted = ref(false)
+const showLogin = ref(false)
+const loginProvider = ref<'netease' | 'bilibili'>('netease')
+
+function openLogin(provider: 'netease' | 'bilibili') { loginProvider.value = provider; showLogin.value = true }
+
+// Keyboard shortcuts
+function onKey(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement)?.tagName
+  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); nav.paletteOpen = true; return }
+  if (typing) { if (e.key === 'Escape') (e.target as HTMLElement).blur(); return }
+  switch (e.key) {
+    case ' ':
+      if ((e.target as HTMLElement)?.closest('button')) return
+      e.preventDefault(); void player.toggle(); break
+    case 'ArrowRight': if (e.ctrlKey || e.shiftKey) { e.preventDefault(); void player.seek(player.positionMs + 10000) } else if (e.altKey) { e.preventDefault(); void player.next() } break
+    case 'ArrowLeft': if (e.ctrlKey || e.shiftKey) { e.preventDefault(); void player.seek(player.positionMs - 10000) } else if (e.altKey) { e.preventDefault(); void player.prev() } break
+    case 'ArrowUp': if (e.altKey) { e.preventDefault(); void player.setVolume(player.volume + 0.05) } break
+    case 'ArrowDown': if (e.altKey) { e.preventDefault(); void player.setVolume(player.volume - 0.05) } break
+    case 'm': case 'M': void player.toggleMute(); break
+    case 'f': case 'F': nav.toggleFullPlayer(); break
+    case 'Escape': if (player.fullPlayerOpen) player.fullPlayerOpen = false; else if (nav.paletteOpen) nav.paletteOpen = false; else if (nav.queueOpen) nav.queueOpen = false; break
+  }
+}
+
+let offFullscreen: (() => void) | null = null
+onMounted(async () => {
+  window.addEventListener('keydown', onKey)
+  player.restoreHistory()
+  void player.init()
+  await Promise.allSettled([library.init(), nav.init()])
+  booted.value = true
+  // Fullscreen state sync for the full-player overlay
+  try {
+    if ('__TAURI_INTERNALS__' in window) {
+      const { getCurrentWindow } = await import('@tauri-apps/api/window')
+      const win = getCurrentWindow()
+      offFullscreen = await win.onResized(() => { void syncFullscreen(win) })
+      await syncFullscreen(win)
+    }
+  } catch { /* ignore */ }
+})
+async function syncFullscreen(win: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>>) {
+  try { const fs = await win.isFullscreen(); nav.isFullscreen = fs } catch { /* ignore */ }
+}
+onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); offFullscreen?.() })
+
+watchEffect(() => {
+  const p = player.palette
+  const el = document.documentElement
+  el.style.setProperty('--accent-a', p.a)
+  el.style.setProperty('--accent-b', p.b)
+  el.style.setProperty('--accent-c', p.c)
+  el.dataset.theme = nav.theme === 'light' ? 'light' : 'dark'
+})
+</script>
+
+<template>
+  <div class="app-shell" :class="{ 'is-video': player.isVideo && player.current }">
+    <AuroraBackground />
+    <TitleBar @login="openLogin" />
+
+    <div class="app-body">
+      <SideNav v-if="nav.sidebarVisible" @login="openLogin" />
+      <main class="app-main">
+        <VideoStage v-if="player.current && player.isVideo" />
+        <NowPlaying v-else-if="player.fullPlayerOpen && player.current" />
+        <router-view v-else />
+      </main>
+      <Transition name="slide-left">
+        <QueuePanel v-if="nav.queueOpen" />
+      </Transition>
+    </div>
+
+    <MiniLyricBar v-if="!player.fullPlayerOpen && player.current" />
+    <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
+    <CommandPalette />
+    <LoginModal v-if="showLogin" :initial-provider="loginProvider" @close="showLogin = false" />
+    <ToastHost />
+  </div>
+</template>
+
+<style scoped>
+.app-shell { position: relative; height: 100vh; width: 100vw; display: flex; flex-direction: column; overflow: hidden; isolation: isolate; }
+.app-body { position: relative; z-index: 2; flex: 1; min-height: 0; display: flex; }
+.app-main { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden; }
+.slide-left-enter-active, .slide-left-leave-active { transition: transform 0.34s var(--ease-out), opacity 0.34s var(--ease-out); }
+.slide-left-enter-from, .slide-left-leave-to { transform: translateX(40px); opacity: 0; }
+</style>

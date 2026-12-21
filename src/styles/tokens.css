@@ -1,0 +1,101 @@
+/* ─────────────────────────────────────────────────────────────────────
+   WPlayer Design Tokens — "Aurora Glass / 极光声场"
+   Deep-space ink base, living aurora accents (teal → violet → rose),
+   frosted glass surfaces, generous radii, restrained typography.
+   ───────────────────────────────────────────────────────────────────── */
+:root {
+  color-scheme: dark;
+
+  /* Base ink */
+  --ink-950: #05070f;
+  --ink-900: #080b18;
+  --ink-850: #0b1022;
+  --ink-800: #10162e;
+  --ink-700: #182042;
+  --ink-600: #232c56;
+
+  /* Aurora spectrum */
+  --aurora-teal: #3ef0c8;
+  --aurora-mint: #7bf5b8;
+  --aurora-cyan: #4cc9ff;
+  --aurora-violet: #9d7bff;
+  --aurora-magenta: #e26bff;
+  --aurora-rose: #ff6fa8;
+  --aurora-amber: #ffc36b;
+
+  /* Dynamic accent trio — overridden per-track from cover palette */
+  --accent-a: var(--aurora-teal);
+  --accent-b: var(--aurora-violet);
+  --accent-c: var(--aurora-rose);
+
+  /* Text */
+  --text-hi: #f4f6ff;
+  --text-mid: rgba(226, 232, 255, 0.72);
+  --text-low: rgba(190, 200, 235, 0.5);
+  --text-faint: rgba(170, 182, 225, 0.32);
+
+  /* Glass surfaces */
+  --glass-1: rgba(255, 255, 255, 0.045);
+  --glass-2: rgba(255, 255, 255, 0.075);
+  --glass-3: rgba(255, 255, 255, 0.11);
+  --glass-stroke: rgba(255, 255, 255, 0.09);
+  --glass-stroke-strong: rgba(255, 255, 255, 0.16);
+  --glass-blur: 22px;
+
+  /* Shadows & glows */
+  --shadow-soft: 0 12px 40px -12px rgba(0, 0, 0, 0.55);
+  --shadow-deep: 0 30px 80px -20px rgba(0, 0, 0, 0.7);
+  --glow-a: 0 0 42px -8px color-mix(in srgb, var(--accent-a) 55%, transparent);
+  --glow-b: 0 0 42px -8px color-mix(in srgb, var(--accent-b) 55%, transparent);
+
+  /* Radii */
+  --r-xs: 8px;
+  --r-sm: 12px;
+  --r-md: 16px;
+  --r-lg: 22px;
+  --r-xl: 30px;
+  --r-pill: 999px;
+
+  /* Layout metrics */
+  --titlebar-h: 46px;
+  --sidebar-w: 236px;
+  --playerbar-h: 92px;
+
+  /* Typography */
+  --font-display: 'Outfit Variable', 'Outfit', 'Segoe UI Variable Display', 'Microsoft YaHei UI', system-ui, sans-serif;
+  --font-mono: 'Space Grotesk Variable', 'Space Grotesk', 'Cascadia Code', ui-monospace, monospace;
+
+  /* Motion */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --ease-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --dur-fast: 160ms;
+  --dur-med: 320ms;
+  --dur-slow: 640ms;
+}
+
+/* Light theme — "Aurora Daylight" */
+:root[data-theme='light'] {
+  color-scheme: light;
+  --ink-950: #eef1fb;
+  --ink-900: #f5f7ff;
+  --ink-850: #ffffff;
+  --ink-800: #ffffff;
+  --ink-700: #e9edfb;
+  --ink-600: #dbe2f5;
+  --text-hi: #0f1530;
+  --text-mid: rgba(22, 30, 66, 0.72);
+  --text-low: rgba(30, 40, 86, 0.52);
+  --text-faint: rgba(30, 40, 86, 0.34);
+  --glass-1: rgba(255, 255, 255, 0.55);
+  --glass-2: rgba(255, 255, 255, 0.72);
+  --glass-3: rgba(255, 255, 255, 0.88);
+  --glass-stroke: rgba(18, 28, 70, 0.08);
+  --glass-stroke-strong: rgba(18, 28, 70, 0.16);
+  --shadow-soft: 0 12px 36px -14px rgba(40, 50, 110, 0.25);
+  --shadow-deep: 0 30px 80px -24px rgba(40, 50, 110, 0.32);
+  --aurora-teal: #0fbf9a;
+  --aurora-violet: #7b5cff;
+  --aurora-rose: #f0569b;
+  --aurora-cyan: #2a9df4;
+  --aurora-amber: #f59e0b;
+}

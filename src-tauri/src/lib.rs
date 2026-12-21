@@ -1,0 +1,283 @@
+//! WPlayer desktop host: wires the Rust providers to the Vue UI over Tauri IPC.
+
+mod state;
+
+use state::AppState;
+use std::sync::Arc;
+use tauri::{Emitter, Manager, State};
+use wplayer_core::MediaItem;
+
+type St<'a> = State<'a, Arc<AppState>>;
+
+fn err<E: std::fmt::Display>(e: E) -> String { e.to_string() }
+
+#[tauri::command]
+fn ping() -> &'static str { "pong" }
+
+// ── App info & preferences ──────────────────────────────────────────────
+#[tauri::command]
+fn app_info(app: tauri::AppHandle, state: St<'_>) -> serde_json::Value {
+    let cfg = state.config.lock().unwrap().clone();
+    serde_json::json!({
+        "version": app.package_info().version.to_string(),
+        "dataDir": state.data_dir.to_string_lossy(),
+        "platform": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "prefs": cfg,
+    })
+}
+
+#[tauri::command]
+fn save_prefs(state: St<'_>, prefs: serde_json::Value) -> Result<(), String> {
+    state.save_config(prefs).map_err(err)
+}
+
+// ── Local library ───────────────────────────────────────────────────────
+#[tauri::command]
+async fn library_tracks(state: St<'_>) -> Result<Vec<wplayer_library::Track>, String> { state.library.tracks().map_err(err) }
+#[tauri::command]
+async fn library_videos(state: St<'_>) -> Result<Vec<wplayer_library::VideoItem>, String> { state.library.videos().map_err(err) }
+#[tauri::command]
+async fn library_albums(state: St<'_>) -> Result<Vec<wplayer_library::AlbumSummary>, String> { state.library.albums().map_err(err) }
+#[tauri::command]
+async fn library_artists(state: St<'_>) -> Result<Vec<wplayer_library::ArtistSummary>, String> { state.library.artists().map_err(err) }
+#[tauri::command]
+async fn library_scan(state: St<'_>, folders: Vec<String>) -> Result<wplayer_library::ScanReport, String> {
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || lib.scan_folders(&folders)).await.map_err(|e| err(e))?.map_err(err)
+}
+#[tauri::command]
+async fn library_scan_configured(state: St<'_>) -> Result<wplayer_library::ScanReport, String> {
+    let folders = state.config.lock().unwrap().get("folders").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(str::to_string)).collect::<Vec<_>>();
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || lib.scan_folders(&folders)).await.map_err(|e| err(e))?.map_err(err)
+}
+#[tauri::command]
+async fn library_mark_played(state: St<'_>, id: String, kind: String) -> Result<(), String> {
+    if kind == "video" { state.library.mark_video_played(&id).map_err(err) } else { state.library.mark_track_played(&id).map_err(err) }
+}
+#[tauri::command]
+async fn library_set_video_duration(state: St<'_>, id: String, duration_ms: u64) -> Result<(), String> { state.library.update_video_duration(&id, duration_ms).map_err(err) }
+
+// ── User playlists (SQLite) ─────────────────────────────────────────────
+#[tauri::command]
+async fn playlists(state: St<'_>) -> Result<Vec<wplayer_library::Playlist>, String> { state.library.playlists().map_err(err) }
+#[tauri::command]
+async fn playlist_create(state: St<'_>, name: String) -> Result<wplayer_library::Playlist, String> {
+    let id = format!("pl:{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    state.library.create_playlist(&id, &name).map_err(err)
+}
+#[tauri::command]
+async fn playlist_delete(state: St<'_>, id: String) -> Result<(), String> { state.library.delete_playlist(&id).map_err(err) }
+#[tauri::command]
+async fn playlist_items(state: St<'_>, id: String) -> Result<Vec<wplayer_library::PlayEntry>, String> { state.library.playlist_items(&id).map_err(err) }
+#[tauri::command]
+async fn playlist_add(state: St<'_>, id: String, item: MediaItem) -> Result<(), String> {
+    let json = serde_json::to_string(&item).map_err(err)?;
+    state.library.add_playlist_item(&id, &item.id, &item.title, &json).map_err(err)
+}
+#[tauri::command]
+async fn playlist_remove(state: St<'_>, id: String, position: i64) -> Result<(), String> { state.library.remove_playlist_item(&id, position).map_err(err) }
+
+// ── Rust audio engine ───────────────────────────────────────────────────
+#[tauri::command]
+fn audio_load(state: St<'_>, path: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>) -> Result<(), String> {
+    let mut req = wplayer_audio::AudioLoadRequest::new(path, track_id).autoplay(autoplay).start_ms(start_ms);
+    if let Some(d) = duration_ms { req = req.duration_ms(d); }
+    state.audio.load(req);
+    Ok(())
+}
+#[tauri::command]
+fn audio_play(state: St<'_>) { state.audio.play(); }
+#[tauri::command]
+fn audio_pause(state: St<'_>) { state.audio.pause(); }
+#[tauri::command]
+fn audio_toggle(state: St<'_>) { state.audio.toggle(); }
+#[tauri::command]
+fn audio_stop(state: St<'_>) { state.audio.stop(); }
+#[tauri::command]
+fn audio_seek(state: St<'_>, ms: u64) { state.audio.seek(ms); }
+#[tauri::command]
+fn audio_set_volume(state: St<'_>, volume: f32) { state.audio.set_volume(volume); }
+#[tauri::command]
+fn audio_status(state: St<'_>) -> wplayer_core::AudioStatus { state.audio.status() }
+#[tauri::command]
+fn audio_spectrum(state: St<'_>) -> Vec<f32> { state.audio.spectrum() }
+
+/// Download a remote audio stream (e.g. a NetEase CDN URL or local proxy) into the app cache,
+/// then hand the local file to the Rust audio engine (rodio needs a seekable file).
+#[tauri::command]
+async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>, ext: Option<String>) -> Result<String, String> {
+    let cache_dir = state.data_dir.join("audio-cache");
+    std::fs::create_dir_all(&cache_dir).map_err(err)?;
+    let safe_id: String = track_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    let ext = ext.unwrap_or_else(|| "mp3".into());
+    let path = cache_dir.join(format!("{safe_id}.{ext}"));
+    if !path.exists() || std::fs::metadata(&path).map(|m| m.len() == 0).unwrap_or(true) {
+        let resp = state.http.get(&url).send().await.map_err(err)?;
+        if !resp.status().is_success() { return Err(format!("音频流请求失败: HTTP {}", resp.status())); }
+        let bytes = resp.bytes().await.map_err(err)?;
+        if bytes.len() < 1024 { return Err("音频流为空或不可用".into()); }
+        let tmp = path.with_extension("part");
+        std::fs::write(&tmp, &bytes).map_err(err)?;
+        std::fs::rename(&tmp, &path).map_err(err)?;
+    }
+    let mut req = wplayer_audio::AudioLoadRequest::new(path.to_string_lossy().to_string(), track_id).autoplay(autoplay).start_ms(start_ms);
+    if let Some(d) = duration_ms { req = req.duration_ms(d); }
+    state.audio.load(req);
+    Ok(path.to_string_lossy().to_string())
+}
+
+// ── NetEase ─────────────────────────────────────────────────────────────
+#[tauri::command]
+async fn ne_search(state: St<'_>, keywords: String, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<MediaItem>, String> {
+    state.netease.search_songs(&keywords, limit.unwrap_or(30), offset.unwrap_or(0)).await.map_err(err)
+}
+#[tauri::command]
+async fn ne_hot_search(state: St<'_>) -> Result<Vec<String>, String> { state.netease.hot_search().await.map_err(err) }
+#[tauri::command]
+async fn ne_song_url(state: St<'_>, id: i64, quality: Option<String>) -> Result<wplayer_core::ResolvedAudio, String> {
+    state.netease.song_url(id, wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"))).await.map_err(err)
+}
+#[tauri::command]
+async fn ne_lyric(state: St<'_>, id: i64) -> Result<wplayer_core::Lyrics, String> { state.netease.lyric(id).await.map_err(err) }
+#[tauri::command]
+async fn ne_toplist(state: St<'_>) -> Result<Vec<wplayer_netease::PlaylistInfo>, String> { state.netease.toplist().await.map_err(err) }
+#[tauri::command]
+async fn ne_playlist(state: St<'_>, id: i64) -> Result<(wplayer_netease::PlaylistInfo, Vec<MediaItem>), String> { state.netease.playlist_detail(id).await.map_err(err) }
+#[tauri::command]
+async fn ne_recommended(state: St<'_>) -> Result<Vec<wplayer_netease::PlaylistInfo>, String> { state.netease.recommended_playlists().await.map_err(err) }
+#[tauri::command]
+async fn ne_recommend_songs(state: St<'_>) -> Result<Vec<MediaItem>, String> { state.netease.recommend_songs().await.map_err(err) }
+#[tauri::command]
+async fn ne_account(state: St<'_>) -> Result<Option<wplayer_netease::Account>, String> {
+    match state.netease.account().await { Ok(a) => Ok(Some(a)), Err(wplayer_core::WPlayerError::AuthRequired(_)) => Ok(None), Err(e) => Err(err(e)) }
+}
+#[tauri::command]
+async fn ne_qr_key(state: St<'_>) -> Result<wplayer_netease::QrSession, String> { state.netease.qr_key().await.map_err(err) }
+#[tauri::command]
+async fn ne_qr_check(state: St<'_>, key: String) -> Result<wplayer_netease::QrStatus, String> { state.netease.qr_check(&key).await.map_err(err) }
+#[tauri::command]
+async fn ne_login_phone(state: St<'_>, phone: String, password: String, countrycode: Option<String>) -> Result<wplayer_netease::Account, String> {
+    let acc = state.netease.login_cellphone(&phone, &password, countrycode.as_deref().unwrap_or("86")).await.map_err(err)?;
+    state.persist_netease_cookie();
+    Ok(acc)
+}
+#[tauri::command]
+async fn ne_logout(state: St<'_>) -> Result<(), String> { state.netease.logout().await.map_err(err) }
+#[tauri::command]
+async fn ne_like(state: St<'_>, id: i64, like: bool) -> Result<(), String> { state.netease.like(id, like).await.map_err(err) }
+#[tauri::command]
+async fn ne_likelist(state: St<'_>, uid: i64) -> Result<Vec<i64>, String> { state.netease.likelist(uid).await.map_err(err) }
+#[tauri::command]
+async fn ne_comments(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::Comment>, String> { state.netease.comments(id, limit.unwrap_or(30), offset.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn ne_cloud_drive(state: St<'_>, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::CloudSong>, String> { state.netease.cloud_drive(limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn ne_user_playlists(state: St<'_>, uid: i64, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::PlaylistInfo>, String> { state.netease.user_playlists(uid, limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
+
+// ── Bilibili ────────────────────────────────────────────────────────────
+#[tauri::command]
+async fn bili_popular(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.popular(limit.unwrap_or(24)).await.map_err(err) }
+#[tauri::command]
+async fn bili_ranking(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.ranking(limit.unwrap_or(24)).await.map_err(err) }
+#[tauri::command]
+async fn bili_search(state: St<'_>, keyword: String, limit: Option<u32>, page: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.search(&keyword, limit.unwrap_or(24), page.unwrap_or(1)).await.map_err(err) }
+#[tauri::command]
+async fn bili_view(state: St<'_>, bvid: String) -> Result<wplayer_bilibili::VideoDetail, String> { state.bilibili.view(&bvid).await.map_err(err) }
+#[tauri::command]
+async fn bili_playurl(state: St<'_>, bvid: String, cid: i64, qn: Option<u32>, progressive: Option<bool>) -> Result<wplayer_bilibili::PlayInfo, String> {
+    if progressive.unwrap_or(false) { state.bilibili.playurl_progressive(&bvid, cid, qn.unwrap_or(64)).await.map_err(err) } else { state.bilibili.playurl(&bvid, cid, qn.unwrap_or(80)).await.map_err(err) }
+}
+#[tauri::command]
+async fn bili_danmaku(state: St<'_>, cid: i64, duration_ms: Option<u64>) -> Result<Vec<wplayer_bilibili::Danmaku>, String> { state.bilibili.danmaku(cid, duration_ms.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_subtitles(state: St<'_>, bvid: String, cid: i64, aid: i64) -> Result<Vec<wplayer_bilibili::SubtitleInfo>, String> { state.bilibili.subtitle_list(&bvid, cid, aid).await.map_err(err) }
+#[tauri::command]
+async fn bili_subtitle(state: St<'_>, url: String) -> Result<wplayer_core::Lyrics, String> { state.bilibili.subtitle(&url).await.map_err(err) }
+#[tauri::command]
+async fn bili_nav(state: St<'_>) -> Result<wplayer_bilibili::NavInfo, String> { state.bilibili.nav().await.map_err(err) }
+#[tauri::command]
+async fn bili_qr_generate(state: St<'_>) -> Result<wplayer_bilibili::QrLogin, String> { state.bilibili.qr_generate().await.map_err(err) }
+#[tauri::command]
+async fn bili_qr_poll(state: St<'_>, key: String) -> Result<wplayer_bilibili::QrPoll, String> {
+    let r = state.bilibili.qr_poll(&key).await.map_err(err)?;
+    if r.logged_in { state.persist_bilibili_cookie(); }
+    Ok(r)
+}
+#[tauri::command]
+async fn bili_logout(state: St<'_>) -> Result<(), String> { state.bilibili.logout(); state.persist_bilibili_cookie(); Ok(()) }
+
+/// Register an upstream URL with the loopback media proxy (adds Referer/UA/Cookie, streams Range).
+#[tauri::command]
+async fn proxy_url(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> {
+    Ok(state.proxy.register_with(&url, referer.as_deref().unwrap_or("https://www.bilibili.com/"), ""))
+}
+
+/// Fetch a remote image (album cover) as a data URI, avoiding WebView CORS/Referer restrictions.
+#[tauri::command]
+async fn fetch_cover(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> {
+    use base64::Engine as _;
+    if url.starts_with("data:") { return Ok(url); }
+    let resp = state.http.get(&url).header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36").header("Referer", referer.as_deref().unwrap_or("https://music.163.com/")).send().await.map_err(err)?;
+    let ct = resp.headers().get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("image/jpeg").to_string();
+    let bytes = resp.bytes().await.map_err(err)?;
+    if bytes.len() > 6_000_000 { return Err("cover too large".into()); }
+    Ok(format!("data:{};base64,{}", ct.split(';').next().unwrap_or("image/jpeg"), base64::engine::general_purpose::STANDARD.encode(&bytes)))
+}
+
+/// Open a URL in the system browser.
+#[tauri::command]
+fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
+    use tauri_plugin_opener::OpenerExt;
+    app.opener().open_url(url, None::<&str>).map_err(err)
+}
+
+fn main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> { app.get_webview_window("main") }
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("wplayer"));
+            let _ = std::fs::create_dir_all(&data_dir);
+            let (state, proxy) = AppState::init(&data_dir);
+            app.manage(Arc::new(state));
+            // Push audio status + spectrum to the UI at ~20 fps while the webview exists.
+            let handle = app.handle().clone();
+            let proxy_state = proxy;
+            tauri::async_runtime::spawn(async move {
+                let mut last_state = String::new();
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(50));
+                loop {
+                    ticker.tick().await;
+                    let Some(st) = handle.try_state::<Arc<AppState>>() else { continue; };
+                    let status = st.audio.status();
+                    let s_json = serde_json::to_string(&status).unwrap_or_default();
+                    if s_json != last_state {
+                        let _ = handle.emit("audio://status", &status);
+                        last_state = s_json;
+                    }
+                    if matches!(status.state, wplayer_core::AudioState::Playing | wplayer_core::AudioState::Paused) {
+                        let _ = handle.emit("audio://spectrum", st.audio.spectrum());
+                    }
+                    let _ = &proxy_state;
+                }
+            });
+            if let Some(win) = main_window(app) { let _ = win.show(); }
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            ping, app_info, save_prefs,
+            library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
+            playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
+            audio_load, audio_load_url, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
+            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_logout, ne_like, ne_likelist, ne_comments, ne_cloud_drive, ne_user_playlists,
+            bili_popular, bili_ranking, bili_search, bili_view, bili_playurl, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
+            proxy_url, fetch_cover, open_external
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running WPlayer");
+}

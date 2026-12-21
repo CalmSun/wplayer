@@ -43,6 +43,12 @@ const searchDurations = [{ v: 0, l: '全部时长' }, { v: 1, l: '10 分钟以�
 const followingIds = ref<number[]>([])
 const userVideos = ref<MediaItem[]>([])
 const userVideosTitle = ref('')
+const newFolderOpen = ref(false)
+const newFolderTitle = ref('')
+const newFolderPrivate = ref(false)
+const folderBusy = ref(false)
+const folderItems = ref<MediaItem[]>([])
+const folderLoading = ref(false)
 
 async function load() {
   if (!isTauri()) return
@@ -87,10 +93,22 @@ async function loadTab(k: TabKey) {
   else if (k === 'favorites') { if (!library.biliNav?.mid) { extraError.value = '登录哔哩哔哩后可查看收藏夹'; return } extraLoading.value = true; try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2) } catch (e) { extraError.value = (e as Error).message } finally { extraLoading.value = false } }
 }
 async function openFavFolder(f: { id: number; title: string }) {
-  favFolder.value = f; favItems.value = []; extraLoading.value = true; extraError.value = ''
-  try { const res = await fetch('https://api.bilibili.com/x/v3/fav/resource/list?media_id=' + f.id + '&ps=30&pn=1&platform=web').catch(() => null); void res } catch { /* ignore */ }
-  extraLoading.value = false
-  api.openExternal('https://space.bilibili.com/' + (library.biliNav?.mid ?? '') + '/favlist?fid=' + f.id)
+  favFolder.value = f; folderItems.value = []; extraError.value = ''; folderLoading.value = true
+  try { folderItems.value = await api.biliFavoriteFolderItems(f.id, 1, 30); if (!folderItems.value.length) extraError.value = '这个收藏夹里暂时没有视频，可能已失效或为空。' } catch (e) { extraError.value = (e as Error).message || '读取收藏夹内容失败' } finally { folderLoading.value = false }
+}
+function closeFavFolder() { favFolder.value = null; folderItems.value = []; extraError.value = '' }
+async function reloadFavFolders() { if (!library.biliNav?.mid) return; try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2) } catch (e) { extraError.value = (e as Error).message } }
+async function createFolder() {
+  if (!library.biliNav?.mid) { player.toast('登录哔哩哔哩后才能创建收藏夹', 'info'); return }
+  const title = newFolderTitle.value.trim(); if (!title) { player.toast('请输入收藏夹名称', 'info'); return }
+  if (folderBusy.value) return; folderBusy.value = true
+  try { const f = await api.biliFavoriteFolderCreate(title, '', newFolderPrivate.value); await reloadFavFolders(); newFolderTitle.value = ''; newFolderOpen.value = false; player.toast('已创建收藏夹「' + (f.title || title) + '」', 'success') } catch (e) { player.toast((e as Error).message || '创建收藏夹失败', 'error') } finally { folderBusy.value = false }
+}
+async function deleteFolder(f: { id: number; title: string }) {
+  if (folderBusy.value) return
+  if (!window.confirm('确定删除收藏夹「' + f.title + '」吗？收藏夹内的 ' + ((f as any).mediaCount ?? 0) + ' 个视频会一并移除（不会删除视频本身）。')) return
+  folderBusy.value = true
+  try { await api.biliFavoriteFolderDelete(f.id); if (favFolder.value?.id === f.id) closeFavFolder(); await reloadFavFolders(); player.toast('已删除收藏夹「' + f.title + '」', 'success') } catch (e) { player.toast((e as Error).message || '删除收藏夹失败', 'error') } finally { folderBusy.value = false }
 }
 function playDynamic(item: MediaItem) { void player.playItem(item) }
 onMounted(() => { void load() })
@@ -188,13 +206,20 @@ onMounted(() => { void load() })
       </template>
       <!-- Favorites -->
       <template v-else-if="tab === 'favorites'">
-        <div class="section-head"><div><div class="eyebrow">FAVORITES</div><h2><Star :size="19" class="orange" /> 我的收藏夹</h2></div></div>
+        <div class="section-head"><div><div class="eyebrow">FAVORITES</div><h2><Star :size="19" class="orange" /> 我的收藏夹</h2></div><div class="row gap-8"><button class="btn sm" @click="newFolderOpen = !newFolderOpen">＋ 新建收藏夹</button><button class="btn sm" @click="reloadFavFolders"><RefreshCw :size="13" /> 刷新</button></div></div>
+        <div v-if="newFolderOpen" class="glass" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 14px;border-radius:16px;margin-bottom:12px"><input v-model="newFolderTitle" placeholder="收藏夹名称（例如：学习资料）" spellcheck="false" style="flex:1;min-width:180px;height:36px;padding:0 12px;border-radius:10px;background:var(--glass-1);border:1px solid var(--glass-stroke);color:var(--text-hi);outline:none" @keydown.enter="createFolder" /><label class="muted small"><input v-model="newFolderPrivate" type="checkbox" /> 私密收藏夹</label><button class="btn primary sm bili-btn" :disabled="folderBusy" @click="createFolder">创建</button></div>
         <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
         <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
         <div v-else class="follow-grid">
-          <button v-for="f in favFolders" :key="f.id" class="follow-card glass fav-card" @click="openFavFolder(f)"><span class="fav-ico"><FolderOpen :size="18" /></span><div class="grow" style="min-width:0;text-align:left"><div class="follow-name ellipsis">{{ f.title }}</div><div class="muted follow-sign">{{ f.mediaCount }} 个视频</div></div></button>
+          <div v-for="f in favFolders" :key="f.id" class="follow-card glass fav-card" role="button" tabindex="0" @click="openFavFolder(f)" @keydown.enter="openFavFolder(f)"><span class="fav-ico"><FolderOpen :size="18" /></span><div class="grow" style="min-width:0;text-align:left"><div class="follow-name ellipsis">{{ f.title }}</div><div class="muted follow-sign">{{ f.mediaCount }} 个视频</div></div><button class="btn sm" :disabled="folderBusy" title="删除此收藏夹" @click.stop="deleteFolder(f)">删除</button></div>
         </div>
         <div v-if="!extraLoading && !extraError && favFolders.length === 0" class="empty"><div class="empty-icon"><Star :size="28" /></div><h3>暂无收藏夹</h3><p>登录 B 站后你的收藏夹会显示在这里。</p></div>
+        <div v-if="favFolder" style="margin-top:16px">
+          <div class="section-head"><div><div class="eyebrow">FOLDER CONTENTS</div><h2><FolderOpen :size="18" class="orange" /> {{ favFolder.title }}</h2></div><button class="btn sm" @click="closeFavFolder">收起</button></div>
+          <div v-if="folderLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 正在读取收藏夹…</div>
+          <div v-else-if="folderItems.length" class="video-grid"><MediaCard v-for="v in folderItems" :key="v.id" :item="v" compact @play="play" @add="enqueue" /></div>
+          <div v-else class="empty small"><p>{{ extraError || '这个收藏夹里暂时没有视频' }}</p></div>
+        </div>
       </template>
       <!-- Search -->
       <template v-else>

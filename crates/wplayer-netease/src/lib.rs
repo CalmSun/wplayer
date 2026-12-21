@@ -5,6 +5,7 @@
 //! YRC lyrics are parsed here. A session cookie can be persisted to a caller
 //! supplied path (the desktop host stores it in the OS credential vault).
 
+pub mod official;
 pub mod plain;
 pub mod transport;
 
@@ -42,7 +43,7 @@ pub struct Account { pub uid: i64, pub nickname: String, pub avatar_url: String,
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistInfo {
-    pub id: i64, pub name: String, pub cover_url: String, pub description: String,
+    pub id: i64, pub name: String, pub cover_url: String, pub description: String, #[serde(default)] pub special_type: i64,
     pub track_count: u32, pub play_count: u64, pub creator: String, pub update_frequency: String,
 }
 impl PlaylistInfo {
@@ -62,7 +63,7 @@ pub struct CommentPage { pub hot: Vec<Comment>, pub comments: Vec<Comment>, pub 
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct CloudSong { pub item: MediaItem, pub song_id: i64, pub file_name: String, pub file_size: u64 }
+pub struct CloudSong { pub item: MediaItem, pub song_id: i64, pub file_name: String, pub file_size: u64, #[serde(default)] pub level: String, #[serde(default)] pub added_at: i64 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -263,6 +264,7 @@ impl NeteaseClient {
     }
     /// Current logged-in account (profile + VIP type). Tries the SDK eapi path, then weapi.
     pub async fn account(&self) -> Result<Account> {
+        if self.has_session() { if let Ok(a) = self.account_official().await { return Ok(a); } }
         let q = Query::new().param("timestamp", &now_ms().to_string());
         let mut body = match self.client().user_account(&q).await { Ok(resp) => resp.body, Err(_) => Value::Null };
         let profile_ok = |b: &Value| b.get("profile").map(|p| !p.is_null()).unwrap_or(false) || b.pointer("/data/profile").map(|p| !p.is_null()).unwrap_or(false);
@@ -310,6 +312,7 @@ impl NeteaseClient {
         Ok(resp.body.get("songs").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(song_to_item).collect())
     }
     pub async fn user_playlists(&self, uid: i64, limit: u32, offset: u32) -> Result<Vec<PlaylistInfo>> {
+        if self.has_session() { if let Ok(list) = self.user_playlists_official(uid, limit, offset).await { if !list.is_empty() { return Ok(list); } } }
         let q = Query::new().param("uid", &uid.to_string()).param("limit", &limit.to_string()).param("offset", &offset.to_string()).param("timestamp", &now_ms().to_string());
         let list = match self.client().user_playlist(&q).await { Ok(resp) => resp.body.get("playlist").and_then(Value::as_array).cloned().unwrap_or_default(), Err(_) => vec![] };
         if list.is_empty() { return self.user_playlists_plain(uid, limit, offset).await; }
@@ -380,12 +383,14 @@ impl NeteaseClient {
 
     // ── Account actions ───────────────────────────────────────────────
     pub async fn like(&self, id: i64, like: bool) -> Result<()> {
+        if self.has_session() { return self.like_official(id, like).await; }
         let q = Query::new().param("id", &id.to_string()).param("like", if like { "true" } else { "false" }).param("timestamp", &now_ms().to_string());
         let resp = self.client().like(&q).await.map_err(net_err)?;
         if resp.body.get("code").and_then(Value::as_i64).unwrap_or(200) != 200 { return Err(WPlayerError::AuthRequired("like failed (login required)".into())); }
         Ok(())
     }
     pub async fn likelist(&self, uid: i64) -> Result<Vec<i64>> {
+        if let Ok(ids) = self.likelist_official(uid).await { return Ok(ids); }
         let q = Query::new().param("uid", &uid.to_string()).param("timestamp", &now_ms().to_string());
         let resp = self.client().likelist(&q).await.map_err(net_err)?;
         Ok(resp.body.get("ids").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(Value::as_i64).collect())
@@ -413,6 +418,7 @@ impl NeteaseClient {
     }
     /// Like or unlike a comment. Requires login. Tries eapi (mobile client), weapi, then the plain official endpoint.
     pub async fn like_comment(&self, song_id: i64, comment_id: &str, like: bool) -> Result<()> {
+        if self.has_session() { return self.like_comment_official(song_id, comment_id, like).await; }
         let path = if like { "/v1/comment/like" } else { "/v1/comment/unlike" };
         let thread = format!("R_SO_4_{song_id}");
         let data = serde_json::json!({"threadId": thread, "commentId": comment_id.to_string()});
@@ -435,6 +441,7 @@ impl NeteaseClient {
 
     /// Heart-beat / intelligence mode playlist: songs similar to `song_id` seeded by `playlist_id`.
     pub async fn intelligence_list(&self, song_id: i64, playlist_id: i64) -> Result<Vec<MediaItem>> {
+        if self.has_session() { return self.intelligence_list_official(song_id, playlist_id).await; }
         let data = serde_json::json!({"songId": song_id, "playlistId": playlist_id, "startMusicId": song_id, "count": 1, "type": "fromPlayOne"});
         if let Ok(body) = self.call("/playmode/intelligence/list", data.clone()).await { let songs = extract_songs(&body); if !songs.is_empty() { return Ok(songs); } }
         if let Ok(body) = self.fallback("/playmode/intelligence/list", data.clone(), false).await { let songs = extract_songs(&body); if !songs.is_empty() { return Ok(songs); } }
@@ -453,6 +460,7 @@ impl NeteaseClient {
     }
     /// Songs in the user's "liked" playlist (我喜欢的音乐).
     pub async fn liked_songs(&self, uid: i64) -> Result<Vec<MediaItem>> {
+        if self.has_session() { return self.liked_songs_official(uid).await; }
         let body = self.plain_json(&format!("https://music.163.com/api/song/like/get?uid={uid}")).await?;
         let ids: Vec<i64> = body.get("ids").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(Value::as_i64).collect();
         if ids.is_empty() { return Ok(vec![]); }
@@ -462,7 +470,8 @@ impl NeteaseClient {
     }
     /// Download a song to `dest` through the plain official URL. Returns the final URL used.
     pub async fn download_song(&self, id: i64, quality: Quality, dest: &std::path::Path) -> Result<String> {
-        let item = self.song_detail_plain(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))?;
+        return self.download_song_official(id, quality, dest).await;
+        #[allow(unreachable_code)] let item = self.song_detail_plain(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))?;
         let resolved = match self.song_url_plain(id, &item, quality).await { Ok(a) => a, Err(_) => self.song_url(id, quality).await? };
         if resolved.url.is_empty() { return Err(WPlayerError::Unavailable("无法获取下载地址".into())); }
         let resp = self.plain_http().get(&resolved.url).header("User-Agent", transport::UA).header("Referer", transport::BASE).send().await.map_err(net_err)?;
@@ -475,10 +484,11 @@ impl NeteaseClient {
     }
     /// Songs stored in the user's NetEase cloud drive.
     pub async fn cloud_drive(&self, limit: u32, offset: u32) -> Result<Vec<CloudSong>> {
+        if self.has_session() { return self.cloud_drive_official(limit, offset).await; }
         let q = Query::new().param("limit", &limit.to_string()).param("offset", &offset.to_string()).param("timestamp", &now_ms().to_string());
         let resp = self.client().user_cloud(&q).await.map_err(net_err)?;
         let arr = resp.body.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(arr.iter().filter_map(|s| { let mut item = song_to_item(s)?; item.badges.push("云盘".into()); let id = item.native_id.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0); Some(CloudSong { item, song_id: id, file_name: s.get("fileName").and_then(Value::as_str).unwrap_or("").to_string(), file_size: s.get("fileSize").and_then(Value::as_u64).unwrap_or(0) }) }).collect())
+        Ok(arr.iter().filter_map(|s| { let mut item = song_to_item(s)?; item.badges.push("云盘".into()); let id = item.native_id.as_deref().and_then(|v| v.parse().ok()).unwrap_or(0); Some(CloudSong { item, song_id: id, file_name: s.get("fileName").and_then(Value::as_str).unwrap_or("").to_string(), file_size: s.get("fileSize").and_then(Value::as_u64).unwrap_or(0), level: s.get("level").and_then(Value::as_str).unwrap_or("").to_string(), added_at: s.get("addTime").and_then(Value::as_i64).unwrap_or(0) }) }).collect())
     }
     /// EAPI transport probe (client encryption, mobile-style headers).
     pub async fn call_eapi(&self, path: &str, data: Value) -> Result<Value> { self.call_with(path, data, "eapi").await }
@@ -554,7 +564,7 @@ fn playlist_to_info(v: &Value) -> PlaylistInfo {
     PlaylistInfo { id: v.get("id").and_then(Value::as_i64).unwrap_or(0), name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
         cover_url: upgrade_cover(v.get("coverImgUrl").and_then(Value::as_str).unwrap_or("")).unwrap_or_default(), description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
         track_count: v.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as u32, play_count: v.get("playCount").and_then(Value::as_u64).unwrap_or(0),
-        creator: v.get("creator").and_then(|c| c.get("nickname")).and_then(Value::as_str).unwrap_or("网易云音乐").to_string(),
+        creator: v.get("creator").and_then(|c| c.get("nickname")).and_then(Value::as_str).unwrap_or("网易云音乐").to_string(), special_type: v.get("specialType").and_then(Value::as_i64).unwrap_or(0),
         update_frequency: v.get("updateFrequency").and_then(Value::as_str).unwrap_or("").to_string() }
 }
 

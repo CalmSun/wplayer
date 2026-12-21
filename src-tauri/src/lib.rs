@@ -271,14 +271,39 @@ async fn ne_download(state: St<'_>, song_id: i64, quality: Option<String>, name:
     let dir = state.data_dir.join("downloads").join("netease");
     std::fs::create_dir_all(&dir).map_err(err)?;
     let title = name.unwrap_or_else(|| format!("song-{song_id}"));
-    let safe: String = title.chars().map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let safe: String = title.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let safe = safe.trim().trim_end_matches('.').to_string();
+    let safe = if safe.is_empty() { format!("song-{song_id}") } else { safe };
     let path = dir.join(format!("{safe}.mp3"));
     let q = wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"));
     state.netease.download_song(song_id, q, &path).await.map_err(err)?;
+    // kaoyan-helper saves the synced lyric next to the audio file as .lrc
+    if let Ok(lyrics) = state.netease.lyric(song_id).await {
+        if !lyrics.lines.is_empty() {
+            let lrc = lyrics.lines.iter().map(|line| { let total = line.start_ms; let m = total / 60000; let sec = (total % 60000) as f64 / 1000.0; format!("[{:02}:{:05.2}]{}
+", m, sec, line.text) }).collect::<String>();
+            let _ = std::fs::write(path.with_extension("lrc"), lrc);
+        }
+    }
     Ok(path.to_string_lossy().to_string())
 }
+
 #[tauri::command]
 async fn ne_cloud_drive(state: St<'_>, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::CloudSong>, String> { state.netease.cloud_drive(limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn ne_cloud_all(state: St<'_>) -> Result<Vec<wplayer_netease::CloudSong>, String> {
+    // kaoyan-helper v3.2.3 loads every cloud page up to 100 pages so the count is complete.
+    let mut all: Vec<wplayer_netease::CloudSong> = Vec::new();
+    for page in 0..100u32 {
+        let chunk = state.netease.cloud_drive(200, page * 200).await.map_err(err)?;
+        let n = chunk.len();
+        if page == 0 && n == 0 { break; }
+        all.extend(chunk);
+        if n < 200 { break; }
+    }
+    Ok(all)
+}
+
 #[tauri::command]
 async fn ne_user_playlists(state: St<'_>, uid: i64, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::PlaylistInfo>, String> { state.netease.user_playlists(uid, limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
 
@@ -343,11 +368,23 @@ async fn bili_archive_like(state: St<'_>, aid: i64) -> Result<bool, String> { st
 #[tauri::command]
 async fn bili_favorite_folders(state: St<'_>, rid: i64, rtype: Option<u32>) -> Result<Vec<wplayer_bilibili::FavFolder>, String> { state.bilibili.favorite_folders(rid, rtype.unwrap_or(2)).await.map_err(err) }
 #[tauri::command]
+async fn bili_favorite_folder_create(state: St<'_>, title: String, description: Option<String>, private: Option<bool>) -> Result<wplayer_bilibili::FavFolder, String> { state.bilibili.folder_create(&title, description.as_deref().unwrap_or(""), private.unwrap_or(false)).await.map_err(err) }
+#[tauri::command]
+async fn bili_favorite_folder_delete(state: St<'_>, folder_id: i64) -> Result<(), String> { state.bilibili.folder_delete(folder_id).await.map_err(err) }
+#[tauri::command]
+async fn bili_favorite_folder_items(state: St<'_>, folder_id: i64, page: Option<u32>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.folder_items(folder_id, page.unwrap_or(1), limit.unwrap_or(24)).await.map_err(err) }
+#[tauri::command]
+async fn bili_folder_has_archive(state: St<'_>, mid: i64, folder_id: i64, aid: i64) -> Result<bool, String> { state.bilibili.folder_has_archive(mid, folder_id, aid).await.map_err(err) }
+#[tauri::command]
 async fn bili_favorite_deal(state: St<'_>, rid: i64, add: bool, folder_ids: Vec<i64>) -> Result<(), String> { state.bilibili.favorite_deal(rid, add, &folder_ids).await.map_err(err) }
 #[tauri::command]
 async fn bili_following(state: St<'_>, mid: i64) -> Result<Vec<wplayer_bilibili::UserSummary>, String> { state.bilibili.following(mid).await.map_err(err) }
 #[tauri::command]
 async fn bili_history(state: St<'_>, cursor: Option<u64>) -> Result<Vec<MediaItem>, String> { state.bilibili.history(cursor.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_watch_later_toggle(state: St<'_>, aid: i64, remove: Option<bool>) -> Result<(), String> { state.bilibili.watch_later_toggle(aid, remove.unwrap_or(false)).await.map_err(err) }
+#[tauri::command]
+async fn bili_is_in_later(state: St<'_>, aid: i64) -> Result<bool, String> { state.bilibili.is_in_watch_later(aid).await.map_err(err) }
 #[tauri::command]
 async fn bili_later(state: St<'_>) -> Result<Vec<MediaItem>, String> { state.bilibili.watch_later().await.map_err(err) }
 #[tauri::command]
@@ -486,9 +523,9 @@ pub fn run() {
             library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
             playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
             audio_load, audio_load_url, audio_cache_get, audio_cache_clear, audio_cache_ensure, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
-            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download,
+            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_all, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download,
             bili_popular, bili_ranking, bili_search, bili_search_filtered, bili_follow, bili_coin, bili_user_videos, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
-            bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
+            bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folder_create, bili_favorite_folder_delete, bili_favorite_folder_items, bili_folder_has_archive, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_watch_later_toggle, bili_is_in_later, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
             proxy_url, fetch_cover, open_external
         ])
         .run(tauri::generate_context!())

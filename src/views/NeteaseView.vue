@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Search, Play, Pause, ListPlus, Heart, LoaderCircle, Flame, TrendingUp, Sparkles, Radio, RefreshCw, Cloud, LogIn, ChevronLeft, Disc3, ArrowUpRight, MessageCircle, Clock3, Music2, ListMusic, LogOut } from 'lucide-vue-next'
 import { api, isTauri, type MediaItem, type PlaylistInfo, type NeComment } from '@/api'
 import { useNeteaseStore } from '@/stores/netease'
@@ -31,6 +31,7 @@ const recommendedSongs = ref<MediaItem[]>([])
 const likedSongs = ref<MediaItem[]>([])
 const cloudSongs = ref<any[]>([])
 const cloudLoading = ref(false)
+const cloudError = ref('')
 const intelligenceLoading = ref(false)
 const downloadBusy = ref('')
 const downloadMsg = ref('')
@@ -65,22 +66,57 @@ async function loginOut() { try { await api.neLogout(); player.toast('已退出�
 const account = computed(() => library.neteaseAccount)
 
 
-async function loadLiked() { if (!library.neteaseAccount) return; try { likedSongs.value = await api.neLikedSongs(library.neteaseAccount.uid) } catch { likedSongs.value = [] } }
-async function loadCloud() { if (!isTauri()) return; cloudLoading.value = true; try { cloudSongs.value = await api.neCloudDrive(100, 0) } catch (e) { player.toast((e as Error).message, 'error'); cloudSongs.value = [] } finally { cloudLoading.value = false } }
+async function loadLiked(force = false) {
+  if (!library.neteaseAccount) return
+  try { likedSongs.value = await api.neLikedSongs(library.neteaseAccount.uid) } catch (e) { if (force) player.toast((e as Error).message, 'error'); likedSongs.value = [] }
+}
+async function loadCloud(force = false) {
+  if (!isTauri()) return
+  if (cloudLoading.value && !force) return
+  cloudLoading.value = true; cloudError.value = ''
+  try { cloudSongs.value = await api.neCloudAll(); if (!cloudSongs.value.length && force) player.toast('音乐云盘为空，或接口需要重新登录', 'info') } catch (e) { cloudError.value = (e as Error).message || '音乐云盘加载失败'; player.toast(cloudError.value, 'error'); cloudSongs.value = [] } finally { cloudLoading.value = false }
+}
+function findLikedPlaylist(): PlaylistInfo | null {
+  return myPlaylists.value.find((p) => (p as any).specialType === 5 || /喜欢/.test(p.name)) ?? null
+}
+async function ensureMyPlaylists(): Promise<void> {
+  if (myPlaylists.value.length || !library.neteaseAccount) return
+  try { myPlaylists.value = await api.neUserPlaylists(library.neteaseAccount.uid) } catch { /* handled by caller */ }
+}
 async function startIntelligence() {
-  if (!ne.activePlaylist) return
-  const seed = player.current?.source === 'netease' ? Number(player.current.nativeId ?? player.current.id.replace('ne:', '')) : (ne.activeTracks[0] ? Number(ne.activeTracks[0].nativeId ?? ne.activeTracks[0].id.replace('ne:', '')) : 0)
-  if (!seed) { player.toast('请先播放一首歌作为种子', 'info'); return }
+  if (!library.neteaseAccount) { player.toast('请先登录网易云音乐后再开启心动模式', 'info'); return }
+  if (intelligenceLoading.value) return
+  await ensureMyPlaylists()
+  const liked = findLikedPlaylist()
+  if (!liked) { player.toast('未找到「我喜欢的音乐」歌单，无法确定心动模式的歌单', 'error'); return }
+  let seed = 0
+  const cur = player.current
+  if (cur?.source === 'netease') seed = Number(cur.nativeId ?? cur.id.replace('ne:', ''))
+  if (!seed && ne.activeTracks.length) seed = Number(ne.activeTracks[0].nativeId ?? ne.activeTracks[0].id.replace('ne:', ''))
+  if (!seed && likedSongs.value.length) seed = Number(likedSongs.value[0].nativeId ?? likedSongs.value[0].id.replace('ne:', ''))
+  if (!seed) { player.toast('请先播放一首歌曲作为心动模式的种子', 'info'); return }
   intelligenceLoading.value = true
-  try { const list = await api.neIntelligence(seed, ne.activePlaylist.id); if (list.length) { player.toast('心动模式已生成 ' + list.length + ' 首相似歌曲', 'success'); void player.playQueue(list, 0) } else player.toast('暂未获取到心动推荐', 'info') } catch (e) { player.toast((e as Error).message, 'error') } finally { intelligenceLoading.value = false }
+  try {
+    const list = await api.neIntelligence(seed, liked.id)
+    if (list.length) {
+      await player.playQueue(list, 0)
+      player.toast('心动模式已开启（智能推荐）：' + liked.name + '（' + list.length + ' 首）', 'success')
+    } else {
+      player.toast('心动模式暂未获取到推荐歌曲，请稍后重试', 'info')
+    }
+  } catch (e) { player.toast((e as Error).message || '心动模式开启失败', 'error') } finally { intelligenceLoading.value = false }
 }
 async function downloadSong(item: MediaItem) {
   const id = Number(item.nativeId ?? item.id.replace('ne:', ''))
   if (!id || downloadBusy.value) return
   downloadBusy.value = String(id); downloadMsg.value = ''
-  try { const path = await api.neDownload(id, quality.value, item.title + ' - ' + item.subtitle); downloadMsg.value = '已下载到：' + path; player.toast('下载完成：' + item.title, 'success') } catch (e) { player.toast((e as Error).message || '下载失败', 'error') } finally { downloadBusy.value = '' }
+  try { const path = await api.neDownload(id, quality.value, item.title + ' - ' + item.subtitle); downloadMsg.value = '已下载到：' + path; player.toast('下载完成（已同时保存歌词）：' + item.title, 'success') } catch (e) { player.toast((e as Error).message || '下载失败', 'error') } finally { downloadBusy.value = '' }
 }
 onMounted(async () => { await ne.init(); if (account.value) { void loadMine(); void loadLiked() } })
+watch(account, async (a, prev) => { if (a && !prev) { await loadMine(); void loadLiked(); if (tab.value === 'cloud') void loadCloud(true) } })
+async function handleGlobalHeartbeat() { await ensureMyPlaylists(); if (library.neteaseAccount) { await startIntelligence() } else { player.toast('请先登录网易云音乐后再开启心动模式', 'info') } }
+onMounted(() => window.addEventListener('wplayer:open-heartbeat', handleGlobalHeartbeat as EventListener))
+onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handleGlobalHeartbeat as EventListener))
 </script>
 
 <template>
@@ -92,6 +128,7 @@ onMounted(async () => { await ne.init(); if (account.value) { void loadMine(); v
         <p class="muted desc">发现好音乐 · 逐字歌词 · 320k / 无损 / Hi-Res · 由 Rust 原生适配 ncm-api-rs</p>
       </div>
       <div class="row gap-8">
+        <button v-if="account && player.current?.source === 'netease'" class="btn sm" :disabled="!!downloadBusy" title="下载当前播放歌曲到下载目录（同时保存歌词）" @click="downloadSong(player.current!)"><LoaderCircle v-if="!!downloadBusy" :size="13" class="spin" /><Cloud v-else :size="13" /> 下载当前歌曲</button>
         <div v-if="account" class="account-chip"><img v-if="account.avatarUrl" :src="account.avatarUrl" alt="" referrerpolicy="no-referrer" /><span>{{ account.nickname }}</span><button title="退出登录" @click="loginOut"><LogOut :size="13" /></button></div>
         <button v-else class="btn primary" @click="nav.openLogin('netease')"><LogIn :size="15" /> 扫码 / 手机登录</button>
       </div>
@@ -176,7 +213,7 @@ onMounted(async () => { await ne.init(); if (account.value) { void loadMine(); v
           </div>
           <div class="glass list-card" style="margin-top:16px">
             <div v-if="ne.tracksLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在载入曲目…</span></div>
-            <TrackRow v-for="(t, i) in ne.activeTracks" v-else :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" @like="openComments(t)" />
+            <TrackRow v-for="(t, i) in ne.activeTracks" v-else :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
           </div>
         </template>
         <div v-else class="empty"><div class="empty-icon"><Disc3 :size="28" /></div><h3>还没有选择歌单</h3><p>从「为你推荐」或「官方榜单」里挑一张开始吧。</p></div>
@@ -195,11 +232,20 @@ onMounted(async () => { await ne.init(); if (account.value) { void loadMine(); v
 
       <!-- Cloud drive -->
       <template v-else-if="tab === 'cloud'">
-        <div class="section-head"><div><div class="eyebrow">CLOUD DRIVE</div><h2><Cloud :size="19" /> 音乐云盘</h2></div><span class="muted sub">{{ cloudSongs.length }} 首</span></div>
+        <div class="section-head"><div><div class="eyebrow">CLOUD DRIVE</div><h2><Cloud :size="19" /> 音乐云盘</h2></div><div class="row gap-8"><span class="muted sub">{{ cloudLoading ? '正在加载…' : cloudSongs.length + ' 首' }}</span><button class="btn sm" :disabled="cloudLoading" @click="loadCloud(true)"><RefreshCw :size="13" :class="{ spin: cloudLoading }" /> 刷新</button></div></div>
         <div v-if="!account" class="empty"><div class="empty-icon"><Cloud :size="28" /></div><h3>登录后查看你的音乐云盘</h3><p>云盘歌曲由网易云账号同步，登录后即可查看。</p><button class="btn primary" @click="nav.openLogin('netease')"><LogIn :size="15" /> 登录网易云</button></div>
-        <div v-else-if="cloudLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在读取云盘…</span></div>
-        <div v-else-if="cloudSongs.length" class="glass list-card"><TrackRow v-for="(c, i) in cloudSongs" :key="c.songId + '-' + i" :item="c.item" :index="i" show-index show-cover @play="playItem" @add="addItem" /></div>
-        <div v-else class="empty small"><p>云盘暂时为空，或接口需要重新登录。</p></div>
+        <div v-else-if="cloudLoading && !cloudSongs.length" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在读取云盘（共全部页）…</span></div>
+        <div v-else-if="cloudError" class="err-banner glass"><span>{{ cloudError }}</span><button class="btn sm" @click="loadCloud(true)"><RefreshCw :size="14" /> 重试</button></div>
+        <template v-else-if="cloudSongs.length">
+          <div class="row gap-8" style="margin-bottom:12px">
+            <button class="btn primary sm" @click="player.playQueue(cloudSongs.map(c => c.item), 0)"><Play :size="14" fill="currentColor" /> 播放全部 {{ cloudSongs.length }} 首</button>
+            <button class="btn sm" @click="player.enqueue(cloudSongs.map(c => c.item))"><ListPlus :size="14" /> 加入队列</button>
+          </div>
+          <div class="glass list-card">
+            <TrackRow v-for="(c, i) in cloudSongs" :key="c.songId + '-' + i" :item="c.item" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+          </div>
+        </template>
+        <div v-else class="empty small"><div class="empty-icon"><Cloud :size="28" /></div><p>云盘中还没有歌曲，上传到网易云音乐云盘后点「刷新」即可看到。</p><button class="btn sm" @click="loadCloud(true)"><RefreshCw :size="14" /> 刷新</button></div>
       </template>
 
       <!-- Account -->
@@ -210,6 +256,7 @@ onMounted(async () => { await ne.init(); if (account.value) { void loadMine(); v
             <img class="acc-avatar" v-if="account.avatarUrl" :src="account.avatarUrl" alt="" referrerpolicy="no-referrer" />
             <div><div class="eyebrow">NETEASE ACCOUNT</div><h2>{{ account.nickname }}</h2><div class="muted">UID {{ account.uid }} · {{ account.vipType > 0 ? '黑胶会员' : '普通用户' }}</div></div>
           </div>
+          <div v-if="downloadMsg" class="muted small" style="margin:8px 4px">{{ downloadMsg }}</div>
           <section v-if="recommendedSongs.length" class="block">
             <div class="section-head"><div><div class="eyebrow">DAILY MIX</div><h2><Sparkles :size="19" /> 每日推荐歌曲</h2></div><button class="btn sm primary" @click="player.playQueue(recommendedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部</button></div>
             <div class="glass list-card"><TrackRow v-for="(t, i) in recommendedSongs.slice(0, 12)" :key="t.id" :item="t" :index="i" show-cover @play="playItem" @add="addItem" /></div>

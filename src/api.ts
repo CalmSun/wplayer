@@ -28,7 +28,7 @@ export interface ResolvedAudio { item: MediaItem; url: string; headers: [string,
 export interface NeteaseAccount { uid: number; nickname: string; avatarUrl: string; vipType: number }
 export interface PlaylistInfo { id: number; name: string; coverUrl: string; description: string; trackCount: number; playCount: number; creator: string; updateFrequency: string }
 export interface NeComment { id: string; user: string; avatar: string; content: string; likedCount: number; timeMs: number; repliedUser?: string | null }
-export interface CloudSong { item: MediaItem; songId: number; fileName: string; fileSize: number }
+export interface CloudSong { item: MediaItem; songId: number; fileName: string; fileSize: number; level?: string; addedAt?: number }
 export interface BiliNav { loggedIn: boolean; uname: string; mid: number; face: string; level: number }
 export interface StreamInfo { url: string; backupUrls: string[]; codecs: string; codecid: number; mimeType: string; width: number; height: number; bandwidth: number; id: number; frameRate: string }
 export interface PlayInfo { quality: number; acceptQuality: number[]; acceptDesc: string[]; videos: StreamInfo[]; audios: StreamInfo[]; progressive: StreamInfo[] }
@@ -137,6 +137,7 @@ export const api = {
   neComments: (id: number, limit = 30, offset = 0) => invoke<NeComment[]>('ne_comments', { id, limit, offset }),
   neCloudDrive: (limit = 50, offset = 0) => invoke<CloudSong[]>('ne_cloud_drive', { limit, offset }),
   neIntelligence: (songId: number, playlistId = 0) => invoke<MediaItem[]>('ne_intelligence', { songId, playlistId }),
+  neCloudAll: () => invoke<CloudSong[]>('ne_cloud_all'),
   neUserDetail: (uid: number) => invoke<Record<string, any>>('ne_user_detail', { uid }),
   neLikedSongs: (uid: number) => invoke<MediaItem[]>('ne_liked_songs', { uid }),
   neDownload: (songId: number, quality = 'exhigh', name?: string) => invoke<string>('ne_download', { songId, quality, name }),
@@ -170,6 +171,12 @@ export const api = {
   biliArchiveLikeSet: (aid: number, like: boolean) => invoke<void>('bili_archive_like_set', { aid, like }),
   biliFavoriteFolders: (rid: number, rtype = 2) => invoke<FavFolder[]>('bili_favorite_folders', { rid, rtype }),
   biliFavoriteDeal: (rid: number, add: boolean, folderIds: number[]) => invoke<void>('bili_favorite_deal', { rid, add, folderIds }),
+  biliFavoriteFolderCreate: (title: string, description = '', isPrivate = false) => invoke<FavFolder>('bili_favorite_folder_create', { title, description, private: isPrivate }),
+  biliFavoriteFolderDelete: (folderId: number) => invoke<void>('bili_favorite_folder_delete', { folderId }),
+  biliFavoriteFolderItems: (folderId: number, page = 1, limit = 24) => invoke<MediaItem[]>('bili_favorite_folder_items', { folderId, page, limit }),
+  biliFolderHasArchive: (mid: number, folderId: number, aid: number) => invoke<boolean>('bili_folder_has_archive', { mid, folderId, aid }),
+  biliWatchLaterToggle: (aid: number, remove = false) => invoke<void>('bili_watch_later_toggle', { aid, remove }),
+  biliIsInLater: (aid: number) => invoke<boolean>('bili_is_in_later', { aid }),
   biliFollowing: (mid: number) => invoke<UserSummary[]>('bili_following', { mid }),
   biliHistory: (cursor = 0) => invoke<MediaItem[]>('bili_history', { cursor }),
   biliLater: () => invoke<MediaItem[]>('bili_later'),

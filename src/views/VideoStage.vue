@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X, MessageSquareText, Star, ThumbsUp, Share2, Radio } from 'lucide-vue-next'
+import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X, MessageSquareText, Star, ThumbsUp, Share2, Radio, Coins, Bookmark, BookmarkCheck } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
@@ -33,6 +33,10 @@ const stats = ref({ fps: 0, dropped: 0, width: 0, height: 0 })
 const aid = ref(0)
 const isFav = ref(false)
 const isLikedVideo = ref(false)
+const coinBusy = ref(false)
+const coinOpen = ref(false)
+const inLater = ref(false)
+const laterBusy = ref(false)
 const relatedVideos = ref<any[]>([])
 const tags = ref<string[]>([])
 const favFolders = ref<{ id: number; title: string; mediaCount: number }[]>([])
@@ -57,7 +61,7 @@ function saveDmOptions() { try { localStorage.setItem('wplayer.danmakuOpts', JSO
 function applyDmOptions() { renderer?.setOptions(dmOpts.value); saveDmOptions() }
 
 // Any drawer/modal opened above the video hides the native mpv child window (WebView cannot paint over it); playback keeps running behind.
-const overlayOpen = computed(() => !!(nav.commentsOpen || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen))
+const overlayOpen = computed(() => !!(nav.commentsOpen || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen || descOpen.value || favOpen.value || coinOpen.value))
 const current = computed(() => player.current)
 const isBili = computed(() => current.value?.source === 'bilibili')
 const isNetease = computed(() => current.value?.source === 'netease')
@@ -109,6 +113,7 @@ async function initExtras() {
         api.biliTags(bvid).then((t) => { if (current.value?.id === c.id) tags.value = t }).catch(() => {})
         api.biliArchiveFavorite(aid.value).then((f) => { if (current.value?.id === c.id) isFav.value = f }).catch(() => {})
         api.biliArchiveLike(aid.value).then((f) => { if (current.value?.id === c.id) isLikedVideo.value = f }).catch(() => {})
+        api.biliIsInLater(aid.value).then((f) => { if (current.value?.id === c.id) inLater.value = f }).catch(() => {})
       }
       const subs = await api.biliSubtitles(bvid, c.cid, d?.aid ?? 0).catch(() => [])
       subtitles.value = subs
@@ -119,6 +124,14 @@ async function initExtras() {
 
 function openComments() { const c = current.value; if (!c || c.source !== 'bilibili') return; window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: aid.value || (c as any).aid || 0, title: c.title, subtitle: c.subtitle } })) }
 async function likeVideo() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能点赞视频', 'info'); return } try { const next = !isLikedVideo.value; await api.biliArchiveLikeSet(aid.value, next); isLikedVideo.value = next; player.toast(next ? '已点赞' : '已取消点赞', 'success') } catch (e) { player.toast((e as Error).message || '点赞失败', 'error') } }
+async function toggleLater() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能使用稍后再看', 'info'); return } if (laterBusy.value) return; laterBusy.value = true; try { const next = !inLater.value; await api.biliWatchLaterToggle(aid.value, !next); inLater.value = next; player.toast(next ? '已加入稍后再看' : '已从稍后再看移除', 'success') } catch (e) { player.toast((e as Error).message || '操作失败', 'error') } finally { laterBusy.value = false } }
+function openCoin() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能投币', 'info'); return } coinOpen.value = !coinOpen.value }
+async function coinVideo(multiply: number) {
+  if (!isBili.value || !aid.value || coinBusy.value) return
+  if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能投币', 'info'); return }
+  coinBusy.value = true
+  try { await api.biliCoin(aid.value, multiply, false); player.toast('已投 ' + multiply + ' 枚硬币，感谢支持 UP 主', 'success'); coinOpen.value = false } catch (e) { player.toast((e as Error).message || '投币失败，可能硬币不足或已投过币', 'error') } finally { coinBusy.value = false }
+}
 async function openFav() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能收藏视频', 'info'); return } try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2); favOpen.value = true } catch (e) { player.toast((e as Error).message, 'error') } }
 async function dealFav(folderId: number) { try { const add = !favSelected.value.includes(folderId); await api.biliFavoriteDeal(aid.value, add, [folderId]); favSelected.value = add ? [...favSelected.value, folderId] : favSelected.value.filter((x) => x !== folderId); isFav.value = favSelected.value.length > 0; player.toast(add ? '已收藏到「' + (favFolders.value.find((f) => f.id === folderId)?.title ?? '') + '」' : '已取消收藏', 'success') } catch (e) { player.toast((e as Error).message, 'error') } }
 function playRelated(v: any) { void player.playItem(v) }
@@ -324,7 +337,7 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
       </div>
       <div class="vs-top-actions">
         <span class="chip violet" v-if="isBili">哔哩哔哩</span>
-        <button v-if="isBili" class="glass-chip" :class="{ on: isLikedVideo }" title="点赞视频" @click="likeVideo"><ThumbsUp :size="15" :fill="isLikedVideo ? 'currentColor' : 'none'" /> {{ isLikedVideo ? '已赞' : '点赞' }}</button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: isLikedVideo }" title="点赞视频" @click="likeVideo"><ThumbsUp :size="15" :fill="isLikedVideo ? 'currentColor' : 'none'" /> {{ isLikedVideo ? '已赞' : '点赞' }}</button><div v-if="isBili" class="coin-wrap"><button class="glass-chip" title="给视频投币" @click="openCoin"><Coins :size="15" /> 投币</button>  <div v-if="coinOpen" class="coin-pop glass-strong"><div class="coin-title">投币支持 UP 主</div><button class="btn sm primary" :disabled="coinBusy" @click="coinVideo(1)">投 1 枚硬币</button><button class="btn sm" :disabled="coinBusy" @click="coinVideo(2)">投 2 枚硬币</button></div></div><button v-if="isBili" class="glass-chip" :class="{ on: inLater }" title="稍后再看" @click="toggleLater"><component :is="inLater ? BookmarkCheck : Bookmark" :size="15" /> {{ inLater ? '已在稍后再看' : '稍后再看' }}</button>
         <button v-if="isBili" class="glass-chip" :class="{ on: isFav }" title="收藏视频" @click="openFav"><Star :size="15" :fill="isFav ? 'currentColor' : 'none'" /> {{ isFav ? '已收藏' : '收藏' }}</button>
         <button v-if="isBili" class="glass-chip" title="查看评论" @click="openComments"><MessageSquareText :size="15" /> 评论</button>
         <button v-if="isBili" class="glass-chip" title="复制分享链接" @click="shareVideo"><Share2 :size="15" /></button>
@@ -439,6 +452,9 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
 </template>
 
 <style scoped>
+.coin-wrap { position: relative; display: inline-flex; }
+.coin-pop { position: absolute; top: 42px; right: 0; z-index: 20; display: flex; flex-direction: column; gap: 8px; padding: 12px; border-radius: 14px; min-width: 180px; }
+.coin-title { font-size: 12px; font-weight: 600; margin-bottom: 2px; }
 .video-stage { position: absolute; inset: 0; background: #03040a; overflow: hidden; display: flex; flex-direction: column; }
 /* While the native video surface is active, keep the stage below drawers/modals/queue (z-index tokens) so comments, login and EQ are never hidden behind the video window. */
 .video-stage { z-index: 5; }

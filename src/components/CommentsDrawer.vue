@@ -23,6 +23,7 @@ const more = ref(false)
 const cursor = ref('0')
 const mode = ref<'hot' | 'time'>('hot')
 const likedLocal = ref<Record<string, boolean>>({})
+const pendingLikes = ref<Record<string, boolean>>({})
 const repliesOpen = ref<Record<string, boolean>>({})
 const replies = ref<Record<string, any[]>>({})
 const repliesLoading = ref<Record<string, boolean>>({})
@@ -71,8 +72,20 @@ async function likeComment(c: any, fromHot = false) {
   const key = String(c.id)
   if (props.provider === 'netease') {
     if (!library.neteaseAccount) { player.toast('登录网易云音乐后才能给评论点赞', 'info'); return }
-    const next = !(likedLocal.value[key] ?? !!c.liked)
-    try { await api.neCommentLike(props.id, key, next); likedLocal.value = { ...likedLocal.value, [key]: next }; c.likedCount = Math.max(0, (c.likedCount ?? 0) + (next ? 1 : -1)); c.liked = next } catch (e) { player.toast((e as Error).message, 'error') }
+    if (pendingLikes.value[key]) return
+    const was = likedLocal.value[key] ?? !!c.liked
+    const next = !was
+    const prevCount = c.likedCount ?? 0
+    // 乐观更新界面，失败时严格回滚（与 kaoyan-helper 一致）
+    likedLocal.value = { ...likedLocal.value, [key]: next }; c.liked = next; c.likedCount = Math.max(0, prevCount + (next ? 1 : -1))
+    pendingLikes.value = { ...pendingLikes.value, [key]: true }
+    try {
+      await api.neCommentLike(props.id, key, next)
+      player.toast(next ? '已点赞这条评论' : '已取消点赞', 'success')
+    } catch (e) {
+      likedLocal.value = { ...likedLocal.value, [key]: was }; c.liked = was; c.likedCount = prevCount
+      player.toast((e as Error).message || '评论点赞失败，请稍后重试', 'error')
+    } finally { const p = { ...pendingLikes.value }; delete p[key]; pendingLikes.value = p }
   } else {
     if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能给评论点赞', 'info'); return }
     const aid = resolvedAid.value || props.aid || 0

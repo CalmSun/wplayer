@@ -442,12 +442,56 @@ impl BilibiliClient {
             if v.get("code").and_then(Value::as_i64) != Some(0) { break; }
             let arr = v.pointer("/data/list").and_then(Value::as_array).cloned().unwrap_or_default();
             if arr.is_empty() { break; }
-            for f in arr { all.push(FavFolder { id: f.get("id").and_then(Value::as_i64).unwrap_or(0), title: f.get("title").and_then(Value::as_str).unwrap_or("").to_string(), media_count: f.get("media_count").and_then(Value::as_i64).unwrap_or(0) }); }
+            for f in arr { all.push(FavFolder { id: f.get("id").and_then(Value::as_i64).unwrap_or(0), title: f.get("title").and_then(Value::as_str).unwrap_or("").to_string(), media_count: f.get("media_count").and_then(Value::as_i64).unwrap_or(0), attr: f.get("attr").and_then(Value::as_i64).unwrap_or(0) }); }
             let _ = rtype;
         }
         Ok(all)
     }
     /// Add or remove videos from favorite folders. Returns Err(AuthRequired) when not logged in.
+    /// Whether a video is already in a given favorite folder.
+    pub async fn folder_has_archive(&self, mid: i64, folder_id: i64, aid: i64) -> Result<bool> {
+        for page in 1..=5 {
+            let v = self.get_json(&format!("https://api.bilibili.com/x/v3/fav/resource/ids?media_id={folder_id}&pn={page}&ps=100&platform=web")).await?;
+            if v.get("code").and_then(Value::as_i64).unwrap_or(-1) != 0 { return Err(api_err(v.get("code").and_then(Value::as_i64).unwrap_or(-1), v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+            let arr = v.get("data").and_then(Value::as_array).cloned().unwrap_or_default();
+            let _ = mid;
+            if arr.iter().any(|x| x.get("id").and_then(Value::as_i64) == Some(aid)) { return Ok(true); }
+            if arr.len() < 100 { break; }
+        }
+        Ok(false)
+    }
+    /// Create a new favorite folder (csrf from bili_jct cookie).
+    pub async fn folder_create(&self, title: &str, intro: &str, private: bool) -> Result<FavFolder> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能创建收藏夹".into())); }
+        let form = [("title", title.to_string()), ("description", intro.to_string()), ("cover", String::new()), ("privacy", if private { "1".into() } else { "0".into() }), ("csrf", csrf)];
+        let resp = self.with_auth(self.http.post("https://api.bilibili.com/x/v3/fav/folder/add").header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&form).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let id = v.pointer("/data/id").and_then(Value::as_i64).or_else(|| v.pointer("/data/fid").and_then(Value::as_i64)).unwrap_or(0);
+        Ok(FavFolder { id, title: title.to_string(), media_count: 0, attr: if private { 1 } else { 0 } })
+    }
+    /// Delete a favorite folder and its videos.
+    pub async fn folder_delete(&self, folder_id: i64) -> Result<()> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能删除收藏夹".into())); }
+        let resp = self.with_auth(self.http.post("https://api.bilibili.com/x/v3/fav/folder/del").header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&[("media_ids", folder_id.to_string()), ("platform", "web".into()), ("csrf", csrf)]).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(())
+    }
+    /// Videos in a favorite folder (favorite content list).
+    pub async fn folder_items(&self, folder_id: i64, page: u32, limit: u32) -> Result<Vec<MediaItem>> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/v3/fav/resource/list?media_id={folder_id}&pn={page}&ps={limit}&platform=web&order=mtime")).await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let arr = v.pointer("/data/medias").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for m in arr { let bvid = m.get("bvid").and_then(Value::as_str).unwrap_or(""); if bvid.is_empty() { continue; } let title = m.get("title").and_then(Value::as_str).unwrap_or("").to_string(); let author = m.pointer("/upper/name").and_then(Value::as_str).or_else(|| m.get("author").and_then(Value::as_str)).or_else(|| m.get("upper").and_then(Value::as_str)).unwrap_or("").to_string(); let mut pic = m.get("cover").and_then(Value::as_str).unwrap_or("").to_string(); if pic.is_empty() { pic = m.get("pic").and_then(Value::as_str).unwrap_or("").to_string(); } let cover = if let Some(r) = pic.strip_prefix("//") { format!("https://{r}") } else { pic }; let dur_s = m.get("duration").and_then(Value::as_u64).unwrap_or(0); let mut item = MediaItem { id: format!("bili:{bvid}"), source: Source::Bilibili, kind: MediaKind::Video, title, subtitle: author.clone(), artists: vec![Artist { name: author, id: None }], album: None, cover_url: if cover.is_empty() { None } else { Some(cover) }, duration_ms: dur_s * 1000, badges: vec!["B站".into(), "收藏".into()], native_id: Some(bvid.to_string()), cid: None, web_url: Some(format!("https://www.bilibili.com/video/{bvid}")), local_path: None }; item.badges.push(format!("播放 {}", m.get("cnt_info").and_then(|c| c.get("play")).and_then(Value::as_u64).unwrap_or(0))); out.push(item); }
+        Ok(out)
+    }
     pub async fn favorite_deal(&self, rid: i64, add: bool, folder_ids: &[i64]) -> Result<()> {
         let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
         if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能收藏".into())); }
@@ -494,6 +538,27 @@ impl BilibiliClient {
         Ok(arr.iter().filter_map(|e| video_to_item(e)).collect())
     }
     /// Dynamic feed (followed uploaders' new videos).
+    /// Add (aid) or remove (remove=true) a video from 稍后再看.
+    pub async fn watch_later_toggle(&self, aid: i64, remove: bool) -> Result<()> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能操作稍后再看".into())); }
+        let resp = if remove {
+            self.http.post("https://api.bilibili.com/x/v2/history/toview/del").header("Referer", REFERER).header("Origin", "https://www.bilibili.com").header("Cookie", self.cookie_header_value()).form(&[("aid", aid.to_string()), ("csrf", csrf)]).send().await.map_err(http_err)?
+        } else {
+            self.http.post("https://api.bilibili.com/x/v2/history/toview/add").header("Referer", REFERER).header("Origin", "https://www.bilibili.com").header("Cookie", self.cookie_header_value()).form(&[("aid", aid.to_string()), ("csrf", csrf)]).send().await.map_err(http_err)?
+        };
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(())
+    }
+    /// Whether the logged-in user has already added an archive to 稍后再看.
+    pub async fn is_in_watch_later(&self, aid: i64) -> Result<bool> {
+        let v = self.get_json("https://api.bilibili.com/x/v2/history/toview/web").await?;
+        if v.get("code").and_then(Value::as_i64) != Some(0) { return Ok(false); }
+        Ok(v.pointer("/data/list").and_then(Value::as_array).map(|a| a.iter().any(|x| x.get("aid").and_then(Value::as_i64) == Some(aid))).unwrap_or(false))
+    }
+
     pub async fn dynamic_feed(&self) -> Result<Vec<MediaItem>> {
         let v = self.get_json("https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/get_dynamic_list?features=itemOpusStyle&offset=&type=8&uid=0").await?;
         let arr = v.pointer("/data/cards").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -581,7 +646,7 @@ pub struct CommentPage { pub hot: Vec<CommentReply>, pub replies: Vec<CommentRep
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct FavFolder { pub id: i64, pub title: String, pub media_count: i64 }
+pub struct FavFolder { pub id: i64, pub title: String, pub media_count: i64, #[serde(default)] pub attr: i64 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

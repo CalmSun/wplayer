@@ -12,7 +12,7 @@ use super::transport;
 use super::{net_err, parse_lyric_body, playlist_to_info, prov_err, song_to_item, NeteaseClient, PlaylistInfo, Quality};
 
 impl NeteaseClient {
-    async fn plain_json(&self, url: &str) -> Result<Value> {
+    pub(crate) async fn plain_json(&self, url: &str) -> Result<Value> {
         let resp = self
             .plain_http()
             .get(url)

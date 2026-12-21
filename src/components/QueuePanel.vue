@@ -24,7 +24,7 @@ function onDrop(i: number) { if (dragIndex.v >= 0) { player.moveInQueue(dragInde
       </div>
       <div class="row gap-8">
         <button v-if="player.queue.length" class="icon-btn" title="清空队列" @click="player.clearQueue()"><Trash2 :size="16" /></button>
-        <button class="icon-btn" title="关闭" @click="nav.queueOpen = false"><X :size="18" /></button>
+        <button class="icon-btn" title="关闭" @click="nav.toggleQueue()"><X :size="18" /></button>
       </div>
     </div>
     <div v-if="player.queue.length === 0" class="empty">

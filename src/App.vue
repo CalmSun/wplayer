@@ -23,7 +23,8 @@ const library = useLibraryStore()
 const nav = useNavStore()
 const route = useRoute()
 const comments = ref<{ target: string; provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string }>({ target: '', provider: 'netease', id: 0, title: '' })
-function openComments(payload: typeof comments.value) { comments.value = payload }
+function openComments(payload: typeof comments.value) { comments.value = payload; nav.commentsOpen = true; nav.bumpOverlay() }
+function closeComments() { comments.value = { target: '', provider: 'netease', id: 0, title: '' }; nav.commentsOpen = false; nav.bumpOverlay() }
 function openLogin(provider: 'netease' | 'bilibili') { nav.openLogin(provider) }
 
 // Any navigation away from the overlays returns to the routed pages (playback keeps running).
@@ -33,7 +34,7 @@ watch(() => route.fullPath, () => { if (player.stage !== 'pages' && !player.isVi
 function onKey(e: KeyboardEvent) {
   const tag = (e.target as HTMLElement)?.tagName
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable
-  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); nav.paletteOpen = true; return }
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); nav.paletteOpen = true; nav.bumpOverlay(); return }
   if (typing) { if (e.key === 'Escape') (e.target as HTMLElement).blur(); return }
   switch (e.key) {
     case ' ':
@@ -48,10 +49,13 @@ function onKey(e: KeyboardEvent) {
       if (player.current && !player.isVideo) { if (player.stage !== 'now') player.openNowStage(); void nav.toggleFullPlayer() }
       break
     case 'Escape':
-      if (nav.paletteOpen) nav.paletteOpen = false
+      if (nav.paletteOpen) { nav.paletteOpen = false; nav.bumpOverlay() }
       else if (nav.loginOpen) nav.closeLogin()
+      else if (comments.value.target) closeComments()
+      else if (player.eqOpen) { player.eqOpen = false; nav.bumpOverlay() }
+      else if (nav.queueOpen) nav.toggleQueue()
       else if (player.stage === 'now' || player.stage === 'video') { if (nav.isFullscreen) void nav.toggleFullPlayer(); player.backToPages() }
-      else if (nav.queueOpen) nav.queueOpen = false
+      else if (nav.queueOpen) nav.toggleQueue()
       break
   }
 }
@@ -60,7 +64,7 @@ let offFullscreen: (() => void) | null = null
 onMounted(async () => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('wplayer:comments', ((e: CustomEvent) => openComments(e.detail)) as EventListener)
-  window.addEventListener('wplayer:eq', () => { player.eqOpen = !player.eqOpen })
+  window.addEventListener('wplayer:eq', () => { player.eqOpen = !player.eqOpen; nav.bumpOverlay() })
   window.addEventListener('wplayer:lyrics', () => { void player.toggleDesktopLyrics() })
   player.restoreHistory()
   void player.init()
@@ -118,7 +122,7 @@ watchEffect(() => {
     <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
     <CommandPalette />
     <EqualizerPanel />
-    <CommentsDrawer v-if="comments.target" :provider="comments.provider" :id="comments.id" :aid="comments.aid" :bvid="comments.bvid" :title="comments.title" :subtitle="comments.subtitle" @close="comments.target = ''" />
+    <CommentsDrawer v-if="comments.target" :provider="comments.provider" :id="comments.id" :aid="comments.aid" :bvid="comments.bvid" :title="comments.title" :subtitle="comments.subtitle" @close="closeComments" />
     <LoginModal v-if="nav.loginOpen" :initial-provider="nav.loginProvider" @close="nav.closeLogin()" />
     <ToastHost />
   </div>

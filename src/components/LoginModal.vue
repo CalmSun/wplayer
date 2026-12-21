@@ -202,7 +202,7 @@ const accountName = computed(() => provider.value === 'netease' ? library.neteas
 </template>
 
 <style scoped>
-.login-backdrop { position: fixed; inset: 0; z-index: 160; background: rgba(3,5,12,0.6); backdrop-filter: blur(10px); display: grid; place-items: center; }
+.login-backdrop { position: fixed; inset: 0; z-index: var(--z-login, 160); background: rgba(3,5,12,0.6); backdrop-filter: blur(10px); display: grid; place-items: center; }
 .cookie-area { display: flex; flex-direction: column; gap: 10px; }
 .cookie-input { width: 100%; resize: vertical; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 14px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--text-hi); }
 .login { position: relative; width: min(620px, 92vw); border-radius: 30px; padding: 30px 32px 28px; box-shadow: var(--shadow-deep); }

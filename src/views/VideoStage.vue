@@ -9,6 +9,7 @@ import { DanmakuRenderer, DEFAULT_DANMAKU_OPTIONS, type DanmakuOptions } from '@
 
 const player = usePlayerStore()
 const nav = useNavStore()
+// Any drawer/modal opened above the video stage hides the native child window (the webview cannot draw over it), while playback keeps running.
 const library = useLibraryStore()
 const wrap = ref<HTMLDivElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
@@ -55,6 +56,8 @@ function loadDmOptions(): Partial<DanmakuOptions> { try { return JSON.parse(loca
 function saveDmOptions() { try { localStorage.setItem('wplayer.danmakuOpts', JSON.stringify(dmOpts.value)); } catch { /* ignore */ } }
 function applyDmOptions() { renderer?.setOptions(dmOpts.value); saveDmOptions() }
 
+// Any drawer/modal opened above the video hides the native mpv child window (WebView cannot paint over it); playback keeps running behind.
+const overlayOpen = computed(() => !!(nav.commentsOpen || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen))
 const current = computed(() => player.current)
 const isBili = computed(() => current.value?.source === 'bilibili')
 const isNetease = computed(() => current.value?.source === 'netease')
@@ -81,6 +84,7 @@ onMounted(() => {
   startFpsMeter()
   startMpvSync()
   window.addEventListener('resize', syncMpvBounds)
+  watch(overlayOpen, (open) => { player.mpvSurfaceHidden = open; syncMpvBounds() })
   if (current.value) void initExtras()
 })
 onBeforeUnmount(() => {
@@ -128,7 +132,7 @@ function syncMpvBounds() {
   const dpr = window.devicePixelRatio || 1
   // Leave the top and bottom strips free for the control overlays; the native child window cannot be overdrawn by the webview.
   const topInset = 58; const bottomInset = Math.min(110, Math.round(r.height * 0.14))
-  const visible = player.mpvActive && player.stage === 'video' && r.width > 8 && r.height > topInset + bottomInset + 40
+  const visible = player.mpvActive && player.stage === 'video' && !overlayOpen.value && r.width > 8 && r.height > topInset + bottomInset + 40
   const vy = r.top + topInset; const vh = Math.max(1, r.height - topInset - bottomInset)
   void api.mpvSetBounds(Math.round(r.left * dpr), Math.round(vy * dpr), Math.round(r.width * dpr), Math.round(vh * dpr), visible).catch(() => {})
 }
@@ -436,6 +440,8 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
 
 <style scoped>
 .video-stage { position: absolute; inset: 0; background: #03040a; overflow: hidden; display: flex; flex-direction: column; }
+/* While the native video surface is active, keep the stage below drawers/modals/queue (z-index tokens) so comments, login and EQ are never hidden behind the video window. */
+.video-stage { z-index: 5; }
 .vs-backdrop { position: absolute; inset: 0; background: radial-gradient(60% 60% at 50% 45%, color-mix(in srgb, var(--accent-b) 26%, #05070f), #03040a 80%); }
 .vs-video { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: transparent; will-change: transform; transform: translateZ(0); }
 .mpv-surface { position: absolute; z-index: 1; left: 0; right: 0; top: 0; bottom: 0; background: transparent; pointer-events: none; }

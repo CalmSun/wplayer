@@ -43,7 +43,7 @@ onBeforeUnmount(() => unlisten?.())
     </div>
 
     <div class="tb-center" data-tauri-drag-region>
-      <button class="omni" @click="nav.paletteOpen = true">
+      <button class="omni" @click="nav.paletteOpen = true; nav.bumpOverlay()">
         <Search :size="15" />
         <span class="grow ellipsis">搜索本地、网易云、哔哩哔哩…</span>
         <kbd>Ctrl K</kbd>
@@ -70,7 +70,7 @@ onBeforeUnmount(() => unlisten?.())
         </button>
       </div>
       <button class="icon-btn" title="桌面歌词" :class="{ active: player.lyricsWindowOpen }" @click="player.toggleDesktopLyrics()"><MonitorUp :size="16" /></button>
-      <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="player.eqOpen = !player.eqOpen"><SlidersHorizontal :size="16" /></button>
+      <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="player.eqOpen = !player.eqOpen; nav.bumpOverlay()"><SlidersHorizontal :size="16" /></button>
       <button class="icon-btn" :title="nav.theme === 'dark' ? '切换晨光主题' : '切换极夜主题'" @click="nav.toggleTheme()">
         <Moon v-if="nav.theme === 'dark'" :size="16" /><Sun v-else :size="16" />
       </button>

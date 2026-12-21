@@ -50,6 +50,8 @@ export const usePlayerStore = defineStore('player', {
     lyricsWindowOpen: false,
     eqOpen: false,
     mpvActive: false,
+    /** True while a drawer/modal is open over the video; the native surface is hidden but playback continues. */
+    mpvSurfaceHidden: false,
     mpvHwdec: '',
     mpvVo: '',
     mpvSubtitle: '',

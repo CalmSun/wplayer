@@ -22,10 +22,13 @@ export const useNavStore = defineStore('nav', {
     lyricsMode: 'off' as 'off' | 'desktop' | 'taskbar',
     eqOpen: false,
     commentsOpen: false,
+    /** Incremented whenever a drawer/modal toggles; the native mpv surface watches it to hide itself. */
+    overlayTick: 0,
   }),
   actions: {
-    openLogin(provider: 'netease' | 'bilibili') { this.loginProvider = provider; this.loginOpen = true },
-    closeLogin() { this.loginOpen = false },
+    bumpOverlay() { this.overlayTick++ },
+    openLogin(provider: 'netease' | 'bilibili') { this.loginProvider = provider; this.loginOpen = true; this.bumpOverlay() },
+    closeLogin() { this.loginOpen = false; this.bumpOverlay() },
     go(view: ViewName, opts: { playlistId?: string; title?: string } = {}) {
       if (this.view !== view) this.previousView = this.view
       this.view = view
@@ -41,7 +44,7 @@ export const useNavStore = defineStore('nav', {
     },
     back() { this.view = this.previousView === this.view ? 'home' : this.previousView },
     toggleTheme() { this.theme = this.theme === 'dark' ? 'light' : 'dark'; localStorage.setItem('wplayer.theme', this.theme) },
-    toggleQueue() { this.queueOpen = !this.queueOpen },
+    toggleQueue() { this.queueOpen = !this.queueOpen; this.bumpOverlay() },
     toggleSidebar() { this.sidebarVisible = !this.sidebarVisible },
     async toggleFullPlayer() {
       if (!isTauri()) return

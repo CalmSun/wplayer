@@ -81,7 +81,7 @@ onBeforeUnmount(() => { /* nothing */ })
         </div>
         <button v-if="player.current && (player.current.source === 'netease' || player.current.source === 'bilibili')" class="pill-btn" title="查看评论" @click="openComments"><MessageSquareText :size="14" /> 评论</button>
         <button v-if="player.current && !player.isVideo" class="pill-btn" :class="{ on: player.lyricsWindowOpen }" title="桌面歌词" @click="player.toggleDesktopLyrics()"><MonitorUp :size="14" /> 桌面歌词</button>
-        <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="player.eqOpen = !player.eqOpen"><AudioLines :size="17" /></button>
+        <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="player.eqOpen = !player.eqOpen; nav.bumpOverlay()"><AudioLines :size="17" /></button>
         <button class="icon-btn" title="沉浸全屏" @click="goFullscreen"><Minimize2 v-if="nav.isFullscreen" :size="17" /><Maximize2 v-else :size="17" /></button>
         <button class="icon-btn" title="收起播放页 (Esc)" @click="close"><ChevronDown :size="20" /></button>
       </div>

@@ -56,7 +56,7 @@ async function toggleLike() {
 }
 function toggleStage() { if (!player.current) return; if (player.isVideo) { player.stage === 'video' ? player.backToPages() : player.showVideoStage() } else { player.stage === 'now' ? player.backToPages() : player.openNowStage() } }
 function openComments() { const c = player.current; if (!c) return; if (c.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(c.nativeId ?? c.id.replace('ne:', '')), title: c.title, subtitle: c.subtitle } })); else if (c.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: c.nativeId ?? c.id.replace('bili:', ''), title: c.title, subtitle: c.subtitle } })); else player.toast('本地媒体暂无在线评论', 'info') }
-function openEq() { player.eqOpen = !player.eqOpen }
+function openEq() { player.eqOpen = !player.eqOpen; nav.bumpOverlay() }
 function goFull() { if (player.stage === 'now') { void nav.toggleFullPlayer() } else if (player.current && !player.isVideo) { player.openNowStage() } }
 onMounted(() => { /* state comes from store */ })
 </script>

@@ -16,7 +16,7 @@ const player = usePlayerStore()
 </template>
 
 <style scoped>
-.toast-host { position: fixed; z-index: 200; top: 58px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
+.toast-host { position: fixed; z-index: var(--z-toast, 200); top: 58px; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column; gap: 8px; align-items: center; pointer-events: none; }
 .toast { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-radius: 14px; font-size: 13px; font-weight: 550; box-shadow: var(--shadow-deep); max-width: 520px; }
 .toast.success :deep(svg) { color: var(--accent-a); }
 .toast.error :deep(svg) { color: #ff8a9c; }

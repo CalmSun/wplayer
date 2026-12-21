@@ -39,10 +39,10 @@ interface Row { key: string; group: string; icon: any; title: string; sub: strin
 const rows = computed<Row[]>(() => {
   const out: Row[] = []
   for (const c of commands.value) out.push({ key: c.id, group: '命令', icon: c.icon, title: c.label, sub: 'Enter', run: c.run })
-  for (const t of localTracks.value) out.push({ key: t.id, group: '本地音乐', icon: HardDrive, title: t.title, sub: t.artist + (t.album ? ' · ' + t.album : ''), badge: t.format, run: () => { void player.playItem(library.trackToItem(t)); nav.paletteOpen = false } })
-  for (const v of localVideos.value) out.push({ key: v.id, group: '本地视频', icon: HardDrive, title: v.title, sub: v.format, badge: '视频', run: () => { void player.playItem(library.videoToItem(v)); nav.paletteOpen = false } })
-  for (const s of remoteSongs.value) out.push({ key: s.id, group: '网易云音乐', icon: Cloud, title: s.title, sub: s.subtitle, badge: s.badges?.[0], run: () => { void player.playItem(s); nav.paletteOpen = false } })
-  for (const v of remoteVideos.value) out.push({ key: v.id, group: '哔哩哔哩', icon: Tv, title: v.title, sub: v.subtitle, badge: '视频', run: () => { void player.playItem(v); nav.paletteOpen = false } })
+  for (const t of localTracks.value) out.push({ key: t.id, group: '本地音乐', icon: HardDrive, title: t.title, sub: t.artist + (t.album ? ' · ' + t.album : ''), badge: t.format, run: () => { void player.playItem(library.trackToItem(t)); nav.paletteOpen = false; nav.bumpOverlay() } })
+  for (const v of localVideos.value) out.push({ key: v.id, group: '本地视频', icon: HardDrive, title: v.title, sub: v.format, badge: '视频', run: () => { void player.playItem(library.videoToItem(v)); nav.paletteOpen = false; nav.bumpOverlay() } })
+  for (const s of remoteSongs.value) out.push({ key: s.id, group: '网易云音乐', icon: Cloud, title: s.title, sub: s.subtitle, badge: s.badges?.[0], run: () => { void player.playItem(s); nav.paletteOpen = false; nav.bumpOverlay() } })
+  for (const v of remoteVideos.value) out.push({ key: v.id, group: '哔哩哔哩', icon: Tv, title: v.title, sub: v.subtitle, badge: '视频', run: () => { void player.playItem(v); nav.paletteOpen = false; nav.bumpOverlay() } })
   return out
 })
 const grouped = computed(() => {
@@ -69,19 +69,19 @@ watch(query, () => {
 })
 function move(d: number) { if (!rows.value.length) return; selected.value = (selected.value + d + rows.value.length) % rows.value.length; nextTick(() => document.querySelector('.cmd-row.selected')?.scrollIntoView({ block: 'nearest' })) }
 function choose(row?: Row) { const r = row ?? rows.value[selected.value]; if (r) r.run() }
-function searchEverything() { const kw = query.value.trim(); if (!kw) return; nav.searchQuery = kw; nav.globalSearchSeed++; nav.paletteOpen = false; nav.go('search') }
+function searchEverything() { const kw = query.value.trim(); if (!kw) return; nav.searchQuery = kw; nav.globalSearchSeed++; nav.paletteOpen = false; nav.bumpOverlay(); nav.go('search') }
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="cmd">
-      <div v-if="nav.paletteOpen" class="cmd-backdrop" @pointerdown.self="nav.paletteOpen = false">
+      <div v-if="nav.paletteOpen" class="cmd-backdrop" @pointerdown.self="nav.paletteOpen = false; nav.bumpOverlay()">
         <div class="cmd glass-strong">
           <div class="cmd-input">
             <Search :size="19" />
-            <input ref="input" v-model="query" placeholder="搜索本地曲库、网易云音乐、哔哩哔哩，或输入命令…" spellcheck="false" @keydown.esc="nav.paletteOpen = false" @keydown.up.prevent="move(-1)" @keydown.down.prevent="move(1)" @keydown.enter.prevent="choose()" />
+            <input ref="input" v-model="query" placeholder="搜索本地曲库、网易云音乐、哔哩哔哩，或输入命令…" spellcheck="false" @keydown.esc="nav.paletteOpen = false; nav.bumpOverlay()" @keydown.up.prevent="move(-1)" @keydown.down.prevent="move(1)" @keydown.enter.prevent="choose()" />
             <span v-if="searching" class="mono searching">搜索中…</span>
-            <button v-else class="icon-btn" @click="nav.paletteOpen = false"><X :size="17" /></button>
+            <button v-else class="icon-btn" @click="nav.paletteOpen = false; nav.bumpOverlay()"><X :size="17" /></button>
           </div>
           <div class="cmd-results">
             <template v-for="(items, group) in grouped" :key="group">

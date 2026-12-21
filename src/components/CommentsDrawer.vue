@@ -1,14 +1,16 @@
 <script setup lang="ts">
 // Universal comments drawer for NetEase songs and Bilibili videos.
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { X, Heart, MessageCircle, LoaderCircle, Send, Flame, Clock3, ThumbsUp, CornerDownRight, ChevronDown, RefreshCw } from 'lucide-vue-next'
 import { api, isTauri } from '@/api'
 import { usePlayerStore } from '@/stores/player'
+import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 
 const props = defineProps<{ provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string }>()
 const emit = defineEmits<{ close: [] }>()
 const player = usePlayerStore()
+const nav = useNavStore()
 const library = useLibraryStore()
 const resolvedAid = ref(0)
 const loading = ref(false)
@@ -96,7 +98,8 @@ async function sendReply() {
 }
 function openUser(mid?: number, name?: string) { player.toast('用户：' + (name ?? ''), 'info') }
 watch(() => [props.id, props.provider, props.bvid], () => { resolvedAid.value = 0; void load(true) })
-onMounted(() => { void load(true) })
+onMounted(() => { nav.bumpOverlay(); void load(true) })
+onBeforeUnmount(() => { nav.bumpOverlay() })
 </script>
 
 <template>
@@ -180,7 +183,7 @@ onMounted(() => { void load(true) })
 </template>
 
 <style scoped>
-.cmb-backdrop { position: fixed; inset: 0; z-index: 145; background: rgba(3,5,12,0.5); backdrop-filter: blur(5px); display: flex; justify-content: flex-end; }
+.cmb-backdrop { position: fixed; inset: 0; z-index: var(--z-comments, 145); background: rgba(3,5,12,0.5); backdrop-filter: blur(5px); display: flex; justify-content: flex-end; }
 .cmb { width: min(500px, 94vw); height: 100%; display: flex; flex-direction: column; border-radius: 28px 0 0 28px; border-left: 1px solid var(--glass-stroke); box-shadow: var(--shadow-deep); overflow: hidden; }
 .cmb-head { display: flex; align-items: flex-start; gap: 8px; padding: 20px 14px 12px 24px; border-bottom: 1px solid var(--glass-stroke); }
 .eyebrow { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.22em; color: var(--accent-a); margin-bottom: 4px; }

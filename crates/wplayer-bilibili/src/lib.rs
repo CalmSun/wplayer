@@ -200,16 +200,65 @@ impl BilibiliClient {
         Ok(items)
     }
     /// WBI-signed video search, with unsigned fallback.
-    pub async fn search(&self, keyword: &str, limit: u32, page: u32) -> Result<Vec<MediaItem>> {
-        let v = self.get_signed("https://api.bilibili.com/x/web-interface/wbi/search/type", &[("search_type", "video".into()), ("keyword", keyword.into()), ("page", page.to_string()), ("page_size", limit.to_string())]).await?;
+    pub async fn search(&self, keyword: &str, limit: u32, page: u32) -> Result<Vec<MediaItem>> { self.search_filtered(keyword, limit, page, None, None).await }
+    /// Video search with optional ordering (totalrank/click/pubdate/dm/stow) and duration bucket (1:<10min 2:10-30 3:30-60 4:>60).
+    pub async fn search_filtered(&self, keyword: &str, limit: u32, page: u32, order: Option<&str>, duration: Option<u32>) -> Result<Vec<MediaItem>> {
+        let mut params: Vec<(&str, String)> = vec![("search_type", "video".into()), ("keyword", keyword.into()), ("page", page.to_string()), ("page_size", limit.to_string())];
+        if let Some(o) = order { if !o.is_empty() { params.push(("order", o.into())); } }
+        if let Some(d) = duration { if d > 0 { params.push(("duration", d.to_string())); } }
+        let v = self.get_signed("https://api.bilibili.com/x/web-interface/wbi/search/type", &params).await?;
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        let mut extra = String::new();
+        if let Some(o) = order { if !o.is_empty() { extra.push_str(&format!("&order={o}")); } }
+        if let Some(d) = duration { if d > 0 { extra.push_str(&format!("&duration={d}")); } }
         if code != 0 {
-            let v2 = self.get_json(&format!("https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword={}&page={page}", urlencoding::encode(keyword))).await?;
+            let v2 = self.get_json(&format!("https://api.bilibili.com/x/web-interface/search/type?search_type=video&keyword={}&page={page}{extra}", urlencoding::encode(keyword))).await?;
             let c2 = v2.get("code").and_then(Value::as_i64).unwrap_or(-1);
             if c2 != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
             return Ok(v2.pointer("/data/result").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(search_result_to_item).collect());
         }
         Ok(v.pointer("/data/result").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(search_result_to_item).collect())
+    }
+    /// Follow (act=1) or unfollow (act=2) a user.
+    pub async fn follow_user(&self, mid: i64, follow: bool) -> Result<()> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号".into())); }
+        let form = [("fid", mid.to_string()), ("act", if follow { "1".into() } else { "2".into() }), ("re_src", "11".into()), ("csrf", csrf)];
+        let resp = self.with_auth(self.http.post("https://api.bilibili.com/x/relation/modify").header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&form).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(())
+    }
+    /// Give coins to a video. `multiply` is 1 or 2; `also_like` also likes the video.
+    pub async fn coin_video(&self, aid: i64, multiply: u32, also_like: bool) -> Result<()> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能投币".into())); }
+        let form = [("aid", aid.to_string()), ("multiply", multiply.clamp(1, 2).to_string()), ("select_like", if also_like { "1".into() } else { "0".into() }), ("csrf", csrf)];
+        let resp = self.with_auth(self.http.post("https://api.bilibili.com/x/web-interface/coin/add").header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&form).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(())
+    }
+    /// A user's submitted videos (space archive list).
+    pub async fn user_videos(&self, mid: i64, page: u32) -> Result<Vec<MediaItem>> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/space/arc/search?mid={mid}&pn={page}&ps=24&order=pubdate")).await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let list = v.pointer("/data/list/vlist").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for x in list {
+            let bvid = x.get("bvid").and_then(Value::as_str).unwrap_or("").to_string();
+            if bvid.is_empty() { continue; }
+            let title = clean_title(x.get("title").and_then(Value::as_str).unwrap_or(""));
+            let author = x.get("author").and_then(Value::as_str).unwrap_or("").to_string();
+            let pic = x.get("pic").and_then(Value::as_str).unwrap_or("").to_string();
+            let duration = x.get("length").and_then(Value::as_str).map(parse_hms).unwrap_or(0);
+            let cover = if let Some(rest) = pic.strip_prefix("//") { format!("https://{rest}") } else { pic };
+            out.push(MediaItem { id: format!("bili:{bvid}"), source: Source::Bilibili, kind: MediaKind::Video, title, subtitle: author.clone(), artists: vec![Artist { name: author, id: None }], album: None, cover_url: if cover.is_empty() { None } else { Some(cover) }, duration_ms: duration, badges: vec!["B站".into()], native_id: Some(bvid.clone()), cid: None, web_url: Some(format!("https://www.bilibili.com/video/{bvid}")), local_path: None });
+        }
+        Ok(out)
     }
     /// Video details including pages (parts).
     pub async fn view(&self, bvid: &str) -> Result<VideoDetail> {
@@ -618,15 +667,6 @@ fn parse_danmaku_elem(buf: &[u8]) -> Option<Danmaku> {
     Some(Danmaku { time_ms, mode, color, font_size, text })
 }
 
-/// Convert Bilibili subtitle JSON (body: [{from,to,content,...}]) to synced lyrics.
-pub fn parse_bilibili_subtitle(v: &Value) -> Lyrics {
-    let arr = v.get("body").and_then(Value::as_array).cloned().unwrap_or_default();
-    let lines: Vec<LyricLine> = arr.iter().filter_map(|l| { let from = l.get("from").and_then(Value::as_f64)?; let to = l.get("to").and_then(Value::as_f64)?; let content = l.get("content").and_then(Value::as_str)?.trim().to_string(); if content.is_empty() { return None; } Some(LyricLine { start_ms: (from * 1000.0).round() as u64, end_ms: Some((to * 1000.0).round() as u64), text: content, translation: None, romanization: None, words: vec![] }) }).collect();
-    let synced = lines.iter().any(|l| l.start_ms > 0);
-    Lyrics { synced, lines, raw: None, provider: Some("bilibili".into()), instrumental: false }
-}
-
-// ── Local media proxy ─────────────────────────────────────────────────────
 
 #[derive(Clone)]
 struct ProxyState { entries: Arc<Mutex<HashMap<String, ProxyEntry>>>, http: Client, counter: Arc<AtomicU64> }
@@ -707,6 +747,14 @@ fn parse_comment_page(v: &Value) -> CommentPage {
 }
 
 fn format_duration(ms: u64) -> String { let s = ms / 1000; format!("{}:{:02}", s / 60, s % 60) }
+
+/// Convert Bilibili subtitle JSON (body: [{from,to,content,...}]) to synced lyrics.
+pub fn parse_bilibili_subtitle(v: &Value) -> Lyrics {
+    let arr = v.get("body").and_then(Value::as_array).cloned().unwrap_or_default();
+    let lines: Vec<LyricLine> = arr.iter().filter_map(|l| { let from = l.get("from").and_then(Value::as_f64)?; let to = l.get("to").and_then(Value::as_f64)?; let content = l.get("content").and_then(Value::as_str)?.trim().to_string(); if content.is_empty() { return None; } Some(LyricLine { start_ms: (from * 1000.0).round() as u64, end_ms: Some((to * 1000.0).round() as u64), text: content, translation: None, romanization: None, words: vec![] }) }).collect();
+    let synced = lines.iter().any(|l| l.start_ms > 0);
+    Lyrics { synced, lines, raw: None, provider: Some("bilibili".into()), instrumental: false }
+}
 
 #[cfg(test)]
 mod tests {

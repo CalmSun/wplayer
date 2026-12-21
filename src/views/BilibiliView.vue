@@ -35,6 +35,14 @@ const extraLoading = ref(false)
 const extraError = ref('')
 const favFolder = ref<{ id: number; title: string } | null>(null)
 const favItems = ref<MediaItem[]>([])
+const searchOrder = ref('totalrank')
+const searchDuration = ref(0)
+const followBusy = ref(0)
+const searchOrders = [{ v: 'totalrank', l: '综合排序' }, { v: 'click', l: '最多播放' }, { v: 'pubdate', l: '最新发布' }, { v: 'dm', l: '最多弹幕' }, { v: 'stow', l: '最多收藏' }]
+const searchDurations = [{ v: 0, l: '全部时长' }, { v: 1, l: '10 分钟以下' }, { v: 2, l: '10–30 分钟' }, { v: 3, l: '30–60 分钟' }, { v: 4, l: '60 分钟以上' }]
+const followingIds = ref<number[]>([])
+const userVideos = ref<MediaItem[]>([])
+const userVideosTitle = ref('')
 
 async function load() {
   if (!isTauri()) return
@@ -49,12 +57,24 @@ async function load() {
 async function doSearch() {
   const kw = keyword.value.trim(); if (!kw) return
   tab.value = 'search'; searching.value = true; searchError.value = ''
-  try { results.value = await api.biliSearch(kw, 24, 1); if (!results.value.length) searchError.value = '没有找到相关视频，换个关键词试试' } catch (e) { searchError.value = (e as Error).message; results.value = [] } finally { searching.value = false }
+  try { results.value = await api.biliSearchFiltered(kw, 24, 1, searchOrder.value, searchDuration.value); if (!results.value.length) searchError.value = '没有找到相关视频，换个关键词试试' } catch (e) { searchError.value = (e as Error).message; results.value = [] } finally { searching.value = false }
 }
 function play(item: MediaItem) { void player.playItem(item) }
 function enqueue(item: MediaItem) { player.enqueue([item], true) }
 function playAll() { const list = tab.value === 'ranking' ? ranking.value : tab.value === 'search' ? results.value : popular.value; if (list.length) void player.playQueue(list, 0) }
 async function logout() { try { await api.biliLogout(); player.toast('已退出哔哩哔哩', 'success') } catch (e) { player.toast((e as Error).message, 'error') } await library.refreshBiliNav() }
+
+async function toggleFollow(u: any) {
+  if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能关注', 'info'); return }
+  const mid = Number(u.mid); if (!mid || followBusy.value) return
+  followBusy.value = mid
+  const isFollowing = followingIds.value.includes(mid) || u.followed === true
+  try { await api.biliFollow(mid, !isFollowing); followingIds.value = isFollowing ? followingIds.value.filter((x) => x !== mid) : [...followingIds.value, mid]; player.toast(!isFollowing ? '已关注 ' + (u.uname || '') : '已取消关注 ' + (u.uname || ''), 'success') } catch (e) { player.toast((e as Error).message, 'error') } finally { followBusy.value = 0 }
+}
+async function openUserVideos(u: any) {
+  userVideosTitle.value = u.uname || 'UP 主投稿'; tab.value = 'search'; searching.value = true; searchError.value = ''; results.value = []
+  try { results.value = await api.biliUserVideos(Number(u.mid), 1); if (!results.value.length) searchError.value = '该 UP 主暂未公开投稿' } catch (e) { searchError.value = (e as Error).message } finally { searching.value = false }
+}
 const navInfo = computed(() => library.biliNav)
 async function loadTab(k: TabKey) {
   tab.value = k
@@ -92,6 +112,7 @@ onMounted(() => { void load() })
 
     <div class="search-hero glass">
       <div class="search-input"><Search :size="19" /><input v-model="keyword" placeholder="搜索 B 站视频… 例如「周杰伦 晴天 MV」" spellcheck="false" @keydown.enter="doSearch" /><button v-if="searching" class="btn primary sm bili-btn" disabled><LoaderCircle :size="14" class="spin" /></button><button v-else class="btn primary sm bili-btn" @click="doSearch">搜索视频</button></div>
+      <div class="search-filters"><span class="muted">排序</span><select v-model="searchOrder" @change="keyword.trim() && doSearch()"><option v-for="o in searchOrders" :key="o.v" :value="o.v">{{ o.l }}</option></select><span class="muted">时长</span><select v-model.number="searchDuration" @change="keyword.trim() && doSearch()"><option v-for="d in searchDurations" :key="d.v" :value="d.v">{{ d.l }}</option></select></div>
     </div>
 
     <div class="subtabs">
@@ -146,7 +167,7 @@ onMounted(() => { void load() })
         <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
         <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
         <div v-else class="follow-grid">
-          <div v-for="u in following" :key="u.mid" class="follow-card glass"><img v-if="u.face" :src="u.face" alt="" referrerpolicy="no-referrer" /><div class="grow" style="min-width:0"><div class="follow-name ellipsis">{{ u.uname }}</div><div class="muted follow-sign ellipsis">{{ u.sign || '这个人很神秘，什么都没写' }}</div></div></div>
+          <div v-for="u in following" :key="u.mid" class="follow-card glass"><img v-if="u.face" :src="u.face" alt="" referrerpolicy="no-referrer" /><div class="grow" style="min-width:0"><div class="follow-name ellipsis">{{ u.uname }}</div><div class="muted follow-sign ellipsis">{{ u.sign || '这个人很神秘，什么都没写' }}</div></div><button class="btn sm" @click="openUserVideos(u)">投稿</button><button class="btn sm" :class="{ danger: followingIds.includes(Number(u.mid)) }" :disabled="followBusy === Number(u.mid)" @click="toggleFollow(u)">{{ followingIds.includes(Number(u.mid)) ? '已取关' : '取关' }}</button></div>
         </div>
       </template>
       <!-- History -->
@@ -177,7 +198,7 @@ onMounted(() => { void load() })
       </template>
       <!-- Search -->
       <template v-else>
-        <div class="section-head"><div><div class="eyebrow">SEARCH RESULTS</div><h2><Search :size="19" /> 「{{ keyword }}」的视频</h2></div><span class="muted sub" v-if="!searching && !searchError">{{ results.length }} 条结果</span></div>
+        <div class="section-head"><div><div class="eyebrow">SEARCH RESULTS</div><h2><Search :size="19" /> {{ userVideosTitle ? userVideosTitle + ' 的投稿' : '「' + keyword + '」的视频' }}</h2></div><span class="muted sub" v-if="!searching && !searchError">{{ results.length }} 条结果</span></div>
         <div v-if="searching" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在搜索 B 站视频…</span></div>
         <div v-else-if="searchError" class="empty"><div class="empty-icon"><Search :size="28" /></div><h3>没有找到结果</h3><p>{{ searchError }}</p></div>
         <div v-else class="video-grid">
@@ -201,6 +222,8 @@ onMounted(() => { void load() })
 .account-chip button { width: 26px; height: 26px; border-radius: 50%; display: grid; place-items: center; color: var(--text-low); }
 .account-chip button:hover { color: #ff8a9c; background: var(--glass-2); }
 .search-hero { padding: 14px 18px; border-radius: 24px; margin-bottom: 12px; }
+.search-filters { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; flex-wrap: wrap; }
+.search-filters select { height: 30px; padding: 0 10px; border-radius: 99px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--text-hi); font-size: 12px; outline: none; }
 .search-input { display: flex; align-items: center; gap: 12px; color: var(--text-low); }
 .search-input input { flex: 1; min-width: 0; height: 44px; background: transparent; border: none; outline: none; font-size: 16px; font-weight: 500; color: var(--text-hi); user-select: text; }
 .search-input input::placeholder { color: var(--text-low); }

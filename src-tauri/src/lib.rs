@@ -261,6 +261,23 @@ async fn ne_comments_page(state: St<'_>, id: i64, limit: Option<u32>, offset: Op
 #[tauri::command]
 async fn ne_comment_like(state: St<'_>, song_id: i64, comment_id: String, like: bool) -> Result<(), String> { state.netease.like_comment(song_id, &comment_id, like).await.map_err(err) }
 #[tauri::command]
+async fn ne_intelligence(state: St<'_>, song_id: i64, playlist_id: Option<i64>) -> Result<Vec<MediaItem>, String> { state.netease.intelligence_list(song_id, playlist_id.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn ne_user_detail(state: St<'_>, uid: i64) -> Result<serde_json::Value, String> { state.netease.user_detail(uid).await.map_err(err) }
+#[tauri::command]
+async fn ne_liked_songs(state: St<'_>, uid: i64) -> Result<Vec<MediaItem>, String> { state.netease.liked_songs(uid).await.map_err(err) }
+#[tauri::command]
+async fn ne_download(state: St<'_>, song_id: i64, quality: Option<String>, name: Option<String>) -> Result<String, String> {
+    let dir = state.data_dir.join("downloads").join("netease");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let title = name.unwrap_or_else(|| format!("song-{song_id}"));
+    let safe: String = title.chars().map(|c| if "/\\:*?\"<>|".contains(c) { '_' } else { c }).collect();
+    let path = dir.join(format!("{safe}.mp3"));
+    let q = wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"));
+    state.netease.download_song(song_id, q, &path).await.map_err(err)?;
+    Ok(path.to_string_lossy().to_string())
+}
+#[tauri::command]
 async fn ne_cloud_drive(state: St<'_>, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::CloudSong>, String> { state.netease.cloud_drive(limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
 async fn ne_user_playlists(state: St<'_>, uid: i64, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::PlaylistInfo>, String> { state.netease.user_playlists(uid, limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
@@ -270,6 +287,14 @@ async fn ne_user_playlists(state: St<'_>, uid: i64, limit: Option<u32>, offset: 
 async fn bili_popular(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.popular(limit.unwrap_or(24)).await.map_err(err) }
 #[tauri::command]
 async fn bili_ranking(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.ranking(limit.unwrap_or(24)).await.map_err(err) }
+#[tauri::command]
+async fn bili_search_filtered(state: St<'_>, keyword: String, limit: Option<u32>, page: Option<u32>, order: Option<String>, duration: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.search_filtered(&keyword, limit.unwrap_or(24), page.unwrap_or(1), order.as_deref(), duration).await.map_err(err) }
+#[tauri::command]
+async fn bili_follow(state: St<'_>, mid: i64, follow: bool) -> Result<(), String> { state.bilibili.follow_user(mid, follow).await.map_err(err) }
+#[tauri::command]
+async fn bili_coin(state: St<'_>, aid: i64, multiply: Option<u32>, also_like: Option<bool>) -> Result<(), String> { state.bilibili.coin_video(aid, multiply.unwrap_or(1), also_like.unwrap_or(false)).await.map_err(err) }
+#[tauri::command]
+async fn bili_user_videos(state: St<'_>, mid: i64, page: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.user_videos(mid, page.unwrap_or(1)).await.map_err(err) }
 #[tauri::command]
 async fn bili_search(state: St<'_>, keyword: String, limit: Option<u32>, page: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.search(&keyword, limit.unwrap_or(24), page.unwrap_or(1)).await.map_err(err) }
 #[tauri::command]
@@ -461,8 +486,8 @@ pub fn run() {
             library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
             playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
             audio_load, audio_load_url, audio_cache_get, audio_cache_clear, audio_cache_ensure, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
-            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_drive, ne_user_playlists,
-            bili_popular, bili_ranking, bili_search, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
+            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download,
+            bili_popular, bili_ranking, bili_search, bili_search_filtered, bili_follow, bili_coin, bili_user_videos, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
             bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
             proxy_url, fetch_cover, open_external
         ])

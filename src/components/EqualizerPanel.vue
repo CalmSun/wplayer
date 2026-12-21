@@ -3,8 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { SlidersHorizontal, X, RotateCcw, Power, Sparkles, Check } from 'lucide-vue-next'
 import { api, isTauri } from '@/api'
 import { usePlayerStore } from '@/stores/player'
+import { useNavStore } from '@/stores/nav'
 
 const player = usePlayerStore()
+const nav = useNavStore()
 const freqs = ref<number[]>([31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000])
 const labels = ['31', '62', '125', '250', '500', '1K', '2K', '4K', '8K', '16K']
 const gains = ref<number[]>(new Array(10).fill(0))
@@ -55,13 +57,13 @@ onBeforeUnmount(() => { window.clearTimeout(saveTimer) })
 <template>
   <Teleport to="body">
     <Transition name="eq-pop">
-      <div v-if="player.eqOpen" class="eq-backdrop" @pointerdown.self="player.eqOpen = false">
+      <div v-if="player.eqOpen" class="eq-backdrop" @pointerdown.self="player.eqOpen = false; nav.bumpOverlay()">
         <section class="eq glass-strong">
           <header class="eq-head">
             <div class="eq-title"><span class="eq-orb"><SlidersHorizontal :size="17" /></span><div><div class="eyebrow mono">10-BAND GRAPHIC EQUALIZER</div><h3>声场均衡器</h3></div></div>
             <div class="row gap-8">
               <button class="eq-power" :class="{ on: enabled }" @click="togglePower"><Power :size="14" /> {{ enabled ? '已启用' : '已旁通' }}</button>
-              <button class="icon-btn" @click="player.eqOpen = false"><X :size="18" /></button>
+              <button class="icon-btn" @click="player.eqOpen = false; nav.bumpOverlay()"><X :size="18" /></button>
             </div>
           </header>
           <div class="eq-presets">
@@ -97,7 +99,7 @@ onBeforeUnmount(() => { window.clearTimeout(saveTimer) })
 </template>
 
 <style scoped>
-.eq-backdrop { position: fixed; inset: 0; z-index: 130; background: rgba(3,5,12,0.45); backdrop-filter: blur(4px); display: flex; justify-content: flex-end; align-items: flex-end; padding: 24px 24px calc(var(--playerbar-h) + 28px); }
+.eq-backdrop { position: fixed; inset: 0; z-index: var(--z-eq, 130); background: rgba(3,5,12,0.45); backdrop-filter: blur(4px); display: flex; justify-content: flex-end; align-items: flex-end; padding: 24px 24px calc(var(--playerbar-h) + 28px); }
 .eq { width: min(720px, 94vw); border-radius: 28px; padding: 22px 26px 20px; box-shadow: var(--shadow-deep); border: 1px solid var(--glass-stroke-strong); }
 .eq-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 14px; }
 .eq-title { display: flex; align-items: center; gap: 12px; }

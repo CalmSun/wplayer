@@ -411,12 +411,67 @@ impl NeteaseClient {
         let body = self.fallback(&format!("/v1/resource/comments/R_SO_4_{song_id}"), serde_json::json!({"rid": song_id.to_string(), "limit": limit, "offset": offset}), false).await.map_err(|e| WPlayerError::Network(if last_err.is_empty() { e.to_string() } else { format!("{last_err}; {e}") }))?;
         Ok(parse_comment_page(&body))
     }
-    /// Like or unlike a comment. Requires login.
+    /// Like or unlike a comment. Requires login. Tries eapi (mobile client), weapi, then the plain official endpoint.
     pub async fn like_comment(&self, song_id: i64, comment_id: &str, like: bool) -> Result<()> {
         let path = if like { "/v1/comment/like" } else { "/v1/comment/unlike" };
-        let body = self.call(path, serde_json::json!({"threadId": format!("R_SO_4_{song_id}"), "commentId": comment_id.to_string()})).await?;
-        if body.get("code").and_then(Value::as_i64).unwrap_or(200) != 200 { return Err(WPlayerError::AuthRequired("点赞评论需要登录网易云账号".into())); }
-        Ok(())
+        let thread = format!("R_SO_4_{song_id}");
+        let data = serde_json::json!({"threadId": thread, "commentId": comment_id.to_string()});
+        let mut errors: Vec<String> = Vec::new();
+        // 1) eapi (same as kaoyan-helper smartRequest: eapi first, weapi fallback)
+        match self.call_with(path, data.clone(), "eapi").await {
+            Ok(body) => { let code = body.get("code").and_then(Value::as_i64).unwrap_or(-1); if code == 200 { return Ok(()); } errors.push(format!("eapi code={code} {}", body.get("message").and_then(Value::as_str).unwrap_or(""))); }
+            Err(e) => errors.push(format!("eapi: {e}")),
+        }
+        // 2) weapi
+        if let Ok(body) = self.fallback(path, data.clone(), false).await { let code = body.get("code").and_then(Value::as_i64).unwrap_or(-1); if code == 200 { return Ok(()); } errors.push(format!("weapi code={code} {}", body.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        // 3) plain official endpoint (requires a logged-in cookie)
+        let plain = if like { format!("https://music.163.com/api/v1/comment/like?threadId={thread}&commentId={comment_id}&timestamp={}", now_ms()) } else { format!("https://music.163.com/api/v1/comment/unlike?threadId={thread}&commentId={comment_id}&timestamp={}", now_ms()) };
+        let resp = self.plain_http().post(&plain).header("User-Agent", transport::UA).header("Referer", transport::BASE).header("Origin", transport::BASE).header("Cookie", self.plain_cookie()).send().await;
+        if let Ok(resp) = resp { if let Ok(text) = resp.text().await { if let Some(v) = transport::parse_first_json(&text) { let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1); if code == 200 { return Ok(()); } errors.push(format!("plain code={code} {}", v.get("message").and_then(Value::as_str).unwrap_or(""))); } } }
+        let has_cookie = self.plain_cookie().contains("MUSIC_U=");
+        if !has_cookie { return Err(WPlayerError::AuthRequired("登录网易云音乐后才能给评论点赞".into())); }
+        Err(WPlayerError::Provider(format!("评论点赞失败（{}）；如持续失败请尝试重新登录网易云", errors.join(" | "))))
+    }
+
+    /// Heart-beat / intelligence mode playlist: songs similar to `song_id` seeded by `playlist_id`.
+    pub async fn intelligence_list(&self, song_id: i64, playlist_id: i64) -> Result<Vec<MediaItem>> {
+        let data = serde_json::json!({"songId": song_id, "playlistId": playlist_id, "startMusicId": song_id, "count": 1, "type": "fromPlayOne"});
+        if let Ok(body) = self.call("/playmode/intelligence/list", data.clone()).await { let songs = extract_songs(&body); if !songs.is_empty() { return Ok(songs); } }
+        if let Ok(body) = self.fallback("/playmode/intelligence/list", data.clone(), false).await { let songs = extract_songs(&body); if !songs.is_empty() { return Ok(songs); } }
+        // Fallback: plain official song detail of the seed plus recommendations.
+        let _ = data;
+        self.recommend_songs().await
+    }
+    /// Public profile summary of a NetEase user.
+    pub async fn user_detail(&self, uid: i64) -> Result<Value> {
+        let data = serde_json::json!({"uid": uid, "timestamp": now_ms()});
+        if let Ok(b) = self.call("/w/v1/user/detail", data.clone()).await { if b.get("profile").is_some() { return Ok(b); } }
+        if let Ok(b) = self.fallback("/w/v1/user/detail", data, false).await { if b.get("profile").is_some() { return Ok(b); } }
+        let url = format!("https://music.163.com/api/v1/user/detail/{uid}");
+        let body = self.plain_json(&url).await?;
+        Ok(body)
+    }
+    /// Songs in the user's "liked" playlist (我喜欢的音乐).
+    pub async fn liked_songs(&self, uid: i64) -> Result<Vec<MediaItem>> {
+        let body = self.plain_json(&format!("https://music.163.com/api/song/like/get?uid={uid}")).await?;
+        let ids: Vec<i64> = body.get("ids").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(Value::as_i64).collect();
+        if ids.is_empty() { return Ok(vec![]); }
+        let mut out = Vec::new();
+        for chunk in ids.chunks(200) { if let Ok(mut v) = self.song_detail_plain(chunk).await { out.append(&mut v); } }
+        Ok(out)
+    }
+    /// Download a song to `dest` through the plain official URL. Returns the final URL used.
+    pub async fn download_song(&self, id: i64, quality: Quality, dest: &std::path::Path) -> Result<String> {
+        let item = self.song_detail_plain(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))?;
+        let resolved = match self.song_url_plain(id, &item, quality).await { Ok(a) => a, Err(_) => self.song_url(id, quality).await? };
+        if resolved.url.is_empty() { return Err(WPlayerError::Unavailable("无法获取下载地址".into())); }
+        let resp = self.plain_http().get(&resolved.url).header("User-Agent", transport::UA).header("Referer", transport::BASE).send().await.map_err(net_err)?;
+        if !resp.status().is_success() { return Err(WPlayerError::Network(format!("下载失败 HTTP {}", resp.status()))); }
+        let bytes = resp.bytes().await.map_err(net_err)?;
+        if bytes.len() < 4096 { return Err(WPlayerError::Unavailable("下载内容为空或不可用".into())); }
+        if let Some(parent) = dest.parent() { let _ = std::fs::create_dir_all(parent); }
+        std::fs::write(dest, &bytes).map_err(|e| WPlayerError::Io(e))?;
+        Ok(resolved.url)
     }
     /// Songs stored in the user's NetEase cloud drive.
     pub async fn cloud_drive(&self, limit: u32, offset: u32) -> Result<Vec<CloudSong>> {

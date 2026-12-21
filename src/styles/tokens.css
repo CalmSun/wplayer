@@ -4,6 +4,12 @@
    frosted glass surfaces, generous radii, restrained typography.
    ───────────────────────────────────────────────────────────────────── */
 :root {
+  /* Overlay stacking: above native video surfaces, player bar and title bar */
+  --z-queue: 110;
+  --z-eq: 130;
+  --z-comments: 145;
+  --z-login: 160;
+  --z-toast: 200;
   color-scheme: dark;
 
   /* Base ink */

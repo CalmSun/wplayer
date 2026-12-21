@@ -10,6 +10,7 @@ const routes: RouteRecordRaw[] = [
   { path: '/search', name: 'search', component: () => import('@/views/SearchView.vue') },
   { path: '/settings', name: 'settings', component: () => import('@/views/SettingsView.vue') },
   { path: '/playlist/:id', name: 'playlist-detail', component: () => import('@/views/PlaylistDetailView.vue') },
+  { path: '/desktop-lyrics', name: 'desktop-lyrics', component: () => import('@/views/DesktopLyrics.vue') },
   { path: '/:pathMatch(.*)*', redirect: '/' },
 ]
 export const router = createRouter({ history: createWebHashHistory(), routes })

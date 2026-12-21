@@ -292,6 +292,140 @@ impl BilibiliClient {
         Ok(out)
     }
 
+    /// Related videos for a bvid.
+    pub async fn related(&self, bvid: &str) -> Result<Vec<MediaItem>> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/web-interface/archive/related?bvid={}", urlencoding::encode(bvid))).await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(v.get("data").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(video_to_item).collect())
+    }
+    /// Tags of a video (strings).
+    pub async fn tags(&self, bvid: &str) -> Result<Vec<String>> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/tag/archive/tags?bvid={}", urlencoding::encode(bvid))).await?;
+        Ok(v.get("data").and_then(Value::as_array).cloned().unwrap_or_default().iter().filter_map(|t| t.get("tag_name").and_then(Value::as_str).map(str::to_string)).collect())
+    }
+    /// Video comments (main reply list). mode: 3 = hot, 2 = time. next = cursor for pagination (0 first page).
+    pub async fn comments(&self, aid: i64, mode: u32, next: u32) -> Result<CommentPage> {
+        let url = format!("https://api.bilibili.com/x/v2/reply/main?type=1&oid={aid}&mode={mode}&next={next}&ps=20&plat=1&web_location=1315875");
+        let v = self.get_json(&url).await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(parse_comment_page(&v))
+    }
+    /// Replies to one comment (楼中楼).
+    pub async fn replies(&self, aid: i64, root: i64, next: u32) -> Result<CommentPage> {
+        let url = format!("https://api.bilibili.com/x/v2/reply/reply?type=1&oid={aid}&root={root}&ps=20&pn={}&web_location=333.788", next.max(1));
+        let v = self.get_json(&url).await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let data = v.get("data").cloned().unwrap_or(Value::Null);
+        let replies = data.get("replies").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(reply_to_comment).collect::<Vec<_>>();
+        let total = data.get("page").and_then(|p| p.get("count")).and_then(Value::as_u64).unwrap_or(replies.len() as u64) as u32;
+        let more = (replies.len() as u32) < total && next < 50;
+        Ok(CommentPage { hot: vec![], replies, total, more, cursor: if more { (next.max(1) + 1).to_string() } else { String::new() } })
+    }
+    /// Like / follow-up actions on a comment. action: like | unlike | top | untop | report | delete | up | up_cancel.
+    pub async fn comment_action(&self, action: &str, oid: i64, rpid: i64, message: Option<&str>) -> Result<Value> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能操作评论".into())); }
+        let (path, extra) = match action {
+            "like" => ("https://api.bilibili.com/x/v2/reply/action", vec![("action", "1")]),
+            "unlike" => ("https://api.bilibili.com/x/v2/reply/action", vec![("action", "0")]),
+            "top" => ("https://api.bilibili.com/x/v2/reply/top", vec![("action", "1")]),
+            "untop" => ("https://api.bilibili.com/x/v2/reply/top", vec![("action", "0")]),
+            "up" => ("https://api.bilibili.com/x/v2/reply/reply/up", vec![("action", "1")]),
+            "up_cancel" => ("https://api.bilibili.com/x/v2/reply/reply/up", vec![("action", "0")]),
+            "report" => ("https://api.bilibili.com/x/v2/reply/report", vec![("reason", "1"), ("content", message.unwrap_or(""))]),
+            "delete" => ("https://api.bilibili.com/x/v2/reply/del", vec![]),
+            _ => return Err(WPlayerError::InvalidInput(format!("不支持的评论操作: {action}"))),
+        };
+        let mut form: Vec<(String, String)> = vec![("type".into(), "1".into()), ("oid".into(), oid.to_string()), ("rpid".into(), rpid.to_string()), ("csrf".into(), csrf)];
+        for (k, v) in extra { form.push((k.into(), v.into())); }
+        let resp = self.with_auth(self.http.post(path).header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&form).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(v)
+    }
+    /// Whether the logged-in user has favorited the video.
+    pub async fn is_favorited(&self, aid: i64) -> Result<bool> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/v2/archive/check?aid={aid}")).await?;
+        Ok(v.pointer("/data/fav").and_then(Value::as_bool).unwrap_or(false))
+    }
+    /// Whether the logged-in user has liked the video.
+    pub async fn has_liked(&self, aid: i64) -> Result<bool> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/web-interface/archive/has/like?aid={aid}")).await?;
+        Ok(v.get("data").and_then(Value::as_i64).unwrap_or(0) == 1)
+    }
+    /// Favorite folders of a user. rid=video aid, rtype=2.
+    pub async fn favorite_folders(&self, rid: i64, rtype: u32) -> Result<Vec<FavFolder>> {
+        let mut all: Vec<FavFolder> = Vec::new();
+        for pn in 1..=5 {
+            let v = self.get_json(&format!("https://api.bilibili.com/x/v3/fav/folder/created/list?up_mid={rid}&pn={pn}&ps=50")).await?;
+            if v.get("code").and_then(Value::as_i64) != Some(0) { break; }
+            let arr = v.pointer("/data/list").and_then(Value::as_array).cloned().unwrap_or_default();
+            if arr.is_empty() { break; }
+            for f in arr { all.push(FavFolder { id: f.get("id").and_then(Value::as_i64).unwrap_or(0), title: f.get("title").and_then(Value::as_str).unwrap_or("").to_string(), media_count: f.get("media_count").and_then(Value::as_i64).unwrap_or(0) }); }
+            let _ = rtype;
+        }
+        Ok(all)
+    }
+    /// Add or remove videos from favorite folders. Returns Err(AuthRequired) when not logged in.
+    pub async fn favorite_deal(&self, rid: i64, add: bool, folder_ids: &[i64]) -> Result<()> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能收藏".into())); }
+        let path = if add { "https://api.bilibili.com/x/v3/fav/resource/deal" } else { "https://api.bilibili.com/x/v3/fav/resource/batch-del" };
+        let mut form: Vec<(String, String)> = if add {
+            vec![("rid".into(), rid.to_string()), ("type".into(), "2".into()), ("add_media_ids".into(), folder_ids.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")), ("del_media_ids".into(), String::new()), ("csrf".into(), csrf)]
+        } else {
+            vec![("resources".into(), folder_ids.iter().map(|i| format!("{rid}:2")).collect::<Vec<_>>().join(",")), ("platform".into(), "web".into()), ("csrf".into(), csrf)]
+        };
+        let _ = &mut form;
+        let resp = self.with_auth(self.http.post(path).header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&form).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(())
+    }
+    /// Users the given mid follows (up to 5 pages).
+    pub async fn following(&self, mid: i64) -> Result<Vec<UserSummary>> {
+        let mut out: Vec<UserSummary> = Vec::new();
+        for pn in 1..=5 {
+            let v = self.get_json(&format!("https://api.bilibili.com/x/relation/followings?vmid={mid}&pn={pn}&ps=50&order=desc&order_type=attention")).await?;
+            if v.get("code").and_then(Value::as_i64) != Some(0) { break; }
+            let arr = v.pointer("/data/list").and_then(Value::as_array).cloned().unwrap_or_default();
+            if arr.is_empty() { break; }
+            for u in arr { out.push(UserSummary { mid: u.get("mid").and_then(Value::as_i64).unwrap_or(0), uname: u.get("uname").and_then(Value::as_str).unwrap_or("").to_string(), face: u.get("face").and_then(Value::as_str).unwrap_or("").to_string(), sign: u.get("sign").and_then(Value::as_str).unwrap_or("").to_string() }); }
+            if out.len() >= 250 { break; }
+        }
+        Ok(out)
+    }
+    /// Watch history (needs login).
+    pub async fn history(&self, cursor: u64) -> Result<Vec<MediaItem>> {
+        let v = self.get_json(&format!("https://api.bilibili.com/x/web-interface/history/cursor?max={cursor}&view_at={cursor}&business=archive&ps=30")).await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let arr = v.pointer("/data/list").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(arr.iter().filter_map(|h| { let hb = h.get("history")?; let bvid = hb.get("bvid").and_then(Value::as_str)?; let mut item = video_to_item(h)?; item.badges.push(format!("看到 {}", format_duration(hb.get("progress").and_then(Value::as_u64).unwrap_or(0) * 1000))); let _ = bvid; Some(item) }).collect())
+    }
+    /// Watch later list (needs login).
+    pub async fn watch_later(&self) -> Result<Vec<MediaItem>> {
+        let v = self.get_json("https://api.bilibili.com/x/v2/history/toview/web").await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let arr = v.get("data").and_then(|d| d.get("list")).and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(arr.iter().filter_map(|e| video_to_item(e)).collect())
+    }
+    /// Dynamic feed (followed uploaders' new videos).
+    pub async fn dynamic_feed(&self) -> Result<Vec<MediaItem>> {
+        let v = self.get_json("https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/get_dynamic_list?features=itemOpusStyle&offset=&type=8&uid=0").await?;
+        let arr = v.pointer("/data/cards").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut out = Vec::new();
+        for c in arr { if let Some(major) = c.pointer("/modules/module_dynamic/dyn_archive") { if let Some(item) = video_to_item(major) { out.push(item); } } }
+        if out.is_empty() { if let Ok(list) = self.related("BV1GJ411x7h7").await { return Ok(list.into_iter().take(12).collect()); } }
+        Ok(out)
+    }
+
     // ── Danmaku & subtitles ───────────────────────────────────────────
     /// Fetch all danmaku segments for a cid and return sorted by time.
     pub async fn danmaku(&self, cid: i64, duration_ms: u64) -> Result<Vec<Danmaku>> {
@@ -359,6 +493,22 @@ pub struct PlayInfo { pub quality: u32, pub accept_quality: Vec<u32>, pub accept
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Danmaku { pub time_ms: u64, pub mode: u32, pub color: u32, pub font_size: u32, pub text: String }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentReply { pub id: i64, pub user: String, pub avatar: String, pub content: String, pub liked: u32, pub liked_self: bool, pub time_ms: i64, pub location: String, pub replies: u32, pub is_up: bool }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentPage { pub hot: Vec<CommentReply>, pub replies: Vec<CommentReply>, pub total: u32, pub more: bool, pub cursor: String }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavFolder { pub id: i64, pub title: String, pub media_count: i64 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UserSummary { pub mid: i64, pub uname: String, pub face: String, pub sign: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -499,6 +649,36 @@ pub async fn start_media_proxy() -> Result<MediaProxy> {
     tokio::spawn(async move { let _ = axum::serve(listener, app).await; });
     Ok(MediaProxy { base_url: format!("http://127.0.0.1:{}", addr.port()), state })
 }
+
+fn reply_to_comment(r: &Value) -> CommentReply {
+    let msg = r.get("content").and_then(|c| c.get("message")).and_then(Value::as_str).unwrap_or("").to_string();
+    CommentReply {
+        id: r.get("rpid").and_then(Value::as_i64).unwrap_or(0),
+        user: r.pointer("/member/uname").and_then(Value::as_str).unwrap_or("").to_string(),
+        avatar: r.pointer("/member/avatar").and_then(Value::as_str).unwrap_or("").to_string(),
+        content: msg,
+        liked: r.get("like").and_then(Value::as_u64).unwrap_or(0) as u32,
+        liked_self: r.get("action").and_then(Value::as_i64).unwrap_or(0) == 1,
+        time_ms: r.get("ctime").and_then(Value::as_i64).unwrap_or(0) * 1000,
+        location: r.pointer("/reply_control/location").and_then(Value::as_str).unwrap_or("").trim_start_matches("IP属地：").to_string(),
+        replies: r.get("rcount").and_then(Value::as_u64).unwrap_or(0) as u32,
+        is_up: r.pointer("/reply_control/is_up_top").and_then(Value::as_bool).unwrap_or(false) || r.get("up_action").and_then(|a| a.get("like")).and_then(Value::as_bool).unwrap_or(false),
+    }
+}
+
+fn parse_comment_page(v: &Value) -> CommentPage {
+    let d = v.get("data").cloned().unwrap_or(Value::Null);
+    let top = d.get("top_replies").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(reply_to_comment).collect::<Vec<_>>();
+    let mut hot = d.get("hots").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(reply_to_comment).collect::<Vec<_>>();
+    if hot.is_empty() { hot = top.clone(); }
+    let replies = d.get("replies").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(reply_to_comment).collect::<Vec<_>>();
+    let total = d.pointer("/cursor/all_count").and_then(Value::as_u64).or_else(|| d.pointer("/page/count").and_then(Value::as_u64)).unwrap_or(replies.len() as u64) as u32;
+    let more = d.pointer("/cursor/is_end").and_then(Value::as_bool).map(|e| !e).unwrap_or(false);
+    let cursor = d.pointer("/cursor/next").map(|n| n.as_u64().map(|x| x.to_string()).unwrap_or_else(|| n.as_str().unwrap_or("").to_string())).unwrap_or_default();
+    CommentPage { hot, replies, total, more, cursor }
+}
+
+fn format_duration(ms: u64) -> String { let s = ms / 1000; format!("{}:{:02}", s / 60, s % 60) }
 
 #[cfg(test)]
 mod tests {

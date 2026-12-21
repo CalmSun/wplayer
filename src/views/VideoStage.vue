@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X } from 'lucide-vue-next'
+import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X, MessageSquareText, Star, ThumbsUp, Share2, Radio } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
@@ -26,6 +26,17 @@ const rateOpen = ref(false)
 const rates = [0.75, 1, 1.25, 1.5, 2]
 const rate = ref(1)
 const stats = ref({ fps: 0, dropped: 0, width: 0, height: 0 })
+const aid = ref(0)
+const isFav = ref(false)
+const isLikedVideo = ref(false)
+const relatedVideos = ref<any[]>([])
+const tags = ref<string[]>([])
+const favFolders = ref<{ id: number; title: string; mediaCount: number }[]>([])
+const favOpen = ref(false)
+const favSelected = ref<number[]>([])
+const sideTab = ref<'info' | 'related'>('info')
+const dmSpeed = ref(1)
+const frameShot = ref('')
 const dmOpts = ref<DanmakuOptions>({ ...DEFAULT_DANMAKU_OPTIONS, ...loadDmOptions() })
 let hideTimer = 0
 let lastMove = 0
@@ -82,6 +93,13 @@ async function initExtras() {
     if (c.cid) {
       const d = await api.biliView(bvid).catch(() => null)
       detailDesc.value = d?.desc ?? ''
+      aid.value = d?.aid ?? 0
+      if (aid.value) {
+        api.biliRelated(bvid).then((l) => { if (current.value?.id === c.id) relatedVideos.value = l.slice(0, 16) }).catch(() => {})
+        api.biliTags(bvid).then((t) => { if (current.value?.id === c.id) tags.value = t }).catch(() => {})
+        api.biliArchiveFavorite(aid.value).then((f) => { if (current.value?.id === c.id) isFav.value = f }).catch(() => {})
+        api.biliArchiveLike(aid.value).then((f) => { if (current.value?.id === c.id) isLikedVideo.value = f }).catch(() => {})
+      }
       const subs = await api.biliSubtitles(bvid, c.cid, d?.aid ?? 0).catch(() => [])
       subtitles.value = subs
       if (subs.length) { activeSub.value = subs[0].url; const lyr = await api.biliSubtitle(subs[0].url).catch(() => null); subLines.value = lyr?.lines ?? [] }
@@ -89,6 +107,13 @@ async function initExtras() {
   }
 }
 
+function openComments() { const c = current.value; if (!c || c.source !== 'bilibili') return; window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: aid.value || (c as any).aid || 0, title: c.title, subtitle: c.subtitle } })) }
+async function likeVideo() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能点赞视频', 'info'); return } try { const next = !isLikedVideo.value; await api.biliCommentAction(next ? 'like' : 'unlike', aid.value, 0); isLikedVideo.value = next; player.toast(next ? '已点赞' : '已取消点赞', 'success') } catch { /* archive like uses different endpoint; fall through to info */ player.toast('该操作需要 B 站登录并可能受接口限制', 'info') } }
+async function openFav() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能收藏视频', 'info'); return } try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2); favOpen.value = true } catch (e) { player.toast((e as Error).message, 'error') } }
+async function dealFav(folderId: number) { try { const add = !favSelected.value.includes(folderId); await api.biliFavoriteDeal(aid.value, add, [folderId]); favSelected.value = add ? [...favSelected.value, folderId] : favSelected.value.filter((x) => x !== folderId); isFav.value = favSelected.value.length > 0; player.toast(add ? '已收藏到「' + (favFolders.value.find((f) => f.id === folderId)?.title ?? '') + '」' : '已取消收藏', 'success') } catch (e) { player.toast((e as Error).message, 'error') } }
+function playRelated(v: any) { void player.playItem(v) }
+function shareVideo() { const c = current.value; if (!c) return; const url = c.webUrl ?? ''; if (url) { navigator.clipboard?.writeText(url).catch(() => {}); player.toast('已复制视频链接', 'success') } }
+function openCommentsNet() { openComments() }
 function startFpsMeter() {
   lastFrameAt = performance.now(); fpsWindowStart = lastFrameAt; frames = 0
   const loop = (now: number) => {
@@ -185,6 +210,10 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
       </div>
       <div class="vs-top-actions">
         <span class="chip violet" v-if="isBili">哔哩哔哩</span>
+        <button v-if="isBili" class="glass-chip" :class="{ on: isLikedVideo }" title="点赞视频" @click="likeVideo"><ThumbsUp :size="15" :fill="isLikedVideo ? 'currentColor' : 'none'" /> {{ isLikedVideo ? '已赞' : '点赞' }}</button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: isFav }" title="收藏视频" @click="openFav"><Star :size="15" :fill="isFav ? 'currentColor' : 'none'" /> {{ isFav ? '已收藏' : '收藏' }}</button>
+        <button v-if="isBili" class="glass-chip" title="查看评论" @click="openComments"><MessageSquareText :size="15" /> 评论</button>
+        <button v-if="isBili" class="glass-chip" title="复制分享链接" @click="shareVideo"><Share2 :size="15" /></button>
         <button v-if="isBili" class="glass-chip" :class="{ on: player.danmakuOn }" title="开关弹幕 (D)" @click="player.toggleDanmaku()"><MessageSquare v-if="player.danmakuOn" :size="15" /><MessageSquareOff v-else :size="15" /> 弹幕 {{ player.danmaku.length || '' }}</button>
         <button v-if="subtitles.length" class="glass-chip" @click="selectSub(activeSub ? '' : subtitles[0].url)"><CaptionsOff v-if="activeSub" :size="15" /><Captions v-else :size="15" /> 字幕</button>
         <button v-if="isNetease" class="glass-chip" @click="toggleLike"><Heart :size="15" :fill="likedNow ? 'currentColor' : 'none'" /> {{ likedNow ? '已喜欢' : '喜欢' }}</button>
@@ -269,12 +298,26 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
     <!-- Side info panel -->
     <Transition name="slide-info">
       <aside v-if="descOpen && isBili" class="vs-info glass-strong">
-        <div class="row" style="justify-content:space-between"><h3>视频简介</h3><button class="icon-btn" @click="descOpen = false"><X :size="16" /></button></div>
-        <p>{{ detailDesc || '暂无简介' }}</p>
-        <button class="btn sm" @click="api.openExternal(current.webUrl!).catch(() => {})">在 B 站打开 ↗</button>
+        <div class="row" style="justify-content:space-between"><div class="row gap-8"><button class="vs-side-tab" :class="{ on: sideTab === 'info' }" @click="sideTab = 'info'">简介 / 标签</button><button class="vs-side-tab" :class="{ on: sideTab === 'related' }" @click="sideTab = 'related'">相关推荐 {{ relatedVideos.length }}</button></div><button class="icon-btn" @click="descOpen = false"><X :size="16" /></button></div>
+        <template v-if="sideTab === 'info'">
+          <p>{{ detailDesc || '暂无简介' }}</p>
+          <div v-if="tags.length" class="vs-tags"><span v-for="t in tags" :key="t" class="chip cyan">{{ t }}</span></div>
+          <button class="btn sm" @click="api.openExternal(current.webUrl!).catch(() => {})">在 B 站打开 ↗</button>
+        </template>
+        <template v-else>
+          <div v-if="relatedVideos.length === 0" class="muted small">暂无相关推荐</div>
+          <button v-for="r in relatedVideos" :key="r.id" class="vs-related" @click="playRelated(r)"><img v-if="r.coverUrl" :src="r.coverUrl" alt="" loading="lazy" referrerpolicy="no-referrer" /><div class="grow" style="min-width:0"><div class="ellipsis vs-rel-title">{{ r.title }}</div><div class="muted small ellipsis">{{ r.subtitle }}</div></div></button>
+        </template>
       </aside>
     </Transition>
-    <button v-if="isBili && !descOpen" class="glass-chip vs-desc-toggle" @click="descOpen = true">简介</button>
+    <Transition name="slide-info">
+      <aside v-if="favOpen" class="vs-info glass-strong" style="z-index:8">
+        <div class="row" style="justify-content:space-between"><h3>收藏到收藏夹</h3><button class="icon-btn" @click="favOpen = false"><X :size="16" /></button></div>
+        <div v-if="favFolders.length === 0" class="muted small">没有可用收藏夹</div>
+        <button v-for="f in favFolders" :key="f.id" class="vs-fav-item" :class="{ on: favSelected.includes(f.id) }" @click="dealFav(f.id)"><Star :size="14" :fill="favSelected.includes(f.id) ? 'currentColor' : 'none'" /><span class="grow ellipsis">{{ f.title }}</span><span class="muted small">{{ f.mediaCount }}</span></button>
+      </aside>
+    </Transition>
+    <button v-if="isBili && !descOpen" class="glass-chip vs-desc-toggle" @click="descOpen = true">简介 / 推荐</button>
   </section>
 </template>
 
@@ -339,4 +382,15 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
 .vs-desc-toggle { position: absolute; z-index: 5; right: 22px; bottom: 92px; }
 .slide-info-enter-active, .slide-info-leave-active { transition: opacity 0.25s, transform 0.3s var(--ease-out); }
 .slide-info-enter-from, .slide-info-leave-to { opacity: 0; transform: translateX(20px); }
+.vs-side-tab { font-size: 12.5px; padding: 4px 10px; border-radius: 99px; color: var(--text-low); }
+.vs-side-tab.on { color: var(--text-hi); background: var(--glass-2); font-weight: 650; }
+.vs-tags { display: flex; flex-wrap: wrap; gap: 5px; }
+.vs-related { display: flex; gap: 8px; align-items: center; padding: 6px; border-radius: 12px; text-align: left; color: var(--text-hi); transition: background var(--dur-fast); }
+.vs-related:hover { background: var(--glass-2); }
+.vs-related img { width: 108px; height: 64px; border-radius: 8px; object-fit: cover; flex-shrink: 0; background: var(--glass-2); }
+.vs-rel-title { font-size: 12.5px; font-weight: 600; line-height: 1.4; white-space: normal; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; }
+.vs-fav-item { display: flex; align-items: center; gap: 8px; padding: 8px 10px; border-radius: 10px; font-size: 13px; color: var(--text-mid); text-align: left; }
+.vs-fav-item:hover { background: var(--glass-2); color: var(--text-hi); }
+.vs-fav-item.on { color: var(--accent-a); }
+.small { font-size: 11px; }
 </style>

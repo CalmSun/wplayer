@@ -15,14 +15,16 @@ import CommandPalette from '@/components/CommandPalette.vue'
 import QueuePanel from '@/components/QueuePanel.vue'
 import MiniLyricBar from '@/components/MiniLyricBar.vue'
 import LoginModal from '@/components/LoginModal.vue'
+import EqualizerPanel from '@/components/EqualizerPanel.vue'
+import CommentsDrawer from '@/components/CommentsDrawer.vue'
 
 const player = usePlayerStore()
 const library = useLibraryStore()
 const nav = useNavStore()
 const route = useRoute()
-const loginOpen = ref(false)
-const loginProvider = ref<'netease' | 'bilibili'>('netease')
-function openLogin(provider: 'netease' | 'bilibili') { loginProvider.value = provider; loginOpen.value = true }
+const comments = ref<{ target: string; provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string }>({ target: '', provider: 'netease', id: 0, title: '' })
+function openComments(payload: typeof comments.value) { comments.value = payload }
+function openLogin(provider: 'netease' | 'bilibili') { nav.openLogin(provider) }
 
 // Any navigation away from the overlays returns to the routed pages (playback keeps running).
 watch(() => nav.tick, () => { if (player.stage !== 'pages') player.backToPages() })
@@ -47,7 +49,7 @@ function onKey(e: KeyboardEvent) {
       break
     case 'Escape':
       if (nav.paletteOpen) nav.paletteOpen = false
-      else if (loginOpen.value) loginOpen.value = false
+      else if (nav.loginOpen) nav.closeLogin()
       else if (player.stage === 'now' || player.stage === 'video') { if (nav.isFullscreen) void nav.toggleFullPlayer(); player.backToPages() }
       else if (nav.queueOpen) nav.queueOpen = false
       break
@@ -57,6 +59,9 @@ function onKey(e: KeyboardEvent) {
 let offFullscreen: (() => void) | null = null
 onMounted(async () => {
   window.addEventListener('keydown', onKey)
+  window.addEventListener('wplayer:comments', ((e: CustomEvent) => openComments(e.detail)) as EventListener)
+  window.addEventListener('wplayer:eq', () => { player.eqOpen = !player.eqOpen })
+  window.addEventListener('wplayer:lyrics', () => { void player.toggleDesktopLyrics() })
   player.restoreHistory()
   void player.init()
   await Promise.allSettled([library.init(), nav.init()])
@@ -112,7 +117,9 @@ watchEffect(() => {
     <MiniLyricBar v-if="player.stage !== 'now' && player.current && !player.isVideo" />
     <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
     <CommandPalette />
-    <LoginModal v-if="loginOpen" :initial-provider="loginProvider" @close="loginOpen = false" />
+    <EqualizerPanel />
+    <CommentsDrawer v-if="comments.target" :provider="comments.provider" :id="comments.id" :aid="comments.aid" :bvid="comments.bvid" :title="comments.title" :subtitle="comments.subtitle" @close="comments.target = ''" />
+    <LoginModal v-if="nav.loginOpen" :initial-provider="nav.loginProvider" @close="nav.closeLogin()" />
     <ToastHost />
   </div>
 </template>

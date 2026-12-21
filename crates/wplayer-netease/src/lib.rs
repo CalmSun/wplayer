@@ -53,7 +53,11 @@ impl PlaylistInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct Comment { pub id: String, pub user: String, pub avatar: String, pub content: String, pub liked_count: u32, pub time_ms: i64, pub replied_user: Option<String> }
+pub struct Comment { pub id: String, pub user: String, pub avatar: String, pub content: String, pub liked_count: u32, pub time_ms: i64, pub replied_user: Option<String>, #[serde(default)] pub liked: bool, #[serde(default)] pub replied_count: u32, #[serde(default)] pub location: String, #[serde(default)] pub be_replied: Option<String> }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CommentPage { pub hot: Vec<Comment>, pub comments: Vec<Comment>, pub total: u32, pub more: bool, pub more_hot: bool, pub cursor: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -295,6 +299,29 @@ impl NeteaseClient {
         let resp = self.client().comment_music(&q).await.map_err(net_err)?;
         Ok(parse_comments(&resp.body))
     }
+    /// Curated hot comments for a song id. Falls back gracefully when the endpoint is unavailable.
+    pub async fn hot_comments(&self, song_id: i64) -> Vec<Comment> { self.comments_page(song_id, 20, 0).await.map(|p| p.hot).unwrap_or_default() }
+    /// Paginated comments with hot list + total. Tries the weapi JSON endpoint first, then falls back to the legacy encrypted path.
+    pub async fn comments_page(&self, song_id: i64, limit: u32, offset: u32) -> Result<CommentPage> {
+        let mut last_err = String::new();
+        for path in ["/v1/resource/comments/R_SO_4_{id}", "/v1/resource/comments/R_SO_4_{id}?offset={offset}&limit={limit}"] {
+            let data = serde_json::json!({"rid": song_id.to_string(), "limit": limit, "offset": offset, "beforeTime": 0, "beforeTimeStr": ""});
+            match self.call(&path.replace("{id}", &song_id.to_string()).replace("{offset}", &offset.to_string()).replace("{limit}", &limit.to_string()), data).await {
+                Ok(body) if body.get("comments").is_some() => return Ok(parse_comment_page(&body)),
+                Ok(_) => {}
+                Err(e) => last_err = e.to_string(),
+            }
+        }
+        let body = self.fallback(&format!("/v1/resource/comments/R_SO_4_{song_id}"), serde_json::json!({"rid": song_id.to_string(), "limit": limit, "offset": offset}), false).await.map_err(|e| WPlayerError::Network(if last_err.is_empty() { e.to_string() } else { format!("{last_err}; {e}") }))?;
+        Ok(parse_comment_page(&body))
+    }
+    /// Like or unlike a comment. Requires login.
+    pub async fn like_comment(&self, song_id: i64, comment_id: &str, like: bool) -> Result<()> {
+        let path = if like { "/v1/comment/like" } else { "/v1/comment/unlike" };
+        let body = self.call(path, serde_json::json!({"threadId": format!("R_SO_4_{song_id}"), "commentId": comment_id.to_string()})).await?;
+        if body.get("code").and_then(Value::as_i64).unwrap_or(200) != 200 { return Err(WPlayerError::AuthRequired("点赞评论需要登录网易云账号".into())); }
+        Ok(())
+    }
     /// Songs stored in the user's NetEase cloud drive.
     pub async fn cloud_drive(&self, limit: u32, offset: u32) -> Result<Vec<CloudSong>> {
         let q = Query::new().param("limit", &limit.to_string()).param("offset", &offset.to_string()).param("timestamp", &now_ms().to_string());
@@ -312,6 +339,28 @@ impl NeteaseClient {
         let res = if eapi { transport::post_eapi(&http, path, data.clone(), &cookie).await } else { transport::post_weapi(&http, path, data.clone(), &cookie).await };
         res.map_err(|e| WPlayerError::Network(e))
     }
+}
+
+fn comment_from_value(c: &Value) -> Comment {
+    Comment {
+        id: c.get("commentId").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
+        user: c.pointer("/user/nickname").and_then(Value::as_str).unwrap_or("").to_string(),
+        avatar: c.pointer("/user/avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(),
+        content: c.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
+        liked_count: c.get("likedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+        time_ms: c.get("time").and_then(Value::as_i64).unwrap_or(0),
+        replied_user: c.pointer("/beReplied/0/user/nickname").and_then(Value::as_str).map(str::to_string),
+        liked: c.get("liked").and_then(Value::as_bool).unwrap_or(false),
+        replied_count: c.get("repliedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
+        location: c.pointer("/user/location").and_then(Value::as_str).unwrap_or("").to_string(),
+        be_replied: c.pointer("/beReplied/0/content").and_then(Value::as_str).map(str::to_string),
+    }
+}
+
+fn parse_comment_page(body: &Value) -> CommentPage {
+    let hot = body.get("hotComments").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(comment_from_value).collect();
+    let comments = body.get("comments").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(comment_from_value).collect();
+    CommentPage { hot, comments, total: body.get("total").and_then(Value::as_u64).unwrap_or(0) as u32, more: body.get("more").and_then(Value::as_bool).unwrap_or(false), more_hot: body.get("moreHot").and_then(Value::as_bool).unwrap_or(false), cursor: body.get("cursor").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default() }
 }
 
 fn now_ms() -> i64 { std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0) }
@@ -440,15 +489,7 @@ pub fn parse_lyric_body(body: &Value) -> Lyrics {
 
 fn parse_comments(body: &Value) -> Vec<Comment> {
     let arr = body.get("comments").or_else(|| body.get("hotComments")).and_then(Value::as_array).cloned().unwrap_or_default();
-    arr.iter().map(|c| Comment {
-        id: c.get("commentId").map(|v| v.to_string().trim_matches('"').to_string()).unwrap_or_default(),
-        user: c.pointer("/user/nickname").and_then(Value::as_str).unwrap_or("").to_string(),
-        avatar: c.pointer("/user/avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(),
-        content: c.get("content").and_then(Value::as_str).unwrap_or("").to_string(),
-        liked_count: c.get("likedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
-        time_ms: c.get("time").and_then(Value::as_i64).unwrap_or(0),
-        replied_user: c.pointer("/beReplied/0/user/nickname").and_then(Value::as_str).map(str::to_string),
-    }).collect()
+    arr.iter().map(comment_from_value).collect()
 }
 
 #[cfg(test)]

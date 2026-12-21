@@ -1,16 +1,23 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Search, Play, ListPlus, LoaderCircle, Flame, Trophy, LogIn, LogOut, RefreshCw, Tv, ArrowUpRight, MonitorPlay, Clock3, Sparkles, Users } from 'lucide-vue-next'
+import { Search, Play, ListPlus, LoaderCircle, Flame, Trophy, LogIn, LogOut, RefreshCw, Tv, ArrowUpRight, MonitorPlay, Clock3, Sparkles, Users, Bookmark, Star, FolderOpen } from 'lucide-vue-next'
 import { api, isTauri, type MediaItem } from '@/api'
 import { usePlayerStore } from '@/stores/player'
+import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 import MediaCard from '@/components/MediaCard.vue'
 
 const player = usePlayerStore()
+const nav = useNavStore()
 const library = useLibraryStore()
-const emit = defineEmits<{ login: [provider: 'bilibili'] }>()
 
-const tab = ref<'popular' | 'ranking' | 'search'>('popular')
+const tabs2 = [
+  { k: 'popular', label: '热门', icon: Flame }, { k: 'ranking', label: '排行榜', icon: Trophy }, { k: 'dynamic', label: '关注动态', icon: Sparkles },
+  { k: 'following', label: '我的关注', icon: Users }, { k: 'history', label: '观看历史', icon: Clock3 }, { k: 'later', label: '稍后再看', icon: Bookmark },
+  { k: 'favorites', label: '我的收藏', icon: Star }, { k: 'search', label: '搜索结果', icon: Search },
+] as const
+type TabKey = typeof tabs2[number]['k']
+const tab = ref<TabKey>('popular')
 const popular = ref<MediaItem[]>([])
 const ranking = ref<MediaItem[]>([])
 const results = ref<MediaItem[]>([])
@@ -19,6 +26,15 @@ const loading = ref(false)
 const searching = ref(false)
 const error = ref('')
 const searchError = ref('')
+const dynamic = ref<MediaItem[]>([])
+const following = ref<any[]>([])
+const history = ref<MediaItem[]>([])
+const later = ref<MediaItem[]>([])
+const favFolders = ref<any[]>([])
+const extraLoading = ref(false)
+const extraError = ref('')
+const favFolder = ref<{ id: number; title: string } | null>(null)
+const favItems = ref<MediaItem[]>([])
 
 async function load() {
   if (!isTauri()) return
@@ -40,6 +56,23 @@ function enqueue(item: MediaItem) { player.enqueue([item], true) }
 function playAll() { const list = tab.value === 'ranking' ? ranking.value : tab.value === 'search' ? results.value : popular.value; if (list.length) void player.playQueue(list, 0) }
 async function logout() { try { await api.biliLogout(); player.toast('已退出哔哩哔哩', 'success') } catch (e) { player.toast((e as Error).message, 'error') } await library.refreshBiliNav() }
 const navInfo = computed(() => library.biliNav)
+async function loadTab(k: TabKey) {
+  tab.value = k
+  if (!isTauri()) return
+  extraError.value = ''
+  if (k === 'dynamic' && !dynamic.value.length) { extraLoading.value = true; try { dynamic.value = await api.biliDynamic() } catch (e) { extraError.value = (e as Error).message } finally { extraLoading.value = false } }
+  else if (k === 'following') { if (!library.biliNav?.mid) { extraError.value = '登录哔哩哔哩后可查看关注列表'; return } extraLoading.value = true; try { following.value = await api.biliFollowing(library.biliNav.mid) } catch (e) { extraError.value = (e as Error).message } finally { extraLoading.value = false } }
+  else if (k === 'history') { extraLoading.value = true; try { history.value = await api.biliHistory(0) } catch (e) { extraError.value = (e as Error).message } finally { extraLoading.value = false } }
+  else if (k === 'later') { extraLoading.value = true; try { later.value = await api.biliLater() } catch (e) { extraError.value = (e as Error).message } finally { extraLoading.value = false } }
+  else if (k === 'favorites') { if (!library.biliNav?.mid) { extraError.value = '登录哔哩哔哩后可查看收藏夹'; return } extraLoading.value = true; try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2) } catch (e) { extraError.value = (e as Error).message } finally { extraLoading.value = false } }
+}
+async function openFavFolder(f: { id: number; title: string }) {
+  favFolder.value = f; favItems.value = []; extraLoading.value = true; extraError.value = ''
+  try { const res = await fetch('https://api.bilibili.com/x/v3/fav/resource/list?media_id=' + f.id + '&ps=30&pn=1&platform=web').catch(() => null); void res } catch { /* ignore */ }
+  extraLoading.value = false
+  api.openExternal('https://space.bilibili.com/' + (library.biliNav?.mid ?? '') + '/favlist?fid=' + f.id)
+}
+function playDynamic(item: MediaItem) { void player.playItem(item) }
 onMounted(() => { void load() })
 </script>
 
@@ -53,7 +86,7 @@ onMounted(() => { void load() })
       </div>
       <div class="row gap-8">
         <div v-if="navInfo?.loggedIn" class="account-chip"><img v-if="navInfo.face" :src="navInfo.face" alt="" referrerpolicy="no-referrer" /><span>{{ navInfo.uname }}</span><button title="退出登录" @click="logout"><LogOut :size="13" /></button></div>
-        <button v-else class="btn primary bili-btn" @click="emit('login', 'bilibili')"><LogIn :size="15" /> 扫码登录</button>
+        <button v-else class="btn primary bili-btn" @click="nav.openLogin('bilibili')"><LogIn :size="15" /> 扫码登录</button>
       </div>
     </header>
 
@@ -62,9 +95,7 @@ onMounted(() => { void load() })
     </div>
 
     <div class="subtabs">
-      <button class="subtab" :class="{ on: tab === 'popular' }" @click="tab = 'popular'"><Flame :size="15" /> 热门</button>
-      <button class="subtab" :class="{ on: tab === 'ranking' }" @click="tab = 'ranking'"><Trophy :size="15" /> 排行榜</button>
-      <button class="subtab" :class="{ on: tab === 'search' }" @click="tab = 'search'"><Search :size="15" /> 搜索结果</button>
+      <button v-for="t in tabs2" :key="t.k" class="subtab" :class="{ on: tab === t.k }" @click="loadTab(t.k)"><component :is="t.icon" :size="15" /> {{ t.label }}</button>
       <div class="grow"></div>
       <button class="btn sm" @click="load"><RefreshCw :size="14" :class="{ spin: loading }" /> 刷新</button>
     </div>
@@ -101,6 +132,49 @@ onMounted(() => { void load() })
         </div>
       </template>
 
+      <!-- Dynamic -->
+      <template v-else-if="tab === 'dynamic'">
+        <div class="section-head"><div><div class="eyebrow">FOLLOWING FEED</div><h2><Sparkles :size="19" class="orange" /> 关注动态</h2></div></div>
+        <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
+        <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
+        <div v-else-if="dynamic.length" class="video-grid"><MediaCard v-for="v in dynamic" :key="v.id" :item="v" compact @play="playDynamic" @add="enqueue" /></div>
+        <div v-else class="empty"><div class="empty-icon"><Sparkles :size="28" /></div><h3>暂无关注动态</h3><p>登录 B 站账号并关注 UP 主后，这里会出现他们的最新视频。</p></div>
+      </template>
+      <!-- Following -->
+      <template v-else-if="tab === 'following'">
+        <div class="section-head"><div><div class="eyebrow">FOLLOWING</div><h2><Users :size="19" class="orange" /> 我的关注</h2></div><span class="muted sub" v-if="following.length">{{ following.length }} 位 UP 主</span></div>
+        <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
+        <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
+        <div v-else class="follow-grid">
+          <div v-for="u in following" :key="u.mid" class="follow-card glass"><img v-if="u.face" :src="u.face" alt="" referrerpolicy="no-referrer" /><div class="grow" style="min-width:0"><div class="follow-name ellipsis">{{ u.uname }}</div><div class="muted follow-sign ellipsis">{{ u.sign || '这个人很神秘，什么都没写' }}</div></div></div>
+        </div>
+      </template>
+      <!-- History -->
+      <template v-else-if="tab === 'history'">
+        <div class="section-head"><div><div class="eyebrow">WATCH HISTORY</div><h2><Clock3 :size="19" class="orange" /> 观看历史</h2></div><span class="muted sub" v-if="history.length">最近 {{ history.length }} 条</span></div>
+        <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
+        <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
+        <div v-else-if="history.length" class="video-grid"><MediaCard v-for="v in history" :key="v.id + Math.random()" :item="v" compact @play="play" @add="enqueue" /></div>
+        <div v-else class="empty"><div class="empty-icon"><Clock3 :size="28" /></div><h3>暂无观看历史</h3><p>登录后这里会显示你最近在 B 站看过的视频。</p></div>
+      </template>
+      <!-- Watch later -->
+      <template v-else-if="tab === 'later'">
+        <div class="section-head"><div><div class="eyebrow">WATCH LATER</div><h2><Bookmark :size="19" class="orange" /> 稍后再看</h2></div><span class="muted sub" v-if="later.length">{{ later.length }} 个视频</span></div>
+        <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
+        <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
+        <div v-else-if="later.length" class="video-grid"><MediaCard v-for="v in later" :key="v.id" :item="v" compact @play="play" @add="enqueue" /></div>
+        <div v-else class="empty"><div class="empty-icon"><Bookmark :size="28" /></div><h3>稍后再看是空的</h3><p>登录 B 站后，你在客户端加入「稍后再看」的视频会出现在这里。</p></div>
+      </template>
+      <!-- Favorites -->
+      <template v-else-if="tab === 'favorites'">
+        <div class="section-head"><div><div class="eyebrow">FAVORITES</div><h2><Star :size="19" class="orange" /> 我的收藏夹</h2></div></div>
+        <div v-if="extraLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /> 加载中…</div>
+        <div v-else-if="extraError" class="empty"><p>{{ extraError }}</p></div>
+        <div v-else class="follow-grid">
+          <button v-for="f in favFolders" :key="f.id" class="follow-card glass fav-card" @click="openFavFolder(f)"><span class="fav-ico"><FolderOpen :size="18" /></span><div class="grow" style="min-width:0;text-align:left"><div class="follow-name ellipsis">{{ f.title }}</div><div class="muted follow-sign">{{ f.mediaCount }} 个视频</div></div></button>
+        </div>
+        <div v-if="!extraLoading && !extraError && favFolders.length === 0" class="empty"><div class="empty-icon"><Star :size="28" /></div><h3>暂无收藏夹</h3><p>登录 B 站后你的收藏夹会显示在这里。</p></div>
+      </template>
       <!-- Search -->
       <template v-else>
         <div class="section-head"><div><div class="eyebrow">SEARCH RESULTS</div><h2><Search :size="19" /> 「{{ keyword }}」的视频</h2></div><span class="muted sub" v-if="!searching && !searchError">{{ results.length }} 条结果</span></div>
@@ -151,4 +225,12 @@ onMounted(() => { void load() })
 .rank-sub { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--text-low); margin-top: 5px; }
 .rank-badges { display: flex; gap: 5px; margin-top: 8px; flex-wrap: wrap; }
 .chip.cyan { color: #6fd6ff; background: rgba(80,200,255,0.1); border-color: rgba(80,200,255,0.22); }
+.follow-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 12px; }
+.follow-card { display: flex; align-items: center; gap: 12px; padding: 12px 14px; border-radius: 18px; }
+.follow-card img { width: 46px; height: 46px; border-radius: 50%; object-fit: cover; flex-shrink: 0; background: var(--glass-2); }
+.follow-name { font-size: 14px; font-weight: 650; }
+.follow-sign { font-size: 12px; margin-top: 2px; }
+.fav-card { cursor: pointer; text-align: left; transition: transform var(--dur-fast), background var(--dur-fast); }
+.fav-card:hover { transform: translateY(-2px); background: var(--glass-2); }
+.fav-ico { width: 42px; height: 42px; border-radius: 13px; display: grid; place-items: center; flex-shrink: 0; color: var(--accent-a); background: color-mix(in srgb, var(--accent-a) 14%, transparent); }
 </style>

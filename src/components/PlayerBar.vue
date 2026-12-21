@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, Volume2, Volume1, VolumeX, ListMusic, Heart, Mic2, Maximize2, LoaderCircle, PictureInPicture2, AudioLines, Music2, MonitorPlay } from 'lucide-vue-next'
+import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, Volume2, Volume1, VolumeX, ListMusic, Heart, Mic2, Maximize2, LoaderCircle, PictureInPicture2, AudioLines, Music2, MonitorPlay, MessageSquareText, SlidersHorizontal, MonitorUp, Settings2 } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
@@ -55,6 +55,8 @@ async function toggleLike() {
   try { const next = !likedNow.value; await api.neLike(isNeteaseId.value, next); await library.refreshLikes(); player.toast(next ? '已添加到「我喜欢的音乐」' : '已取消喜欢', 'success') } catch (e) { player.toast((e as Error).message, 'error') }
 }
 function toggleStage() { if (!player.current) return; if (player.isVideo) { player.stage === 'video' ? player.backToPages() : player.showVideoStage() } else { player.stage === 'now' ? player.backToPages() : player.openNowStage() } }
+function openComments() { const c = player.current; if (!c) return; if (c.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(c.nativeId ?? c.id.replace('ne:', '')), title: c.title, subtitle: c.subtitle } })); else if (c.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: c.nativeId ?? c.id.replace('bili:', ''), title: c.title, subtitle: c.subtitle } })); else player.toast('本地媒体暂无在线评论', 'info') }
+function openEq() { player.eqOpen = !player.eqOpen }
 function goFull() { if (player.stage === 'now') { void nav.toggleFullPlayer() } else if (player.current && !player.isVideo) { player.openNowStage() } }
 onMounted(() => { /* state comes from store */ })
 </script>
@@ -117,6 +119,9 @@ onMounted(() => { /* state comes from store */ })
 
     <div class="pb-right">
       <span v-if="player.current" class="fmt-badge mono">{{ player.engineState === 'playing' ? 'LIVE' : '' }}</span>
+      <button v-if="player.current && (player.current.source === 'netease' || player.current.source === 'bilibili')" class="icon-btn" title="查看评论" @click="openComments()"><MessageSquareText :size="17" /></button>
+      <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="openEq()"><SlidersHorizontal :size="17" /></button>
+      <button v-if="player.current && !player.isVideo" class="icon-btn" title="桌面歌词" :class="{ active: player.lyricsWindowOpen }" @click="player.toggleDesktopLyrics()"><MonitorUp :size="17" /></button>
       <button class="icon-btn" title="频谱 / 歌词" :class="{ active: player.stage === 'now' }" @click="toggleStage()"><Mic2 :size="17" /></button>
       <button class="icon-btn" title="播放队列" :class="{ active: nav.queueOpen }" @click="nav.toggleQueue()"><ListMusic :size="17" /></button>
       <div class="vol">

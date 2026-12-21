@@ -14,6 +14,8 @@ function videoToItem(v: VideoItem): MediaItem {
   return { id: v.id, source: 'local', kind: 'video', title: v.title, subtitle: v.format + ' 本地视频', artists: [], album: null, coverUrl: null, durationMs: v.durationMs, badges: ['本地视频', v.format], nativeId: v.id, webUrl: null, localPath: v.filePath }
 }
 const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
+let lyricsChannel: BroadcastChannel | null = null
+function broadcastLyrics(payload: Record<string, unknown>) { try { if (!lyricsChannel) lyricsChannel = new BroadcastChannel('wplayer-lyrics'); lyricsChannel.postMessage({ type: 'wplayer-lyrics-state', ...payload }) } catch { /* ignore */ } }
 
 export const usePlayerStore = defineStore('player', {
   state: () => ({
@@ -45,6 +47,8 @@ export const usePlayerStore = defineStore('player', {
     qualityQn: 0,
     /** Which stage is on screen. 'pages' shows the router view; 'now' shows the lyric stage; 'video' shows the video stage. */
     stage: 'pages' as StageMode,
+    lyricsWindowOpen: false,
+    eqOpen: false,
     _toastSeq: 1,
     _endedLock: false,
   }),
@@ -67,6 +71,8 @@ export const usePlayerStore = defineStore('player', {
       await listen<AudioStatus>('audio://status', (s) => this.onAudioStatus(s))
       await listen<number[]>('audio://spectrum', (arr) => { if (this.stage === 'now' || this.stage === 'pages') this.spectrum = arr })
       try { const s = await api.audioStatus(); this.onAudioStatus(s); this.volume = s.volume || this.volume } catch { /* engine not ready yet */ }
+      await listen<string>('media://key', (action) => this.handleMediaKey(action))
+      await listen('lyrics://toggle', () => { void this.toggleDesktopLyrics() })
     },
 
     onAudioStatus(s: AudioStatus) {
@@ -76,7 +82,9 @@ export const usePlayerStore = defineStore('player', {
       this.engineState = s.state
       if (s.durationMs > 0) this.durationMs = s.durationMs
       if (s.state !== 'stopped' && s.state !== 'idle') this.positionMs = s.positionMs
+      const wasPlaying = this.playing
       this.playing = s.state === 'playing'
+      if (wasPlaying !== this.playing) this.updateTrayTitle()
       this.loading = s.state === 'loading'
       if (s.state === 'ended') this.onEnded()
       if (s.state === 'error') { this.toast('音频引擎无法播放当前曲目', 'error'); this.playing = false }
@@ -89,7 +97,7 @@ export const usePlayerStore = defineStore('player', {
       const lines = this.lyrics.lines
       let idx = -1
       for (let i = 0; i < lines.length; i++) { if (lines[i].startMs <= t) idx = i; else break }
-      if (idx !== this.activeLine) this.activeLine = idx
+      if (idx !== this.activeLine) { this.activeLine = idx; if (this.lyricsWindowOpen) this.syncLyricsWindow() }
     },
 
     // ── Stage / navigation ──────────────────────────────────────────────
@@ -152,6 +160,8 @@ export const usePlayerStore = defineStore('player', {
       this.qualityQn = 0
       void this.applyPalette(item)
       this.remember(item)
+      this.updateTrayTitle()
+      if (this.lyricsWindowOpen) this.syncLyricsWindow()
       try {
         if (item.kind === 'video') {
           // Video: bring the video stage to front, stop the Rust audio engine, then resolve and play.
@@ -175,6 +185,27 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
+    async handleMediaKey(action: string) {
+      if (action === 'play_pause') await this.toggle()
+      else if (action === 'next') await this.next()
+      else if (action === 'prev') await this.prev()
+      else if (action === 'stop') await this.stopAll()
+      else if (action === 'desktop_lyrics') await this.toggleDesktopLyrics()
+    },
+    async toggleDesktopLyrics() {
+      if (!isTauri()) { this.toast('桌面歌词仅在桌面端可用', 'info'); return }
+      try { const open = await api.lyricsWindowState(); await api.lyricsWindowSet(!open); this.lyricsWindowOpen = !open; if (!open) { await sleep(450); this.syncLyricsWindow() } else this.toast('桌面歌词已关闭', 'info') } catch (e) { this.toast((e as Error).message, 'error') }
+    },
+    syncLyricsWindow() {
+      const c = this.current
+      broadcastLyrics({ title: c?.title ?? '', subtitle: c?.subtitle ?? '', lines: this.lyrics?.synced ? this.lyrics.lines.map((l) => ({ startMs: l.startMs, text: l.text, translation: l.translation ?? null })) : [], positionMs: this.positionMs, playing: this.playing, accent: this.palette.a, accentB: this.palette.b })
+    },
+    updateTrayTitle() {
+      if (!isTauri()) return
+      const c = this.current
+      const t = c ? (this.playing ? '▶ ' : '⏸ ') + c.title + ' — ' + c.subtitle + ' · WPlayer' : 'WPlayer · 极光声场'
+      api.traySetTitle(t).catch(() => {})
+    },
     async waitForVideoEl(timeoutMs = 4000) {
       const t0 = Date.now()
       while (!this.videoEl && Date.now() - t0 < timeoutMs) await sleep(30)
@@ -210,7 +241,7 @@ export const usePlayerStore = defineStore('player', {
         if (item.source === 'netease') {
           const id = Number(item.nativeId ?? item.id.replace('ne:', ''))
           const lyr = await api.neLyric(id)
-          if (this.current?.id === item.id) { this.lyrics = markRaw(lyr); this.updateActiveLine() }
+          if (this.current?.id === item.id) { this.lyrics = markRaw(lyr); this.updateActiveLine(); if (this.lyricsWindowOpen) this.syncLyricsWindow() }
         } else if (item.source === 'local') {
           const lyr = await loadLocalLyrics(item)
           if (this.current?.id === item.id) { this.lyrics = lyr ? markRaw(lyr) : null; this.updateActiveLine() }

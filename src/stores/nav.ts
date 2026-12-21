@@ -17,8 +17,15 @@ export const useNavStore = defineStore('nav', {
     playlistTitle: '' as string,
     globalSearchSeed: 0,
     tick: 0,
+    loginOpen: false,
+    loginProvider: 'netease' as 'netease' | 'bilibili',
+    lyricsMode: 'off' as 'off' | 'desktop' | 'taskbar',
+    eqOpen: false,
+    commentsOpen: false,
   }),
   actions: {
+    openLogin(provider: 'netease' | 'bilibili') { this.loginProvider = provider; this.loginOpen = true },
+    closeLogin() { this.loginOpen = false },
     go(view: ViewName, opts: { playlistId?: string; title?: string } = {}) {
       if (this.view !== view) this.previousView = this.view
       this.view = view

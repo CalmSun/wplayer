@@ -382,15 +382,23 @@ impl Spectrum {
     fn bins(&self) -> Vec<f32> { self.inner.lock().unwrap().bins.clone() }
     /// Wrap a source so every decoded sample feeds the analyser.
     fn wrap<S: Source<Item = f32>>(&self, source: S) -> SpectrumTap<S> {
-        SpectrumTap { inner: source, spectrum: self.clone() }
+        let eq = if eq_enabled() { Some(EqChain::new(self.sample_rate as f32)) } else { None };
+        SpectrumTap { inner: source, spectrum: self.clone(), eq, counter: 0 }
     }
 }
 
-struct SpectrumTap<S> { inner: S, spectrum: Spectrum }
+struct SpectrumTap<S> { inner: S, spectrum: Spectrum, eq: Option<EqChain>, counter: u32 }
 impl<S: Iterator<Item = f32>> Iterator for SpectrumTap<S> {
     type Item = f32;
     fn next(&mut self) -> Option<f32> {
-        let v = self.inner.next()?;
+        let mut v = self.inner.next()?;
+        if let Some(eq) = self.eq.as_mut() {
+            if eq_enabled() {
+                self.counter = self.counter.wrapping_add(1);
+                if self.counter & 0x1ff == 0 { eq.refresh(self.spectrum.sample_rate as f32); }
+                v = eq.process(v);
+            }
+        }
         if self.spectrum.channels > 0 { self.spectrum.push(v); }
         Some(v)
     }
@@ -440,6 +448,67 @@ impl Spectrum {
             s.peaks[i] = (s.peaks[i] * 0.96).max(target);
             s.bins[i] = if target > cur { cur * 0.4 + target * 0.6 } else { cur * 0.86 + target * 0.14 };
         }
+    }
+}
+
+
+// ── 10-band graphic equalizer (RBJ peaking biquads) ───────────────────────
+use std::sync::atomic::{AtomicU32, Ordering as AOrd};
+pub const EQ_BANDS: usize = 10;
+pub const EQ_FREQS: [f32; EQ_BANDS] = [31.0, 62.0, 125.0, 250.0, 500.0, 1000.0, 2000.0, 4000.0, 8000.0, 16000.0];
+static EQ_GAINS: [AtomicU32; EQ_BANDS] = [const { AtomicU32::new(0) }; EQ_BANDS];
+static EQ_PREAMP: AtomicU32 = AtomicU32::new(0);
+static EQ_ENABLED: AtomicU32 = AtomicU32::new(0);
+fn f32_bits(v: f32) -> u32 { v.to_bits() }
+fn bits_f32(b: u32) -> f32 { f32::from_bits(b) }
+/// Set per-band gains in dB (-12..+12) and preamp gain in dB (-12..+6). Enabling the EQ is a separate call.
+pub fn set_eq_gains(gains_db: &[f32]) {
+    for (i, slot) in EQ_GAINS.iter().enumerate() { let g = gains_db.get(i).copied().unwrap_or(0.0).clamp(-12.0, 12.0); slot.store(f32_bits(g), AOrd::Relaxed); }
+}
+pub fn set_eq_preamp(db: f32) { EQ_PREAMP.store(f32_bits(db.clamp(-12.0, 6.0)), AOrd::Relaxed); }
+pub fn set_eq_enabled(on: bool) { EQ_ENABLED.store(if on { 1 } else { 0 }, AOrd::Relaxed); }
+pub fn eq_enabled() -> bool { EQ_ENABLED.load(AOrd::Relaxed) == 1 }
+/// Returns (frequencies, gains_db, preamp_db, enabled)
+pub fn eq_state() -> (Vec<f32>, Vec<f32>, f32, bool) { (EQ_FREQS.to_vec(), EQ_GAINS.iter().map(|s| bits_f32(s.load(AOrd::Relaxed))).collect(), bits_f32(EQ_PREAMP.load(AOrd::Relaxed)), eq_enabled()) }
+
+struct Biquad { b0: f32, b1: f32, b2: f32, a1: f32, a2: f32, z1: f32, z2: f32 }
+impl Biquad {
+    fn identity() -> Self { Self { b0: 1.0, b1: 0.0, b2: 0.0, a1: 0.0, a2: 0.0, z1: 0.0, z2: 0.0 } }
+    fn peaking(fs: f32, f0: f32, gain_db: f32, q: f32) -> Self {
+        if gain_db.abs() < 0.05 { return Self::identity(); }
+        let a = 10.0f32.powf(gain_db / 40.0);
+        let w0 = 2.0 * std::f32::consts::PI * f0 / fs.max(8000.0);
+        let (sw, cw) = w0.sin_cos();
+        let alpha = sw / (2.0 * q);
+        let b0 = 1.0 + alpha * a; let b1 = -2.0 * cw; let b2 = 1.0 - alpha * a;
+        let a0 = 1.0 + alpha / a; let a1 = -2.0 * cw; let a2 = 1.0 - alpha / a;
+        Self { b0: b0 / a0, b1: b1 / a0, b2: b2 / a0, a1: a1 / a0, a2: a2 / a0, z1: 0.0, z2: 0.0 }
+    }
+    #[inline]
+    fn process(&mut self, x: f32) -> f32 {
+        let y = self.b0 * x + self.z1;
+        self.z1 = self.b1 * x - self.a1 * y + self.z2;
+        self.z2 = self.b2 * x - self.a2 * y;
+        y
+    }
+}
+struct EqChain { filters: [Biquad; EQ_BANDS], preamp: f32, last_check: u32 }
+impl EqChain {
+    fn new(fs: f32) -> Self {
+        let mut filters = [Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity(), Biquad::identity()];
+        for i in 0..EQ_BANDS { filters[i] = Biquad::peaking(fs, EQ_FREQS[i], bits_f32(EQ_GAINS[i].load(AOrd::Relaxed)), 1.2); }
+        Self { filters, preamp: 10.0f32.powf(bits_f32(EQ_PREAMP.load(AOrd::Relaxed)) / 20.0), last_check: 0 }
+    }
+    fn refresh(&mut self, fs: f32) {
+        // Called once per audio block (~512 samples): rebuild coefficients from atomics cheaply.
+        for i in 0..EQ_BANDS { self.filters[i] = Biquad::peaking(fs, EQ_FREQS[i], bits_f32(EQ_GAINS[i].load(AOrd::Relaxed)), 1.2); }
+        self.preamp = 10.0f32.powf(bits_f32(EQ_PREAMP.load(AOrd::Relaxed)) / 20.0);
+    }
+    #[inline]
+    fn process(&mut self, mut x: f32) -> f32 {
+        x *= self.preamp;
+        for f in self.filters.iter_mut() { x = f.process(x); }
+        x.clamp(-1.5, 1.5)
     }
 }
 

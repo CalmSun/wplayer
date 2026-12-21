@@ -3,7 +3,8 @@
   "identifier": "default",
   "description": "WPlayer main window capabilities",
   "windows": [
-    "main"
+    "main",
+    "lyrics"
   ],
   "permissions": [
     "core:default",
@@ -13,8 +14,12 @@
     "core:window:allow-close",
     "core:window:allow-set-fullscreen",
     "core:window:allow-is-maximized",
+    "core:window:allow-set-always-on-top",
+    "core:window:allow-set-ignore-cursor-events",
+    "core:window:allow-start-dragging",
     "dialog:default",
     "dialog:allow-open",
-    "opener:default"
+    "opener:default",
+    "global-shortcut:default"
   ]
 }

@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, ref } from 'vue'
-import { Minus, Square, X, Search, Sun, Moon, PanelLeft, Maximize2, Minimize2, ListMusic, Settings, Cloud, Sparkles } from 'lucide-vue-next'
+import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
+import { Minus, Square, X, Search, Sun, Moon, PanelLeft, Maximize2, Minimize2, ListMusic, Settings, Cloud, Sparkles, MonitorUp, SlidersHorizontal } from 'lucide-vue-next'
 import { isTauri } from '@/api'
 import { useNavStore } from '@/stores/nav'
 import { usePlayerStore } from '@/stores/player'
@@ -11,6 +11,8 @@ const nav = useNavStore()
 const player = usePlayerStore()
 const library = useLibraryStore()
 const maximized = ref(false)
+const taskbarLyric = computed(() => { const l = player.activeLyric; if (l) return l.text; if (player.lyrics?.synced && player.lyrics.lines.length) return player.lyrics.lines[0].text; return '' })
+const showLyricTicker = computed(() => !!player.current && !player.isVideo && !!player.lyrics?.synced && player.lyrics.lines.length > 0)
 let win: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>> | null = null
 let unlisten: (() => void) | null = null
 
@@ -53,6 +55,7 @@ onBeforeUnmount(() => unlisten?.())
         <span class="dot" :class="{ live: player.playing }"></span>
         <span v-if="player.current" class="now ellipsis">{{ player.playing ? '正在播放' : '已暂停' }} · {{ player.current.title }}</span>
         <span v-else class="now">静候第一首歌</span>
+        <span v-if="showLyricTicker" class="lyric-ticker ellipsis" :title="'当前歌词'"><span class="lt-dot"></span>{{ taskbarLyric }}</span>
       </div>
       <div class="tb-accounts">
         <button class="acct" :class="{ on: !!library.neteaseAccount }" title="网易云音乐账号" @click="library.neteaseAccount ? nav.go('netease') : emit('login', 'netease')">
@@ -66,6 +69,8 @@ onBeforeUnmount(() => unlisten?.())
           <span>{{ library.biliNav?.loggedIn ? library.biliNav.uname : '哔哩哔哩' }}</span>
         </button>
       </div>
+      <button class="icon-btn" title="桌面歌词" :class="{ active: player.lyricsWindowOpen }" @click="player.toggleDesktopLyrics()"><MonitorUp :size="16" /></button>
+      <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="player.eqOpen = !player.eqOpen"><SlidersHorizontal :size="16" /></button>
       <button class="icon-btn" :title="nav.theme === 'dark' ? '切换晨光主题' : '切换极夜主题'" @click="nav.toggleTheme()">
         <Moon v-if="nav.theme === 'dark'" :size="16" /><Sun v-else :size="16" />
       </button>
@@ -115,4 +120,7 @@ onBeforeUnmount(() => unlisten?.())
 .win-btn.close:hover { background: #e5484d; color: #fff; }
 @media (max-width: 1180px) { .tb-status { display: none; } }
 @media (max-width: 1020px) { .tb-accounts { display: none; } }
+.lyric-ticker { display: inline-flex; align-items: center; gap: 6px; max-width: 260px; padding: 3px 10px; border-radius: 99px; font-size: 12px; font-weight: 600; color: var(--accent-a); background: color-mix(in srgb, var(--accent-a) 12%, transparent); border: 1px solid color-mix(in srgb, var(--accent-a) 26%, transparent); animation: fadeIn 0.3s; }
+.lt-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--accent-a); flex-shrink: 0; }
+@media (max-width: 1380px) { .lyric-ticker { display: none; } }
 </style>

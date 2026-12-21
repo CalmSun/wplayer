@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref } from 'vue'
-import { Play, ListPlus, Heart, Music2, MonitorPlay, Clock3 } from 'lucide-vue-next'
+import { Play, ListPlus, Heart, Music2, MonitorPlay, Clock3, MessageSquareText } from 'lucide-vue-next'
 import type { MediaItem } from '@/api'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
@@ -19,6 +19,7 @@ function isLiked(): boolean {
 }
 function fmt(ms: number) { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
 function play() { emit('play', props.item) }
+function openComments(e: Event) { e.stopPropagation(); const it = props.item; if (it.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(it.nativeId ?? it.id.replace('ne:', '')), title: it.title, subtitle: it.subtitle } })); else if (it.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: it.nativeId ?? it.id.replace('bili:', ''), title: it.title, subtitle: it.subtitle } })) }
 function add(e: Event) { e.stopPropagation(); emit('add', props.item) }
 async function like(e: Event) {
   e.stopPropagation()
@@ -46,6 +47,7 @@ async function like(e: Event) {
       </button>
       <div class="art-actions">
         <button v-if="item.source === 'netease'" class="mini-orb" :class="{ liked: isLiked() }" title="喜欢" @click="like"><Heart :size="14" :fill="isLiked() ? 'currentColor' : 'none'" /></button>
+        <button v-if="item.source !== 'local'" class="mini-orb" title="查看评论" @click="openComments"><MessageSquareText :size="14" /></button>
         <button class="mini-orb" title="加入播放队列" @click="add"><ListPlus :size="15" /></button>
       </div>
     </div>

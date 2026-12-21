@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch, nextTick } from 'vue'
-import { ChevronDown, ListMusic, MicVocal, Languages, RotateCcw, Maximize2, Minimize2, AudioLines, PictureInPicture2, MonitorPlay, Heart, Disc3, X } from 'lucide-vue-next'
+import { ChevronDown, ListMusic, MicVocal, Languages, RotateCcw, Maximize2, Minimize2, AudioLines, PictureInPicture2, MonitorPlay, Heart, Disc3, X, MessageSquareText, MonitorUp } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
@@ -51,6 +51,7 @@ function toggleRoman() { showRoman.value = !showRoman.value; localStorage.setIte
 function shiftOffset(ms: number) { player.setLyricOffset(player.lyricOffsetMs + ms) }
 async function close() { if (nav.isFullscreen) await nav.toggleFullPlayer(); player.backToPages() }
 async function goFullscreen() { await nav.toggleFullPlayer() }
+function openComments() { const c = player.current; if (!c) return; if (c.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(c.nativeId ?? c.id.replace('ne:', '')), title: c.title, subtitle: c.subtitle } })); else if (c.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: c.nativeId ?? c.id.replace('bili:', ''), title: c.title, subtitle: c.subtitle } })); else player.toast('本地音乐暂无在线评论', 'info') }
 function jumpLyric(i: number) { const l = lines.value[i]; if (l) void player.seek(Math.max(0, l.startMs - player.lyricOffsetMs)) }
 function fmt(ms: number) { const s = Math.floor(Math.max(0, ms) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
 const likedNow = computed(() => { const c = player.current; if (!c || c.source !== 'netease') return false; return library.likedIds.includes(Number(c.nativeId ?? c.id.replace('ne:', ''))) })
@@ -78,6 +79,9 @@ onBeforeUnmount(() => { /* nothing */ })
           <button @click="shiftOffset(250)">+</button>
           <button title="重置偏移" @click="player.setLyricOffset(0)"><RotateCcw :size="12" /></button>
         </div>
+        <button v-if="player.current && (player.current.source === 'netease' || player.current.source === 'bilibili')" class="pill-btn" title="查看评论" @click="openComments"><MessageSquareText :size="14" /> 评论</button>
+        <button v-if="player.current && !player.isVideo" class="pill-btn" :class="{ on: player.lyricsWindowOpen }" title="桌面歌词" @click="player.toggleDesktopLyrics()"><MonitorUp :size="14" /> 桌面歌词</button>
+        <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="player.eqOpen = !player.eqOpen"><AudioLines :size="17" /></button>
         <button class="icon-btn" title="沉浸全屏" @click="goFullscreen"><Minimize2 v-if="nav.isFullscreen" :size="17" /><Maximize2 v-else :size="17" /></button>
         <button class="icon-btn" title="收起播放页 (Esc)" @click="close"><ChevronDown :size="20" /></button>
       </div>

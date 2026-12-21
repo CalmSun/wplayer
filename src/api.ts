@@ -6,7 +6,7 @@ export interface MediaItem {
   id: string; source: 'local' | 'netease' | 'bilibili'; kind: 'audio' | 'video';
   title: string; subtitle: string; artists?: Artist[]; album?: string | null;
   coverUrl?: string | null; durationMs: number; badges: string[];
-  nativeId?: string | null; cid?: number | null; webUrl?: string | null; localPath?: string | null;
+  nativeId?: string | null; cid?: number | null; aid?: number | null; webUrl?: string | null; localPath?: string | null;
 }
 export interface Track {
   id: string; title: string; artist: string; album: string; albumArtist: string; genre: string;
@@ -42,6 +42,14 @@ export interface BiliQr { url: string; key: string }
 export interface BiliQrPoll { code: number; message: string; loggedIn: boolean }
 export interface AppInfo { version: string; dataDir: string; platform: string; arch: string; prefs: Record<string, unknown> }
 
+// ── v0.2: comments / social / desktop extras / EQ ───────────────────────
+export interface NeCommentPage { hot: NeComment[]; comments: NeComment[]; total: number; more: boolean; moreHot: boolean; cursor: string }
+export interface BiliReply { id: number; user: string; avatar: string; content: string; liked: number; likedSelf: boolean; timeMs: number; location: string; replies: number; isUp: boolean }
+export interface BiliCommentPage { hot: BiliReply[]; replies: BiliReply[]; total: number; more: boolean; cursor: string }
+export interface FavFolder { id: number; title: string; mediaCount: number }
+export interface UserSummary { mid: number; uname: string; face: string; sign: string }
+export interface UpdateInfo { current: string; latest?: string; hasUpdate?: boolean; url?: string; assetUrl?: string; notes?: string; publishedAt?: string; error?: string }
+export interface EqState { freqs: number[]; gains: number[]; preamp: number; enabled: boolean }
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 async function core(): Promise<typeof import('@tauri-apps/api/core')> { return import('@tauri-apps/api/core') }
@@ -109,6 +117,8 @@ export const api = {
   neComments: (id: number, limit = 30, offset = 0) => invoke<NeComment[]>('ne_comments', { id, limit, offset }),
   neCloudDrive: (limit = 50, offset = 0) => invoke<CloudSong[]>('ne_cloud_drive', { limit, offset }),
   neUserPlaylists: (uid: number, limit = 50, offset = 0) => invoke<PlaylistInfo[]>('ne_user_playlists', { uid, limit, offset }),
+  neCommentsPage: (id: number, limit = 20, offset = 0) => invoke<NeCommentPage>('ne_comments_page', { id, limit, offset }),
+  neCommentLike: (songId: number, commentId: string, like: boolean) => invoke<void>('ne_comment_like', { songId, commentId, like }),
 
   // bilibili
   biliPopular: (limit = 24) => invoke<MediaItem[]>('bili_popular', { limit }),
@@ -123,7 +133,29 @@ export const api = {
   biliNav: () => invoke<BiliNav>('bili_nav'),
   biliQrGenerate: () => invoke<BiliQr>('bili_qr_generate'),
   biliQrPoll: (key: string) => invoke<BiliQrPoll>('bili_qr_poll', { key }),
-  biliLogout: () => invoke<void>('bili_logout'),
+  biliLogout: () => invoke<void>('bili_logout'),  biliRelated: (bvid: string) => invoke<MediaItem[]>('bili_related', { bvid }),
+  biliComments: (aid: number, mode = 3, next = 0) => invoke<BiliCommentPage>('bili_comments', { aid, mode, next }),
+  biliReplies: (aid: number, root: number, next = 1) => invoke<BiliCommentPage>('bili_replies', { aid, root, next }),
+  biliCommentAction: (action: string, oid: number, rpid: number, message?: string) => invoke<Record<string, unknown>>('bili_comment_action', { action, oid, rpid, message }),
+  biliArchiveFavorite: (aid: number) => invoke<boolean>('bili_archive_favorite', { aid }),
+  biliArchiveLike: (aid: number) => invoke<boolean>('bili_archive_like', { aid }),
+  biliFavoriteFolders: (rid: number, rtype = 2) => invoke<FavFolder[]>('bili_favorite_folders', { rid, rtype }),
+  biliFavoriteDeal: (rid: number, add: boolean, folderIds: number[]) => invoke<void>('bili_favorite_deal', { rid, add, folderIds }),
+  biliFollowing: (mid: number) => invoke<UserSummary[]>('bili_following', { mid }),
+  biliHistory: (cursor = 0) => invoke<MediaItem[]>('bili_history', { cursor }),
+  biliLater: () => invoke<MediaItem[]>('bili_later'),
+  biliTags: (bvid: string) => invoke<string[]>('bili_related_tags', { bvid }),
+  biliDynamic: () => invoke<MediaItem[]>('bili_dynamic'),
+  biliVideoShot: (url: string) => invoke<string>('bili_video_shot', { url }),
+  // desktop extras
+  checkUpdate: () => invoke<UpdateInfo>('check_update'),
+  lyricsWindowSet: (open: boolean) => invoke<void>('lyrics_window_set', { open }),
+  lyricsWindowState: () => invoke<boolean>('lyrics_window_state'),
+  lyricsWindowDrag: () => invoke<void>('lyrics_window_drag'),
+  lyricsWindowPassthrough: (passthrough: boolean) => invoke<void>('lyrics_window_set_passthrough', { passthrough }),
+  traySetTitle: (title: string) => invoke<void>('tray_set_title', { title }),
+  eqGet: () => invoke<EqState>('eq_get'),
+  eqSet: (gains: number[], preamp: number, enabled: boolean) => invoke<EqState>('eq_set', { gains, preamp, enabled }),
 }
 
 export async function listen<T>(event: string, handler: (payload: T) => void): Promise<() => void> {

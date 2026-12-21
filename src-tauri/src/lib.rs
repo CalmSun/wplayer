@@ -1,5 +1,6 @@
 //! WPlayer desktop host: wires the Rust providers to the Vue UI over Tauri IPC.
 
+mod extras;
 mod state;
 
 use state::AppState;
@@ -28,9 +29,39 @@ fn app_info(app: tauri::AppHandle, state: St<'_>) -> serde_json::Value {
 }
 
 #[tauri::command]
-fn save_prefs(state: St<'_>, prefs: serde_json::Value) -> Result<(), String> {
-    state.save_config(prefs).map_err(err)
+fn save_prefs(state: St<'_>, prefs: serde_json::Value) -> Result<(), String> { state.save_config(prefs).map_err(err) }
+
+#[tauri::command]
+async fn check_update(app: tauri::AppHandle, state: St<'_>) -> Result<serde_json::Value, String> {
+    let current = app.package_info().version.to_string();
+    Ok(extras::check_update(&state, &current).await)
 }
+
+// ── Tray / desktop lyrics / global keys ─────────────────────────────────
+#[tauri::command]
+fn lyrics_window_set(app: tauri::AppHandle, open: bool) -> Result<(), String> {
+    if open { extras::open_lyrics_window(&app) } else { extras::close_lyrics_window(&app); Ok(()) }
+}
+#[tauri::command]
+fn lyrics_window_state() -> bool { extras::lyrics_window_open() }
+#[tauri::command]
+fn lyrics_window_drag(app: tauri::AppHandle) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("lyrics") { w.start_dragging().map_err(err) } else { Ok(()) }
+}
+#[tauri::command]
+fn lyrics_window_set_passthrough(app: tauri::AppHandle, passthrough: bool) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("lyrics") { w.set_ignore_cursor_events(passthrough).map_err(err) } else { Ok(()) }
+}
+#[tauri::command]
+fn tray_set_title(app: tauri::AppHandle, title: String) -> Result<(), String> {
+    if let Some(t) = app.tray_by_id("wplayer-tray") { t.set_tooltip(Some(title)).map_err(err) } else { Ok(()) }
+}
+
+// ── Equalizer ───────────────────────────────────────────────────────────
+#[tauri::command]
+fn eq_get() -> serde_json::Value { let (freqs, gains, preamp, enabled) = wplayer_audio::eq_state(); serde_json::json!({ "freqs": freqs, "gains": gains, "preamp": preamp, "enabled": enabled }) }
+#[tauri::command]
+fn eq_set(gains: Vec<f32>, preamp: f32, enabled: bool) -> serde_json::Value { wplayer_audio::set_eq_gains(&gains); wplayer_audio::set_eq_preamp(preamp); wplayer_audio::set_eq_enabled(enabled); eq_get() }
 
 // ── Local library ───────────────────────────────────────────────────────
 #[tauri::command]
@@ -87,7 +118,6 @@ fn audio_load(state: St<'_>, path: String, track_id: String, autoplay: bool, sta
     state.audio.load(req);
     Ok(())
 }
-/// Download a remote audio stream (e.g. a NetEase CDN URL) into the app cache, then hand the local file to the Rust engine.
 #[tauri::command]
 async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>, ext: Option<String>) -> Result<String, String> {
     let cache_dir = state.data_dir.join("audio-cache");
@@ -166,18 +196,17 @@ async fn ne_login_phone(state: St<'_>, phone: String, password: String, countryc
     Ok(acc)
 }
 #[tauri::command]
-async fn ne_logout(state: St<'_>) -> Result<(), String> {
-    // Clear local state first so logout always succeeds even if the remote call fails.
-    state.netease.logout().await.map_err(err)?;
-    state.clear_secret("netease");
-    Ok(())
-}
+async fn ne_logout(state: St<'_>) -> Result<(), String> { state.netease.logout().await.map_err(err)?; state.clear_secret("netease"); Ok(()) }
 #[tauri::command]
 async fn ne_like(state: St<'_>, id: i64, like: bool) -> Result<(), String> { state.netease.like(id, like).await.map_err(err) }
 #[tauri::command]
 async fn ne_likelist(state: St<'_>, uid: i64) -> Result<Vec<i64>, String> { state.netease.likelist(uid).await.map_err(err) }
 #[tauri::command]
 async fn ne_comments(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::Comment>, String> { state.netease.comments(id, limit.unwrap_or(30), offset.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn ne_comments_page(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<wplayer_netease::CommentPage, String> { state.netease.comments_page(id, limit.unwrap_or(30), offset.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn ne_comment_like(state: St<'_>, song_id: i64, comment_id: String, like: bool) -> Result<(), String> { state.netease.like_comment(song_id, &comment_id, like).await.map_err(err) }
 #[tauri::command]
 async fn ne_cloud_drive(state: St<'_>, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<wplayer_netease::CloudSong>, String> { state.netease.cloud_drive(limit.unwrap_or(50), offset.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
@@ -194,11 +223,7 @@ async fn bili_search(state: St<'_>, keyword: String, limit: Option<u32>, page: O
 async fn bili_view(state: St<'_>, bvid: String) -> Result<wplayer_bilibili::VideoDetail, String> { state.bilibili.view(&bvid).await.map_err(err) }
 #[tauri::command]
 async fn bili_playurl(state: St<'_>, bvid: String, cid: i64, qn: Option<u32>, progressive: Option<bool>) -> Result<serde_json::Value, String> {
-    let info = if progressive.unwrap_or(false) {
-        state.bilibili.playurl_progressive(&bvid, cid, qn.unwrap_or(64)).await.map_err(err)?
-    } else {
-        state.bilibili.playurl(&bvid, cid, qn.unwrap_or(80)).await.map_err(err)?
-    };
+    let info = if progressive.unwrap_or(false) { state.bilibili.playurl_progressive(&bvid, cid, qn.unwrap_or(64)).await.map_err(err)? } else { state.bilibili.playurl(&bvid, cid, qn.unwrap_or(80)).await.map_err(err)? };
     serde_json::to_value(info).map_err(err)
 }
 #[tauri::command]
@@ -221,14 +246,46 @@ async fn bili_qr_poll(state: St<'_>, key: String) -> Result<wplayer_bilibili::Qr
 }
 #[tauri::command]
 async fn bili_logout(state: St<'_>) -> Result<(), String> { state.bilibili.logout(); state.clear_secret("bilibili"); Ok(()) }
-
-/// Register an upstream URL with the loopback media proxy (adds Referer/UA/Cookie, streams Range).
 #[tauri::command]
-async fn proxy_url(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> {
-    Ok(state.proxy.register_with(&url, referer.as_deref().unwrap_or("https://www.bilibili.com/"), ""))
+async fn bili_related(state: St<'_>, bvid: String) -> Result<Vec<MediaItem>, String> { state.bilibili.related(&bvid).await.map_err(err) }
+#[tauri::command]
+async fn bili_comments(state: St<'_>, aid: i64, mode: Option<u32>, next: Option<u32>) -> Result<wplayer_bilibili::CommentPage, String> { state.bilibili.comments(aid, mode.unwrap_or(3), next.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_replies(state: St<'_>, aid: i64, root: i64, next: Option<u32>) -> Result<wplayer_bilibili::CommentPage, String> { state.bilibili.replies(aid, root, next.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_comment_action(state: St<'_>, action: String, oid: i64, rpid: i64, message: Option<String>) -> Result<serde_json::Value, String> {
+    state.bilibili.comment_action(&action, oid, rpid, message.as_deref()).await.map_err(err)
+}
+#[tauri::command]
+async fn bili_archive_favorite(state: St<'_>, aid: i64) -> Result<bool, String> { state.bilibili.is_favorited(aid).await.map_err(err) }
+#[tauri::command]
+async fn bili_archive_like(state: St<'_>, aid: i64) -> Result<bool, String> { state.bilibili.has_liked(aid).await.map_err(err) }
+#[tauri::command]
+async fn bili_favorite_folders(state: St<'_>, rid: i64, rtype: Option<u32>) -> Result<Vec<wplayer_bilibili::FavFolder>, String> { state.bilibili.favorite_folders(rid, rtype.unwrap_or(2)).await.map_err(err) }
+#[tauri::command]
+async fn bili_favorite_deal(state: St<'_>, rid: i64, add: bool, folder_ids: Vec<i64>) -> Result<(), String> { state.bilibili.favorite_deal(rid, add, &folder_ids).await.map_err(err) }
+#[tauri::command]
+async fn bili_following(state: St<'_>, mid: i64) -> Result<Vec<wplayer_bilibili::UserSummary>, String> { state.bilibili.following(mid).await.map_err(err) }
+#[tauri::command]
+async fn bili_history(state: St<'_>, cursor: Option<u64>) -> Result<Vec<MediaItem>, String> { state.bilibili.history(cursor.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_later(state: St<'_>) -> Result<Vec<MediaItem>, String> { state.bilibili.watch_later().await.map_err(err) }
+#[tauri::command]
+async fn bili_related_tags(state: St<'_>, bvid: String) -> Result<Vec<String>, String> { state.bilibili.tags(&bvid).await.map_err(err) }
+#[tauri::command]
+async fn bili_dynamic(state: St<'_>) -> Result<Vec<MediaItem>, String> { state.bilibili.dynamic_feed().await.map_err(err) }
+#[tauri::command]
+async fn bili_video_shot(state: St<'_>, url: String) -> Result<String, String> {
+    // Fetch a Bilibili snapshot image (with Referer) and return as data URI.
+    use base64::Engine as _;
+    let resp = state.http.get(&url).header("Referer", "https://www.bilibili.com/").header("User-Agent", "Mozilla/5.0").send().await.map_err(err)?;
+    let bytes = resp.bytes().await.map_err(err)?;
+    Ok(format!("data:image/jpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(&bytes)))
 }
 
-/// Fetch a remote image (album cover) as a data URI, avoiding WebView CORS/Referer restrictions.
+#[tauri::command]
+async fn proxy_url(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> { Ok(state.proxy.register_with(&url, referer.as_deref().unwrap_or("https://www.bilibili.com/"), "")) }
+
 #[tauri::command]
 async fn fetch_cover(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> {
     use base64::Engine as _;
@@ -240,12 +297,8 @@ async fn fetch_cover(state: St<'_>, url: String, referer: Option<String>) -> Res
     Ok(format!("data:{};base64,{}", ct.split(';').next().unwrap_or("image/jpeg"), base64::engine::general_purpose::STANDARD.encode(&bytes)))
 }
 
-/// Open a URL in the system browser.
 #[tauri::command]
-fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> {
-    use tauri_plugin_opener::OpenerExt;
-    app.opener().open_url(url, None::<&str>).map_err(err)
-}
+fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> { use tauri_plugin_opener::OpenerExt; app.opener().open_url(url, None::<&str>).map_err(err) }
 
 fn main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> { app.get_webview_window("main") }
 
@@ -254,11 +307,28 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
             let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("wplayer"));
             let _ = std::fs::create_dir_all(&data_dir);
             let (state, _) = AppState::init(&data_dir);
             app.manage(Arc::new(state));
+            // Tray + global media shortcuts (non-fatal on failure).
+            if let Err(e) = extras::setup_tray(app) { eprintln!("[wplayer] tray unavailable: {e}"); }
+            extras::setup_global_shortcuts(app);
+            // Hide to tray on close instead of quitting.
+            if let Some(win) = main_window(app) {
+                let w = win.clone();
+                win.on_window_event(move |event| {
+                    if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                        if !extras::EXITING.load(std::sync::atomic::Ordering::SeqCst) {
+                            api.prevent_close();
+                            let _ = w.hide();
+                            let _ = w.app_handle().emit("tray://minimized", ());
+                        }
+                    }
+                });
+            }
             // Push audio status + spectrum to the UI at ~20 fps while the webview exists.
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
@@ -282,12 +352,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            ping, app_info, save_prefs,
+            ping, app_info, save_prefs, check_update,
+            lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_passthrough, tray_set_title,
+            eq_get, eq_set,
             library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
             playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
             audio_load, audio_load_url, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
-            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_logout, ne_like, ne_likelist, ne_comments, ne_cloud_drive, ne_user_playlists,
+            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_drive, ne_user_playlists,
             bili_popular, bili_ranking, bili_search, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
+            bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
             proxy_url, fetch_cover, open_external
         ])
         .run(tauri::generate_context!())

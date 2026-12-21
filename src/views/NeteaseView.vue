@@ -13,7 +13,6 @@ const ne = useNeteaseStore()
 const player = usePlayerStore()
 const library = useLibraryStore()
 const nav = useNavStore()
-const emit = defineEmits<{ login: [provider: 'netease'] }>()
 
 const tab = ref<'discover' | 'charts' | 'playlist' | 'search' | 'account'>('discover')
 const keyword = ref('')
@@ -72,7 +71,7 @@ onMounted(async () => { await ne.init(); if (account.value) void loadMine() })
       </div>
       <div class="row gap-8">
         <div v-if="account" class="account-chip"><img v-if="account.avatarUrl" :src="account.avatarUrl" alt="" referrerpolicy="no-referrer" /><span>{{ account.nickname }}</span><button title="退出登录" @click="loginOut"><LogOut :size="13" /></button></div>
-        <button v-else class="btn primary" @click="emit('login', 'netease')"><LogIn :size="15" /> 扫码 / 手机登录</button>
+        <button v-else class="btn primary" @click="nav.openLogin('netease')"><LogIn :size="15" /> 扫码 / 手机登录</button>
       </div>
     </header>
 
@@ -172,7 +171,7 @@ onMounted(async () => { await ne.init(); if (account.value) void loadMine() })
 
       <!-- Account -->
       <template v-else>
-        <div v-if="!account" class="empty"><div class="empty-icon"><Heart :size="28" /></div><h3>登录后解锁你的网易云</h3><p>同步你的歌单、我喜欢的音乐、每日推荐与云盘，享受更高音质。</p><button class="btn primary" @click="emit('login', 'netease')"><LogIn :size="15" /> 扫码 / 手机登录</button></div>
+        <div v-if="!account" class="empty"><div class="empty-icon"><Heart :size="28" /></div><h3>登录后解锁你的网易云</h3><p>同步你的歌单、我喜欢的音乐、每日推荐与云盘，享受更高音质。</p><button class="btn primary" @click="nav.openLogin('netease')"><LogIn :size="15" /> 扫码 / 手机登录</button></div>
         <template v-else>
           <div class="account-hero glass">
             <img class="acc-avatar" v-if="account.avatarUrl" :src="account.avatarUrl" alt="" referrerpolicy="no-referrer" />

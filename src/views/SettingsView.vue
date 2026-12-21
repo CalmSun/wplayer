@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Settings, FolderPlus, Trash2, HardDrive, Palette, Info, Keyboard, Cloud, Tv, RefreshCw, CheckCircle2, Heart, Github, Scale, Volume2, Sun, Moon, Database, ShieldCheck, ExternalLink, Sparkles, ListMusic, X } from 'lucide-vue-next'
+import { Settings, FolderPlus, Trash2, HardDrive, Palette, Info, Keyboard, Cloud, Tv, RefreshCw, CheckCircle2, Heart, Github, Scale, Volume2, Sun, Moon, Database, ShieldCheck, ExternalLink, Sparkles, ListMusic, X, DownloadCloud, LoaderCircle, Bell, MonitorUp, SlidersHorizontal, MessageSquareText, Rocket } from 'lucide-vue-next'
 import { api, isTauri } from '@/api'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
@@ -16,6 +16,10 @@ const activeSection = ref<'library' | 'accounts' | 'appearance' | 'shortcuts' | 
 const qualities = [{ v: 'standard', l: '标准 128k' }, { v: 'higher', l: '较高 192k' }, { v: 'exhigh', l: '极高 320k' }, { v: 'lossless', l: '无损 SQ' }, { v: 'hires', l: 'Hi-Res' }]
 const quality = ref(localStorage.getItem('wplayer.neteaseQuality') || 'exhigh')
 const theme = computed(() => nav.theme)
+const updateState = ref<'idle' | 'checking' | 'latest' | 'available' | 'error'>('idle')
+const updateInfo = ref<any>(null)
+async function doCheckUpdate() { if (!isTauri()) { player.toast('检查更新仅在桌面端可用', 'info'); return } updateState.value = 'checking'; try { const info = await api.checkUpdate(); updateInfo.value = info; if (info.error) updateState.value = 'error'; else if (info.hasUpdate) updateState.value = 'available'; else updateState.value = 'latest' } catch (e) { updateState.value = 'error'; updateInfo.value = { error: (e as Error).message } } }
+function downloadUpdate() { const url = updateInfo.value?.assetUrl || updateInfo.value?.url; if (url) void api.openExternal(url).catch(() => {}) }
 
 onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } } })
 async function persistFolders() { if (!isTauri()) return; try { const i = await api.appInfo(); await api.savePrefs({ ...i.prefs, folders: library.folders }) } catch { /* ignore */ } }
@@ -137,6 +141,14 @@ const shortcuts = [
           </div>
           <h3 class="sub-h">致谢与参考</h3>
           <p class="muted small">感谢 <a @click.prevent="open('https://github.com/SPlayer-Dev/ncm-api-rs')" href="#">ncm-api-rs</a>（WTFPL，网易云 Rust SDK）以及参考项目 <a @click.prevent="open('https://github.com/bggRGjQaUbCoE/PiliPlus')" href="#">PiliPlus</a>、<a @click.prevent="open('https://github.com/SPlayer-Dev/SPlayer')" href="#">SPlayer</a>、<a @click.prevent="open('https://github.com/qier222/YesPlayMusic')" href="#">YesPlayMusic</a>。WPlayer 未复制任何 GPL/AGPL 项目的源码或素材，仅借鉴其公开功能思路。网易云兜底传输逻辑整理自用户自有项目 kaoyan-helper-next。</p>
+          <h3 class="sub-h">检查更新</h3>
+          <div class="update-box glass">
+            <div class="grow"><div class="acct-title">当前版本 v{{ info?.version ?? '0.1.2' }}</div><div class="muted acct-desc"><template v-if="updateState === 'idle'">从 GitHub Releases 检查最新版本，下载安装包后手动安装（不强制自动替换文件）。</template><template v-else-if="updateState === 'checking'">正在检查更新…</template><template v-else-if="updateState === 'latest'">已是最新版本 v{{ updateInfo?.latest }}。</template><template v-else-if="updateState === 'available'">发现新版本 <b>v{{ updateInfo?.latest }}</b> · {{ updateInfo?.publishedAt ? new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN') : '' }}</template><template v-else>{{ updateInfo?.error || '检查更新失败' }}</template></div></div>
+            <button class="btn sm" :disabled="updateState === 'checking'" @click="doCheckUpdate"><LoaderCircle v-if="updateState === 'checking'" :size="14" class="spin" /><RefreshCw v-else :size="14" /> 检查更新</button>
+            <button v-if="updateState === 'available'" class="btn sm primary" @click="downloadUpdate"><DownloadCloud :size="14" /> 获取新版</button>
+          </div>
+          <h3 class="sub-h">v0.1.2 新增能力</h3>
+          <div class="crates"><div class="crate"><b>桌面歌词 / 任务栏歌词</b><span>独立透明置顶歌词窗，可拖动、锁定鼠标穿透、调透明度/字号；底栏与标题栏同步当前歌词</span></div><div class="crate"><b>全局媒体键</b><span>Alt+Space 播放/暂停，Alt+Shift+←/→ 上一首/下一首，Alt+Shift+L 桌面歌词，Alt+Shift+Space 停止</span></div><div class="crate"><b>10 段均衡器</b><span>Rust 音频引擎内实时 RBJ 峰值滤波，9 套预设 + 手动调节 + 前级增益</span></div><div class="crate"><b>评论中心</b><span>网易云热门/全部评论、B 站最热/最新评论分页、点赞、楼中楼回复</span></div><div class="crate"><b>B 站功能扩展</b><span>相关推荐、标签、点赞、收藏夹、关注动态、我的关注、观看历史、稍后再看</span></div><div class="crate"><b>托盘与更新</b><span>关闭窗口最小化到系统托盘、托盘菜单控制播放；GitHub Releases 检查更新</span></div></div>
           <div class="row gap-8 wrap" style="margin-top:16px"><button class="btn" @click="open('https://github.com/CalmSun/wplayer')"><Github :size="15" /> GitHub 仓库</button><button class="btn ghost" @click="open('https://github.com/CalmSun/wplayer/issues')"><ExternalLink :size="15" /> 反馈问题</button></div>
         </section>
       </div>
@@ -219,4 +231,5 @@ const shortcuts = [
 .crate b { font-family: var(--font-mono); font-size: 12px; color: var(--accent-a); font-weight: 600; }
 .about-text a, .set-card p a { color: var(--accent-a); cursor: pointer; }
 @media (max-width: 1100px) { .settings-layout { grid-template-columns: 1fr; } .set-nav { flex-direction: row; flex-wrap: wrap; position: static; } .about-grid, .crates, .shortcut-grid { grid-template-columns: 1fr; } }
+.update-box { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 16px; margin-bottom: 6px; flex-wrap: wrap; }
 </style>

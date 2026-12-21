@@ -99,3 +99,6 @@
   --aurora-cyan: #2a9df4;
   --aurora-amber: #f59e0b;
 }
+/* Desktop lyrics window: fully transparent, no scrollbars */
+html.lyrics-window, html.lyrics-window body, html.lyrics-window #app { background: transparent !important; overflow: hidden; }
+html.lyrics-window body { user-select: none; }

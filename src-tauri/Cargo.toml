@@ -1,6 +1,6 @@
 [package]
 name = "wplayer"
-version = "0.1.3"
+version = "0.1.4"
 description = "WPlayer — 极光声场：本地与在线音乐、视频的统一播放器"
 authors = ["WPlayer Contributors"]
 license = "MIT OR Apache-2.0"
@@ -30,3 +30,4 @@ wplayer-netease = { path = "../crates/wplayer-netease" }
 wplayer-bilibili = { path = "../crates/wplayer-bilibili" }
 keyring = { version = "3", features = ["windows-native"] }
 base64 = "0.22"
+libloading = "0.9"

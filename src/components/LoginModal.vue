@@ -19,7 +19,21 @@ const phone = ref('')
 const password = ref('')
 const busy = ref(false)
 const errorMsg = ref('')
-const mode = ref<'qr' | 'phone'>('qr')
+const mode = ref<'qr' | 'phone' | 'cookie'>('qr')
+const cookieText = ref('')
+const cookieBusy = ref(false)
+const cookieMsg = ref('')
+async function importCookie() {
+  if (!cookieText.value.trim()) { cookieMsg.value = '请粘贴包含 MUSIC_U 的 Cookie'; return }
+  cookieBusy.value = true; cookieMsg.value = ''
+  try {
+    const acc = await api.neImportCookie(cookieText.value.trim())
+    qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'
+    await library.refreshNeteaseAccount()
+    player.toast('已登录网易云音乐 · ' + (acc.nickname || ''), 'success')
+    window.setTimeout(() => emit('close'), 700)
+  } catch (e) { cookieMsg.value = (e as Error).message || 'Cookie 无效或已过期' } finally { cookieBusy.value = false }
+}
 let pollTimer = 0
 let pollFailures = 0
 let generation = 0
@@ -100,6 +114,7 @@ async function phoneLogin() {
 }
 function stopPoll() { if (pollTimer) { window.clearInterval(pollTimer); pollTimer = 0 } }
 watch(provider, () => { mode.value = 'qr'; void startQr() })
+watch(mode, (m) => { if (m === 'qr') { void startQr() } else if (m === 'cookie') { stopPoll() } })
 onMounted(() => { void startQr() })
 onBeforeUnmount(() => { generation++; stopPoll() })
 async function logout() {
@@ -140,6 +155,7 @@ const accountName = computed(() => provider.value === 'netease' ? library.neteas
           <div class="mode-row" v-if="provider === 'netease'">
             <button class="mode" :class="{ on: mode === 'qr' }" @click="mode = 'qr'">扫码登录</button>
             <button class="mode" :class="{ on: mode === 'phone' }" @click="mode = 'phone'">手机号密码</button>
+            <button class="mode" :class="{ on: mode === 'cookie' }" @click="mode = 'cookie'">Cookie 导入</button>
           </div>
           <div v-if="mode === 'qr' || provider === 'bilibili'" class="qr-area">
             <div class="qr-box" :class="qrState">
@@ -163,6 +179,15 @@ const accountName = computed(() => provider.value === 'netease' ? library.neteas
               <p class="note muted">若二维码显示过期请点击刷新；游客模式下搜索、榜单、歌词与大部分试听仍可用。</p>
             </div>
           </div>
+          <div v-else-if="mode === 'cookie'" class="cookie-area">
+            <p class="note muted">若扫码被网易云风控拦截，可在已登录 music.163.com 的浏览器开发者工具 → 网络请求中复制完整 Cookie（必须包含 <b>MUSIC_U</b>），粘贴到下方导入。</p>
+            <textarea v-model="cookieText" class="input cookie-input" rows="4" placeholder="MUSIC_U=...; __csrf=...; NMTID=..." spellcheck="false"></textarea>
+            <div class="row gap-8">
+              <button class="btn primary" :disabled="cookieBusy" @click="importCookie"><LoaderCircle v-if="cookieBusy" :size="15" class="spin" /><ShieldCheck v-else :size="15" /> 验证并导入</button>
+            </div>
+            <div v-if="cookieMsg" class="error"><AlertCircle :size="14" /> {{ cookieMsg }}</div>
+            <p class="note muted">Cookie 仅保存在本机凭据库，不会上传到任何第三方。</p>
+          </div>
           <div v-else class="phone-area">
             <div class="field"><Smartphone :size="16" /><input v-model="phone" class="input" placeholder="手机号" inputmode="numeric" autocomplete="username" /></div>
             <div class="field"><ShieldCheck :size="16" /><input v-model="password" class="input" type="password" placeholder="密码" autocomplete="current-password" @keydown.enter="phoneLogin" /></div>
@@ -178,6 +203,8 @@ const accountName = computed(() => provider.value === 'netease' ? library.neteas
 
 <style scoped>
 .login-backdrop { position: fixed; inset: 0; z-index: 160; background: rgba(3,5,12,0.6); backdrop-filter: blur(10px); display: grid; place-items: center; }
+.cookie-area { display: flex; flex-direction: column; gap: 10px; }
+.cookie-input { width: 100%; resize: vertical; font-family: var(--font-mono); font-size: 12px; line-height: 1.5; padding: 10px 12px; border-radius: 14px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--text-hi); }
 .login { position: relative; width: min(620px, 92vw); border-radius: 30px; padding: 30px 32px 28px; box-shadow: var(--shadow-deep); }
 .close-btn { position: absolute; right: 16px; top: 16px; }
 .eyebrow { font-size: 10.5px; letter-spacing: 0.24em; color: var(--accent-a); font-weight: 600; }

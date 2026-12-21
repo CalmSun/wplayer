@@ -18,3 +18,5 @@ Thumbs.db
 
 # local media used for manual testing
 demo-media/output/
+# Bundled native dependency fetched by scripts/fetch-libmpv.ps1 (118 MB, over GitHub blob limit)
+src-tauri/mpv/libmpv-2.dll

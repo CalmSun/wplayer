@@ -15,6 +15,18 @@
 
 
 
+## v0.1.4 更新（2026-12-21）
+
+本次更新解决用户截图反馈的「请切换其他登录方式或升级新版本再试」扫码失败，并把本地与 B 站视频切换到原生 libmpv 引擎实现硬件解码：
+
+- **网易云扫码登录改用桌面客户端身份**：截图中的提示对应网易云接口返回的 `8821`（或 `-462`）风控码。我查阅了 [ncmm#40](https://github.com/3899/ncmm/issues/40) 与 [YesPlayMusic#2493](https://github.com/qier222/YesPlayMusic/issues/2493)：前者指出浏览器 User-Agent 会被要求升级，换成桌面客户端 UA `NeteaseMusicDesktop/2.3.17.1034` 后可正常扫码；后者给出新版桌面接口 `interface.music.163.com/api/login/qrcode/unikey` 与 `client/login`（表单 `type=3`）。v0.1.4 的 `qr_key`/`qr_check` 全部改为桌面 UA + `interface.music.163.com` 优先，并携带 kaoyan-helper 同款匿名设备 Cookie（`_ntes_nuid`、`WNMCID`、`WNMCID/WEVNSM/__remember_me/os/appver/osver/deviceId` 等）。风控码会原样提示并建议改用手机号或 Cookie 导入。
+- **新增 Cookie 导入登录**：登录弹窗新增第三个标签「Cookie 导入」，粘贴已登录 `music.163.com` 浏览器请求头里的完整 Cookie（需含 `MUSIC_U`），后端 `ne_import_cookie` 会验证账号资料，失败时自动回滚不破坏已有会话。
+- **原生 libmpv 视频引擎**：新增 [src-tauri/src/mpv.rs](src-tauri/src/mpv.rs)，运行时加载 `libmpv-2.dll`（已随安装包内置到 `resources/mpv/libmpv-2.dll`，安装后位于程序目录，约 118 MB，安装包从 4.7 MB 增至约 38 MB）。引擎使用 mpv 自己的 D3D11 GPU 渲染器（`vo=gpu-next`, `gpu-api=d3d11`）并开启 `hwdec=auto-safe`（本机实测自动选择 `d3d11va` 硬解）。视频由原生子窗口绘制在主窗口内的占位区域上，子窗口对鼠标透明，控制条、弹幕、评论面板等 WebView 叠层照常接收输入；界面每 200ms 读取 mpv 状态同步进度、分辨率、硬解方式、丢帧数与字幕轨。
+- **本地与 B 站视频接入硬解**：本地视频通过 `mpv_open` 直接播放（自动加载同目录外挂字幕与内封字幕轨）；B 站视频改为用 DASH 的独立视频流 + 最高码率音频流经本地代理送入 mpv（`audio-add`），不再依赖渐进 MP4。播放器新增「字幕轨」「字幕开关」「音轨」按钮，可在内封/外挂字幕与多条音轨间切换；右下角状态栏显示 `硬解 d3d11va · 分辨率 · 帧率 · 丢帧`。若 `libmpv-2.dll` 缺失则自动回退到 WebView `<video>` 并提示。
+- **弹幕继续以 ASS 字幕交由 libass 绘制**：由于原生子窗口无法被 WebView Canvas 覆盖，B 站弹幕会被转换为 ASS 脚本经 `mpv_load_danmaku` 注入 mpv，由 libass 在 GPU 渲染层直接叠加在视频上，仍遵循弹幕设置中的字号、不透明度、速度、显示区域、同屏上限与屏蔽类型。
+- **实测结果（发布版 v0.1.4）**：本机演示 MP4 以 `d3d11va` 硬解、1280×720、25 FPS、丢帧 0 播放，截图可见彩色测试画面由原生窗口真实渲染；自行用 ffmpeg 生成的 3840×2160 HEVC 测试片段以 `d3d11va` 硬解、`gpu-next` 输出、25 FPS，连续 10 秒采样进度每秒稳定前进约 1000ms、丢帧 0；B 站热门视频从界面点击后以 DASH 1280×720/30 FPS 硬解播放，丢帧 0，弹幕 1636 条已加载。桌面歌词独立窗口与网易云在线音频播放在 v0.1.3 已验证，本版未改动其逻辑。
+- **未完成 / 未验证**：真实手机扫码确认这一步仍需用户本人操作，自动化只验证到桌面 UA 流程返回 801 等待扫码及 Cookie 合并单元测试；本机数据库里三条 4K 视频的原始文件已不在磁盘上，因此 4K 实测使用的是自行生成的 HEVC 测试片段而非用户原片；视频画中画按钮仍作用于回退的 `<video>` 元素，在 mpv 模式下不可用；B 站 4K/1080P 高码率仍取决于登录态与接口返回。
+
 ## v0.1.3 更新（2026-12-21）
 
 本次更新针对用户反馈的「网易云扫码后仍显示未登录」「音乐播放卡顿」逐项定位并修复：

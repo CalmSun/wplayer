@@ -1,6 +1,7 @@
 //! WPlayer desktop host: wires the Rust providers to the Vue UI over Tauri IPC.
 
 mod extras;
+mod mpv;
 mod state;
 
 use state::AppState;
@@ -246,6 +247,8 @@ async fn ne_login_phone(state: St<'_>, phone: String, password: String, countryc
     Ok(acc)
 }
 #[tauri::command]
+async fn ne_import_cookie(state: St<'_>, cookie: String) -> Result<wplayer_netease::Account, String> { let acc = state.netease.import_cookie(&cookie).await.map_err(err)?; state.persist_netease_cookie(); Ok(acc) }
+#[tauri::command]
 async fn ne_logout(state: St<'_>) -> Result<(), String> { state.netease.logout().await.map_err(err)?; state.clear_secret("netease"); Ok(()) }
 #[tauri::command]
 async fn ne_like(state: St<'_>, id: i64, like: bool) -> Result<(), String> { state.netease.like(id, like).await.map_err(err) }
@@ -352,6 +355,47 @@ async fn fetch_cover(state: St<'_>, url: String, referer: Option<String>) -> Res
 #[tauri::command]
 fn open_external(app: tauri::AppHandle, url: String) -> Result<(), String> { use tauri_plugin_opener::OpenerExt; app.opener().open_url(url, None::<&str>).map_err(err) }
 
+// ── Native libmpv video engine ──────────────────────────────────────────
+// All mpv calls run on blocking worker threads: libmpv with an embedded wid can synchronously
+// wait for the window owner thread, so calling it from Tauri's main (GUI) thread can deadlock.
+#[tauri::command]
+fn mpv_available() -> bool { mpv::available() }
+#[tauri::command]
+async fn mpv_open(url: String, start_ms: Option<u64>, paused: Option<bool>, audio_only: Option<bool>, title: Option<String>) -> Result<mpv::MpvState, String> {
+    tauri::async_runtime::spawn_blocking(move || mpv::open(&url, start_ms.unwrap_or(0), paused.unwrap_or(false), audio_only.unwrap_or(false), title.as_deref().unwrap_or(""))).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn mpv_state() -> mpv::MpvState { tauri::async_runtime::spawn_blocking(mpv::current_state).await.unwrap_or_else(|_| mpv::MpvState::empty(mpv::available())) }
+#[tauri::command]
+async fn mpv_set_pause(paused: bool) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_flag("pause", paused)).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_seek(ms: u64) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::command(&["seek", &format!("{:.3}", ms as f64 / 1000.0), "absolute+exact"])).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+fn mpv_set_bounds(x: i32, y: i32, w: i32, h: i32, visible: bool) { mpv::set_bounds(x, y, w, h, visible) }
+#[tauri::command]
+async fn mpv_set_volume(volume: f64) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_double("volume", volume.clamp(0.0, 1.0) * 100.0)).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_set_rate(rate: f64) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_double("speed", rate.clamp(0.25, 4.0))).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_set_sub_visibility(on: bool) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_flag("sub-visibility", on)).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_load_danmaku(state: St<'_>, ass: String) -> Result<(), String> {
+    // Danmaku are converted to an ASS subtitle script so libass (inside mpv's GPU renderer) draws them above the native video surface.
+    let dir = state.data_dir.join("danmaku-cache");
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    let path = dir.join("live.ass");
+    std::fs::write(&path, ass.as_bytes()).map_err(err)?;
+    let p = path.to_string_lossy().to_string();
+    tauri::async_runtime::spawn_blocking(move || mpv::command(&["sub-add", &p, "select"])).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn mpv_add_subtitle(path: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::command(&["sub-add", &path, "select"])).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_audio_add(url: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::command(&["audio-add", &url, "select"])).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_set_option(name: String, value: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_string(&name, &value)).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_stop() { let _ = tauri::async_runtime::spawn_blocking(mpv::stop).await; }
 fn main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> { app.get_webview_window("main") }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -406,17 +450,18 @@ pub fn run() {
                     }
                 }
             });
-            if let Some(win) = main_window(app) { let _ = win.show(); }
+            if let Some(win) = main_window(app) { let _ = win.show(); #[cfg(windows)] { use tauri::Manager as _; if let Ok(h) = win.hwnd() { mpv::set_parent(h.0 as isize); mpv::init_host(); } } }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
             ping, app_info, save_prefs, check_update,
+            mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_audio_add, mpv_set_option, mpv_stop,
             lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_passthrough, lyrics_window_debug, tray_set_title,
             eq_get, eq_set,
             library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
             playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
             audio_load, audio_load_url, audio_cache_get, audio_cache_clear, audio_cache_ensure, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
-            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_drive, ne_user_playlists,
+            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_drive, ne_user_playlists,
             bili_popular, bili_ranking, bili_search, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
             bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
             proxy_url, fetch_cover, open_external

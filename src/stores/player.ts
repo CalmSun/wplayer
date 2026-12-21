@@ -49,6 +49,10 @@ export const usePlayerStore = defineStore('player', {
     stage: 'pages' as StageMode,
     lyricsWindowOpen: false,
     eqOpen: false,
+    mpvActive: false,
+    mpvHwdec: '',
+    mpvVo: '',
+    mpvSubtitle: '',
     _toastSeq: 1,
     _endedLock: false,
   }),
@@ -172,11 +176,13 @@ export const usePlayerStore = defineStore('player', {
           if (!wasVideo || !this.videoEl) await api.audioStop().catch(() => {})
           await this.waitForVideoEl()
           this.teardownVideo()
+          this.mpvActive = false; this.mpvHwdec = ''; this.mpvVo = ''; this.mpvSubtitle = ''
           if (item.source === 'local') await this.startLocalVideo(item, startMs, autoplay)
           else if (item.source === 'bilibili') await this.startBilibili(item, startMs, autoplay)
           else throw new Error('不支持的视频来源')
         } else {
           if (this.stage === 'video') this.stage = 'pages'
+          if (this.mpvActive) await api.mpvStop().catch(() => {})
           this.teardownVideo()
           if (wasVideo) await api.audioStop().catch(() => {})
           if (item.source === 'local') await this.startRustAudio(item, startMs, autoplay, item.localPath ?? '', item.durationMs)
@@ -277,10 +283,31 @@ export const usePlayerStore = defineStore('player', {
       const el = this.videoEl
       if (!el) throw new Error('视频舞台尚未就绪')
       if (!isTauri() || !item.localPath) throw new Error('需要在桌面端播放本地视频')
+      // Prefer the native libmpv engine: hardware decoding (D3D11VA/DXVA2/NVDEC), libass subtitle
+      // tracks (MKV/ASS/PGS) and its own GPU renderer. Falls back to the WebView <video> if the DLL
+      // is unavailable.
+      try {
+        if (await api.mpvAvailable()) {
+          const st = await api.mpvOpen(item.localPath, startMs, !autoplay, false, item.title)
+          this.mpvActive = true; this.engineState = 'playing'; this.loading = false
+          this.playing = !st.paused && autoplay
+          await api.mpvSetVolume(this.muted ? 0 : this.volume).catch(() => {})
+          void this.applyMpvPrefs()
+          return
+        }
+      } catch (e) { this.toast('原生硬解引擎不可用，已回退到内置播放：' + ((e as Error).message || ''), 'info') }
       const { convertFileSrc } = await import('@tauri-apps/api/core')
       el.src = convertFileSrc(item.localPath)
       el.load()
       await this.playVideoElement(el, startMs, autoplay)
+    },
+    async applyMpvPrefs() {
+      const subOn = localStorage.getItem('wplayer.subVisible') !== '0'
+      await api.mpvSetSubVisibility(subOn).catch(() => {})
+      const rate = Number(localStorage.getItem('wplayer.videoRate') || '1') || 1
+      if (rate !== 1) await api.mpvSetRate(rate).catch(() => {})
+      const subSize = localStorage.getItem('wplayer.subSize')
+      if (subSize) await api.mpvSetOption('sub-font-size', subSize).catch(() => {})
     },
 
     async startBilibili(item: MediaItem, startMs: number, autoplay: boolean, opts: { qn?: number } = {}) {
@@ -298,13 +325,41 @@ export const usePlayerStore = defineStore('player', {
         const info = await api.biliPlayurl(bvid, cid, qn, true)
         if (this.current?.id !== item.id) return
         const stream = info.progressive[0]
-        if (!stream) throw new Error('该视频暂未返回可直接播放的 MP4 流（可能需要登录或仅提供 DASH）')
-        const local = await api.proxyUrl(stream.url, 'https://www.bilibili.com/')
+        const mpvOk = await api.mpvAvailable().catch(() => false)
+        if (!stream && !(mpvOk && info.videos.length)) throw new Error('该视频暂未返回可直接播放的视频流（可能需要登录或仅提供 DASH）')
         this.qualityQn = info.quality || qn
         this.durationMs = duration || this.durationMs
         this.teardownVideo(false)
-        el.src = local; el.load()
-        await this.playVideoElement(el, startMs, autoplay)
+        if (mpvOk && (info.videos.length || stream)) {
+          // Prefer DASH: pick the best video stream for the resolved quality and the highest-bitrate audio stream, both streamed through the local proxy that attaches Referer/Cookie.
+          try {
+            let vurl = ''; let aurl = ''
+            if (info.videos.length) {
+              const same = info.videos.filter((v) => v.id === info.quality)
+              const pool = same.length ? same : info.videos
+              const best = [...pool].sort((a, b) => b.bandwidth - a.bandwidth)[0]
+              vurl = await api.proxyUrl(best.url, 'https://www.bilibili.com/')
+              const audios = [...info.audios].sort((a, b) => b.bandwidth - a.bandwidth)
+              if (audios.length) aurl = await api.proxyUrl(audios[0].url, 'https://www.bilibili.com/')
+            } else if (stream) {
+              vurl = await api.proxyUrl(stream.url, 'https://www.bilibili.com/')
+            }
+            if (vurl) {
+              this.mpvActive = false
+              const st = await api.mpvOpen(vurl, startMs, !autoplay, false, item.title)
+              this.mpvActive = true; this.engineState = 'playing'; this.loading = false; this.playing = !st.paused && autoplay
+              if (aurl) { await api.mpvAudioAdd(aurl).catch((e) => this.toast('音频轨加载失败：' + (e as Error).message, 'error')) }
+              await api.mpvSetVolume(this.muted ? 0 : this.volume).catch(() => {})
+              void this.applyMpvPrefs()
+            }
+          } catch (e) { this.mpvActive = false; this.toast('硬解引擎启动失败，已回退内置播放：' + ((e as Error).message || ''), 'info') }
+        }
+        if (!this.mpvActive) {
+          if (!stream) throw new Error('该视频暂未返回可直接播放的 MP4 流（可能需要登录或仅提供 DASH）')
+          const local = await api.proxyUrl(stream.url, 'https://www.bilibili.com/')
+          el.src = local; el.load()
+          await this.playVideoElement(el, startMs, autoplay)
+        }
         // Probe available qualities & fetch danmaku in the background (do not block playback).
         const itemId = item.id
         api.biliQualities(bvid, cid, this.qualityQn).then((list) => { if (this.current?.id === itemId) this.qualities = markRaw(list) }).catch(() => {})
@@ -337,6 +392,8 @@ export const usePlayerStore = defineStore('player', {
     },
 
     teardownVideo(clearDanmaku = true) {
+      // Switching between videos relies on mpv's loadfile-replace; leaving video stops the engine explicitly.
+      if (this.mpvActive) { this.mpvActive = false; void api.mpvSetBounds(0, 0, 0, 0, false).catch(() => {}) }
       const el = this.videoEl
       if (el) { try { el.pause(); el.removeAttribute('src'); el.load() } catch { /* ignore */ } }
       if (clearDanmaku) { this.danmaku = []; this.qualities = [] }
@@ -366,6 +423,12 @@ export const usePlayerStore = defineStore('player', {
       const item = this.current
       if (!item) return
       if (this.isVideo) {
+        if (this.mpvActive) {
+          const next = !this.playing
+          await api.mpvSetPause(!next).catch(() => {})
+          this.playing = next
+          return
+        }
         const el = this.videoEl
         if (!el) return
         if (el.paused) { await el.play().catch(() => {}); this.playing = !el.paused } else { el.pause(); this.playing = false }
@@ -374,12 +437,12 @@ export const usePlayerStore = defineStore('player', {
       if (this.engineState === 'idle' || this.engineState === 'stopped' || this.engineState === 'ended') { await this.startCurrent(this.positionMs, true); return }
       await api.audioToggle()
     },
-    async pause() { if (this.isVideo) { this.videoEl?.pause(); this.playing = false } else { await api.audioPause() } },
-    async play() { if (this.isVideo) { await this.videoEl?.play().catch(() => {}); this.playing = true } else { await api.audioPlay() } },
+    async pause() { if (this.isVideo) { if (this.mpvActive) { await api.mpvSetPause(true).catch(() => {}) } else this.videoEl?.pause(); this.playing = false } else { await api.audioPause() } },
+    async play() { if (this.isVideo) { if (this.mpvActive) { await api.mpvSetPause(false).catch(() => {}) } else { await this.videoEl?.play().catch(() => {}) } this.playing = true } else { await api.audioPlay() } },
     async seek(ms: number) {
       ms = Math.max(0, Math.min(ms, this.durationMs || ms))
       this.positionMs = ms
-      if (this.isVideo) { if (this.videoEl) this.videoEl.currentTime = ms / 1000 }
+      if (this.isVideo) { if (this.mpvActive) await api.mpvSeek(ms).catch(() => {}); else if (this.videoEl) this.videoEl.currentTime = ms / 1000 }
       else await api.audioSeek(ms)
       this.updateActiveLine()
     },
@@ -389,15 +452,17 @@ export const usePlayerStore = defineStore('player', {
       localStorage.setItem('wplayer.volume', String(this.volume))
       await api.audioSetVolume(this.volume).catch(() => {})
       if (this.videoEl) { this.videoEl.volume = this.volume; this.videoEl.muted = false }
+      if (this.mpvActive) await api.mpvSetVolume(this.muted ? 0 : this.volume).catch(() => {})
     },
     async toggleMute() {
       this.muted = !this.muted
       await api.audioSetVolume(this.muted ? 0 : this.volume).catch(() => {})
       if (this.videoEl) this.videoEl.muted = this.muted
+      if (this.mpvActive) await api.mpvSetVolume(this.muted ? 0 : this.volume).catch(() => {})
     },
     async next(auto = false) {
       if (!this.queue.length) return
-      if (auto && this.repeat === 'one') { if (this.isVideo) { if (this.videoEl) { this.videoEl.currentTime = 0; await this.videoEl.play().catch(() => {}) } } else { await api.audioSeek(0); await api.audioPlay() } return }
+      if (auto && this.repeat === 'one') { if (this.isVideo) { if (this.mpvActive) { await api.mpvSeek(0).catch(() => {}); await api.mpvSetPause(false).catch(() => {}) } else if (this.videoEl) { this.videoEl.currentTime = 0; await this.videoEl.play().catch(() => {}) } } else { await api.audioSeek(0); await api.audioPlay() } return }
       if (this.shuffle && this.queue.length > 1) {
         let n = this.index; while (n === this.index) n = Math.floor(Math.random() * this.queue.length)
         this.index = n
@@ -417,7 +482,9 @@ export const usePlayerStore = defineStore('player', {
       this._endedLock = true; window.setTimeout(() => { this._endedLock = false }, 400)
       void this.next(true)
     },
+    async setVideoRate(r: number) { localStorage.setItem('wplayer.videoRate', String(r)); if (this.mpvActive) await api.mpvSetRate(r).catch(() => {}); if (this.videoEl) this.videoEl.playbackRate = r },
     async stopAll() {
+      if (this.mpvActive) await api.mpvStop().catch(() => {})
       this.teardownVideo(); await api.audioStop().catch(() => {})
       this.playing = false; this.positionMs = 0; this.engineState = 'stopped'; this.spectrum.fill(0)
       if (this.stage === 'video') this.stage = 'pages'

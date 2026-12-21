@@ -140,20 +140,39 @@ impl NeteaseClient {
     }
     fn http(&self) -> reqwest::Client { self.inner.lock().unwrap().http.clone() }
     fn cookie_header(&self) -> String { self.inner.lock().unwrap().cookie.clone().unwrap_or_default() }
-    /// Request a QR login key. Uses the official plain endpoint first (returns unikey at top level);
-    /// weapi is only a fallback. Reference: kaoyan-helper v3.2.1 and ncm-api-rs login_qr_create.
+    /// Desktop-client User-Agent recommended by the NetEase desktop QR flow. Web-browser UAs are
+    /// frequently answered with 8821 (请切换其他登录方式或升级新版本再试) or -462 risk-control.
+    pub const DESKTOP_UA: &'static str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) NeteaseMusicDesktop/2.3.17.1034";
+    /// Anonymous device cookies that the official desktop/web clients always carry. Missing them
+    /// makes the QR endpoints treat the poll as an unknown device.
+    fn device_cookies() -> String {
+        let now = now_ms();
+        let nuid = format!("{:016x}{:016x}", (now as u128).wrapping_mul(6364136223846793005) as u64, (now as u128).wrapping_mul(1442695040888963407) as u64 ^ 0x9e3779b97f4a7c15);
+        let dev = format!("wp{:04x}.{}.01.0", (now as u64 & 0xffff), now);
+        format!("_ntes_nuid={nuid}; _ntes_nnid={nuid},{now}; WNMCID={dev}; WEVNSM=1.0.0; __remember_me=true; ntes_kaola_ad=1; os=pc; appver=3.1.17.204416; osver=Microsoft-Windows-10-Professional-build-19045-64bit; channel=netease; deviceId={dev}")
+    }
+    /// Request a QR login key through the desktop API (interface.music.163.com, type=3) with a
+    /// desktop-client User-Agent and device cookies. Falls back to the plain music.163.com endpoint.
     pub async fn qr_key(&self) -> Result<QrSession> {
         let ts = now_ms().to_string();
-        let plain = self.http().get(format!("https://music.163.com/api/login/qrcode/unikey?type=3&timestamp={ts}"))
-            .header("User-Agent", transport::UA).header("Referer", transport::BASE).send().await;
-        if let Ok(resp) = plain {
-            if let Ok(text) = resp.text().await {
-                if let Some(v) = transport::parse_first_json(&text) {
-                    if let Some(key) = v.get("unikey").and_then(Value::as_str).filter(|k| !k.is_empty()) {
-                        return Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() });
-                    }
-                }
+        let base_cookie = Self::merge_cookie(Some(&Self::device_cookies()), &self.cookie_header());
+        let desktop = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(net_err)?;
+        for base in ["https://interface.music.163.com", "https://music.163.com"] {
+            let resp = desktop.post(format!("{base}/api/login/qrcode/unikey"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("User-Agent", Self::DESKTOP_UA).header("Referer", transport::BASE).header("Origin", transport::BASE)
+                .header("Accept", "*/*").header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .header("Cookie", &base_cookie)
+                .body(format!("type=3&timestamp={ts}"))
+                .send().await;
+            let Ok(resp) = resp else { continue; };
+            let Ok(text) = resp.text().await else { continue; };
+            let Some(v) = transport::parse_first_json(&text) else { continue; };
+            if let Some(key) = v.get("unikey").and_then(Value::as_str).filter(|k| !k.is_empty()) {
+                return Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() });
             }
+            let code = v.get("code").and_then(Value::as_i64).unwrap_or(0);
+            if code == -462 || code == 8821 { return Err(prov_err(format!("网易云风控限制了当前网络出口（code={code}），请稍后重试或改用手机号登录 / 导入 Cookie"))); }
         }
         let q = Query::new().param("timestamp", &ts);
         if let Ok(resp) = self.client().login_qr_key(&q).await {
@@ -161,44 +180,65 @@ impl NeteaseClient {
                 return Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() });
             }
         }
-        let body = self.fallback("/login/qrcode/unikey", serde_json::json!({"type": 3}), false).await?;
-        let key = body.get("unikey").and_then(Value::as_str).or_else(|| body.pointer("/data/unikey").and_then(Value::as_str)).filter(|k| !k.is_empty())
-            .ok_or_else(|| prov_err(format!("获取二维码 key 失败: {body}")))?;
-        Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() })
+        Err(prov_err("获取二维码 key 失败：网易云接口暂不可用"))
     }
     /// Poll QR login state: 800 expired, 801 waiting, 802 scanned, 803 success.
-    /// The session cookie is delivered by the official endpoint through Set-Cookie response
-    /// headers (MUSIC_U, __csrf, NMTID ...), NOT in the JSON body. Both headers and a body
-    /// cookie field are merged here; the final account check goes through the rebuilt client.
+    /// Cookies arrive through Set-Cookie headers. Polls use the same desktop client identity
+    /// (UA + device cookies) that created the key, otherwise the server answers 8821/-462.
     pub async fn qr_check(&self, key: &str) -> Result<QrStatus> {
         let ts = now_ms().to_string();
-        let url = format!("https://music.163.com/api/login/qrcode/client/login?key={}&type=3&timestamp={ts}", urlencoding::encode(key));
-        let resp = self.http().get(&url).header("User-Agent", transport::UA).header("Referer", transport::BASE)
-            .header("Cookie", self.cookie_header()).send().await.map_err(|e| prov_err(format!("二维码状态查询失败: {e}")))?;
-        let mut set_cookies: Vec<String> = resp.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
-        let text = resp.text().await.map_err(|e| prov_err(format!("二维码状态读取失败: {e}")))?;
-        let body = transport::parse_first_json(&text).ok_or_else(|| prov_err(format!("二维码状态响应无效: {}", text.chars().take(80).collect::<String>())))?;
+        let cookie = Self::merge_cookie(Some(&Self::device_cookies()), &self.cookie_header());
+        let desktop = reqwest::Client::builder().timeout(std::time::Duration::from_secs(15)).build().map_err(net_err)?;
+        let mut body = Value::Null;
+        let mut set_cookies: Vec<String> = Vec::new();
+        for base in ["https://interface.music.163.com", "https://music.163.com"] {
+            let resp = desktop.post(format!("{base}/api/login/qrcode/client/login"))
+                .header("Content-Type", "application/x-www-form-urlencoded")
+                .header("User-Agent", Self::DESKTOP_UA).header("Referer", transport::BASE).header("Origin", transport::BASE)
+                .header("Accept", "*/*").header("Accept-Language", "zh-CN,zh;q=0.9,en;q=0.8")
+                .header("Cookie", &cookie)
+                .body(format!("key={}&type=3&timestamp={ts}", urlencoding::encode(key)))
+                .send().await;
+            let Ok(resp) = resp else { continue; };
+            set_cookies = resp.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
+            let Ok(text) = resp.text().await else { continue; };
+            if let Some(v) = transport::parse_first_json(&text) { if v.get("code").and_then(Value::as_i64).is_some() { body = v; break; } }
+        }
+        if body.is_null() { return Err(prov_err("二维码状态查询失败：网易云接口无响应")); }
         let code = body.get("code").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let message = body.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+        let mut message = body.get("message").and_then(Value::as_str).unwrap_or("").to_string();
         if code != 803 {
+            if code == 8821 || code == -462 { message = format!("网易云风控拦截了本次登录（code={code}）：{message}。可稍后重试，或改用手机号登录 / 导入 Cookie"); }
             return Ok(QrStatus { code, message, logged_in: false, account: None });
         }
         let mut cookie_text = set_cookies.drain(..).map(|c| c.split(';').next().unwrap_or(&c).trim().to_string()).collect::<Vec<_>>().join("; ");
         if let Some(c) = body.get("cookie").and_then(Value::as_str).filter(|c| !c.is_empty()) { if !cookie_text.is_empty() { cookie_text.push_str("; "); } cookie_text.push_str(c); }
         if let Some(obj) = body.get("cookie").and_then(Value::as_object) { for (k, v) in obj { if let Some(s) = v.as_str() { if !cookie_text.is_empty() { cookie_text.push_str("; "); } cookie_text.push_str(&format!("{k}={s}")); } } }
         if cookie_text.contains("MUSIC_U=") { self.install_cookie(&cookie_text); }
-        // The account endpoint can lag a few hundred ms behind the login confirmation; retry briefly.
         let mut account = None;
         for attempt in 0..6 {
             match self.account().await { Ok(a) => { account = Some(a); break; } Err(_) if attempt < 5 => { tokio::time::sleep(std::time::Duration::from_millis(400)).await; } Err(_) => {} }
         }
         let logged_in = account.is_some() && self.inner.lock().unwrap().cookie.as_deref().map(|c| c.contains("MUSIC_U=")).unwrap_or(false);
-        if logged_in {
-            return Ok(QrStatus { code: 803, message: "登录成功".to_string(), logged_in: true, account });
-        }
-        // 803 without a usable session: report as "scanned, awaiting confirmation" so the UI keeps polling instead of claiming success.
+        if logged_in { return Ok(QrStatus { code: 803, message: "登录成功".to_string(), logged_in: true, account }); }
         Ok(QrStatus { code: 802, message: "已确认登录但会话尚未生效，请稍候…".to_string(), logged_in: false, account: None })
     }
+    /// Import a browser/desktop Cookie header string (must contain MUSIC_U) and verify it.
+    pub async fn import_cookie(&self, raw: &str) -> Result<Account> {
+        let text = raw.trim();
+        if !text.contains("MUSIC_U=") { return Err(prov_err("Cookie 中缺少 MUSIC_U，请从已登录 music.163.com 的浏览器请求头复制完整 Cookie")); }
+        let previous = self.cookie();
+        self.install_cookie(text);
+        match self.account().await {
+            Ok(acc) => Ok(acc),
+            Err(_) => {
+                // Roll back so a bad paste never destroys a working session.
+                self.set_cookie(previous);
+                Err(prov_err("Cookie 无效或已过期：网易云未返回账号资料，请确认复制的是已登录 music.163.com 的完整 Cookie（含 MUSIC_U）"))
+            }
+        }
+    }
+
     /// Log in with phone + password through weapi; cookies come from Set-Cookie headers.
     pub async fn login_cellphone(&self, phone: &str, password: &str, countrycode: &str) -> Result<Account> {
         let mut hasher = md5::Md5::new();

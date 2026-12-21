@@ -12,6 +12,9 @@ const nav = useNavStore()
 const library = useLibraryStore()
 const wrap = ref<HTMLDivElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
+const mpvSurface = ref<HTMLDivElement | null>(null)
+let mpvTimer = 0
+let mpvLastPos = 0
 const dmCanvas = ref<HTMLCanvasElement | null>(null)
 const controlsVisible = ref(true)
 const subtitles = ref<{ lan: string; lanDoc: string; url: string }[]>([])
@@ -72,15 +75,18 @@ onMounted(() => {
   window.addEventListener('mousemove', wake)
   window.addEventListener('keydown', onKey)
   // Keep the canvas renderer attached to the current video element and data.
-  watch(() => player.danmaku, (list) => { renderer?.setData(list as Danmaku[]) }, { immediate: true })
+  watch(() => player.danmaku, (list) => { renderer?.setData(list as Danmaku[]); void pushDanmakuToMpv(list as Danmaku[]) }, { immediate: true })
   watch(() => player.danmakuOn, (on) => { if (!on) renderer?.clear() })
   if (videoRef.value && renderer) { renderer.attach(videoRef.value); renderer.start() }
   startFpsMeter()
+  startMpvSync()
+  window.addEventListener('resize', syncMpvBounds)
   if (current.value) void initExtras()
 })
 onBeforeUnmount(() => {
   window.removeEventListener('mousemove', wake); window.removeEventListener('keydown', onKey)
-  window.clearTimeout(hideTimer); cancelAnimationFrame(fpsRaf); window.clearInterval(statsTimer); ro?.disconnect()
+  window.clearTimeout(hideTimer); cancelAnimationFrame(fpsRaf); window.clearInterval(statsTimer); window.clearInterval(mpvTimer); window.removeEventListener('resize', syncMpvBounds); ro?.disconnect()
+  if (player.mpvActive) { void api.mpvSetBounds(0, 0, 0, 0, false).catch(() => {}) }
   renderer?.stop(); renderer = null
   if (player.videoEl === videoRef.value) player.attachVideo(null)
 })
@@ -114,6 +120,107 @@ async function dealFav(folderId: number) { try { const add = !favSelected.value.
 function playRelated(v: any) { void player.playItem(v) }
 function shareVideo() { const c = current.value; if (!c) return; const url = c.webUrl ?? ''; if (url) { navigator.clipboard?.writeText(url).catch(() => {}); player.toast('已复制视频链接', 'success') } }
 function openCommentsNet() { openComments() }
+// ── Native libmpv surface sync ─────────────────────────────────────────
+function syncMpvBounds() {
+  const el = mpvSurface.value
+  if (!el) return
+  const r = el.getBoundingClientRect()
+  const dpr = window.devicePixelRatio || 1
+  // Leave the top and bottom strips free for the control overlays; the native child window cannot be overdrawn by the webview.
+  const topInset = 58; const bottomInset = Math.min(110, Math.round(r.height * 0.14))
+  const visible = player.mpvActive && player.stage === 'video' && r.width > 8 && r.height > topInset + bottomInset + 40
+  const vy = r.top + topInset; const vh = Math.max(1, r.height - topInset - bottomInset)
+  void api.mpvSetBounds(Math.round(r.left * dpr), Math.round(vy * dpr), Math.round(r.width * dpr), Math.round(vh * dpr), visible).catch(() => {})
+}
+function startMpvSync() {
+  window.clearInterval(mpvTimer)
+  mpvTimer = window.setInterval(async () => {
+    // Always report bounds: when the stage is hidden or another page is shown the native surface is hidden too.
+    syncMpvBounds()
+    if (!player.mpvActive || player.stage !== 'video') return
+    try {
+      const st = await api.mpvState()
+      if (!st.active) { mpvDmPushed = false; return }
+      if (!mpvDmPushed && player.danmaku.length) { mpvDmPushed = true; void pushDanmakuToMpv(player.danmaku as Danmaku[]) }
+      player.mpvHwdec = st.hwdec; player.mpvVo = st.vo; player.mpvSubtitle = st.subtitle
+      if (st.durationMs > 0) player.durationMs = st.durationMs
+      if (st.positionMs > 0 || st.ended) player.positionMs = st.positionMs
+      stats.value = { fps: Math.round(st.fps), dropped: st.droppedFrames, width: st.videoW, height: st.videoH }
+      if (st.ended && !mpvEndedHandled) { mpvEndedHandled = true; player.playing = false; player.onEnded() }
+      if (!st.ended && st.positionMs < mpvLastPos - 1500) mpvEndedHandled = false
+      mpvLastPos = st.positionMs
+      player.playing = !st.paused && !st.ended
+      player.loading = false
+    } catch { /* engine stopping */ }
+  }, 200)
+}
+let mpvEndedHandled = false
+let mpvDmPushed = false
+async function toggleMpvSubs() {
+  const on = localStorage.getItem('wplayer.subVisible') !== '0'
+  localStorage.setItem('wplayer.subVisible', on ? '0' : '1')
+  await api.mpvSetSubVisibility(!on).catch(() => {})
+  player.toast(!on ? '已开启内封/外挂字幕' : '已关闭字幕', 'info')
+}
+async function cycleMpvSubtitle() {
+  const st = await api.mpvState().catch(() => null)
+  const tracks = (st?.tracks ?? []).filter((x) => x.kind === 'sub')
+  if (!tracks.length) { player.toast('未检测到字幕轨', 'info'); return }
+  const cur = tracks.findIndex((x) => x.selected)
+  const next = tracks[(cur + 1) % tracks.length]
+  await api.mpvSetOption('sid', String(next.id)).catch(() => {})
+  player.toast('字幕轨：' + (next.title || next.lang || ('#' + next.id)), 'success')
+}
+async function cycleMpvAudio() {
+  const st = await api.mpvState().catch(() => null)
+  const tracks = (st?.tracks ?? []).filter((x) => x.kind === 'audio')
+  if (tracks.length < 2) { player.toast('该视频只有一条音轨', 'info'); return }
+  const cur = tracks.findIndex((x) => x.selected)
+  const next = tracks[(cur + 1) % tracks.length]
+  await api.mpvSetOption('aid', String(next.id)).catch(() => {})
+  player.toast('音轨：' + (next.title || next.lang || ('#' + next.id)), 'success')
+}
+// ── Danmaku → ASS script for libass (rendered above the native mpv surface) ──
+function assColor(bgr: number, alpha = 0) { return '&H' + alpha.toString(16).padStart(2, '0').toUpperCase().padStart(2, '0') + (bgr & 0xFFFFFF).toString(16).padStart(6, '0').toUpperCase() }
+function buildDanmakuAss(list: Danmaku[]): string {
+  const o = dmOpts.value
+  const W = 1920, H = 1080
+  const fs = Math.round(42 * (o.scale || 1))
+  const head = '[Script Info]\nScriptType: v4.00+\nPlayResX: ' + W + '\nPlayResY: ' + H + '\nWrapStyle: 2\nScaledBorderAndShadow: yes\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Scroll,Microsoft YaHei,' + fs + ',' + assColor(0xFFFFFF) + ',' + assColor(0xFFFFFF) + ',' + assColor(0x000000, 0x60) + ',&H00000000,0,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\nStyle: Fix,Microsoft YaHei,' + fs + ',' + assColor(0xFFFFFF) + ',' + assColor(0xFFFFFF) + ',' + assColor(0x000000, 0x60) + ',&H00000000,0,0,0,0,100,100,0,0,1,2,0,8,0,0,0,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+  const lines: string[] = []
+  const active = list.filter((d) => d.mode <= 6 && d.text.trim()).slice().sort((a, b) => a.timeMs - b.timeMs)
+  const lanes = 14
+  const laneFree: number[] = new Array(lanes).fill(0)
+  const area = Math.max(0.35, Math.min(1, o.area || 0.6))
+  const speed = o.speed || 1
+  const alphaHex = Math.round((1 - Math.max(0.2, Math.min(1, o.opacity || 0.9))) * 255).toString(16).padStart(2, '0')
+  const limit = o.density || 30
+  let count = 0
+  const fmt = (ms: number) => { const t = Math.max(0, ms) / 1000; const h = Math.floor(t / 3600); const m = Math.floor((t % 3600) / 60); const s = t % 60; return h + ':' + String(m).padStart(2, '0') + ':' + s.toFixed(2).padStart(5, '0') }
+  for (const d of active) {
+    if (count >= 6000) break
+    const text = d.text.replace(/[{}]/g, '').replace(/\\/g, '＼').replace(/\r?\n/g, ' ')
+    const color = assColor(d.color || 0xFFFFFF, parseInt(alphaHex, 16)).replace(/^&H../, '&H' + alphaHex)
+    const dur = 8000 / speed
+    if (d.mode === 5) { if (o.blockTop) continue; lines.push('Dialogue: 1,' + fmt(d.timeMs) + ',' + fmt(d.timeMs + 5000) + ',Fix,,0,0,0,,' + '{\\an8\\pos(' + (W / 2) + ',' + Math.round(H * 0.08) + ')\\c' + color + '}' + text); count++; continue }
+    if (d.mode === 4) { if (o.blockBottom) continue; lines.push('Dialogue: 1,' + fmt(d.timeMs) + ',' + fmt(d.timeMs + 5000) + ',Fix,,0,0,0,,' + '{\\an2\\pos(' + (W / 2) + ',' + Math.round(H * 0.86) + ')\\c' + color + '}' + text); count++; continue }
+    if (o.blockScroll) continue
+    const lane = laneFree.findIndex((f) => f <= d.timeMs)
+    let idx = lane
+    if (lane < 0) { if (count >= limit) continue; idx = Math.floor(Math.random() * Math.min(lanes, Math.max(1, Math.round(lanes * area)))) }
+    else { laneFree[lane] = d.timeMs + Math.round(dur * 0.45) }
+    const y = Math.round(H * 0.06 + idx * fs * 1.55)
+    if (y > H * (0.1 + area * 0.8)) continue
+    const widthEst = text.length * fs * 0.95
+    lines.push('Dialogue: 0,' + fmt(d.timeMs) + ',' + fmt(d.timeMs + dur) + ',Scroll,,0,0,0,,' + '{\\move(' + W + ',' + y + ',' + (-Math.ceil(widthEst)) + ',' + y + ')\\c' + color + '}' + text)
+    count++
+  }
+  return head + lines.join('\n') + '\n'
+}
+async function pushDanmakuToMpv(list: Danmaku[]) {
+  if (!player.mpvActive) return
+  try { await api.mpvLoadDanmaku(buildDanmakuAss(list)) } catch { /* danmaku optional */ }
+}
 function startFpsMeter() {
   lastFrameAt = performance.now(); fpsWindowStart = lastFrameAt; frames = 0
   const loop = (now: number) => {
@@ -121,6 +228,7 @@ function startFpsMeter() {
     frames++
     if (now - fpsWindowStart >= 1000) {
       const fps = Math.round((frames * 1000) / (now - fpsWindowStart))
+      if (player.mpvActive) { frames = 0; fpsWindowStart = now; return }
       const v = videoRef.value
       const q = (v as any)?.getVideoPlaybackQuality?.()
       stats.value = { fps, dropped: q?.droppedVideoFrames ?? 0, width: v?.videoWidth ?? 0, height: v?.videoHeight ?? 0 }
@@ -186,7 +294,7 @@ function fmt(ms: number) { const s = Math.floor(Math.max(0, ms) / 1000); return 
 function exitStage() { if (document.fullscreenElement) void document.exitFullscreen().catch(() => {}); player.leaveVideoStage() }
 async function toggleLike() { const c = player.current; if (!c || c.source !== 'netease') return; if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可喜欢歌曲', 'info'); return } try { const id = Number(c.nativeId ?? c.id.replace('ne:', '')); await api.neLike(id, !likedNow.value); await library.refreshLikes() } catch (e) { player.toast((e as Error).message, 'error') } }
 async function pickQuality(qn: number) { qualityOpen.value = false; await player.setBilibiliQuality(qn) }
-function setRate(r: number) { rateOpen.value = false; if (videoRef.value) { videoRef.value.playbackRate = r; rate.value = r } }
+function setRate(r: number) { rateOpen.value = false; rate.value = r; void player.setVideoRate(r) }
 function toggleDmSetting(key: keyof DanmakuOptions) { const cur = dmOpts.value[key]; if (typeof cur === 'boolean') { (dmOpts.value as any)[key] = !cur } applyDmOptions() }
 function setNum(key: keyof DanmakuOptions, v: number) { (dmOpts.value as any)[key] = v; applyDmOptions() }
 function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptions() }
@@ -195,7 +303,9 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
 <template>
   <section v-if="current" ref="wrap" class="video-stage fade-up" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen }" @pointermove="wake">
     <div class="vs-backdrop"></div>
-    <video ref="videoRef" class="vs-video" playsinline preload="auto" :poster="current.coverUrl || undefined"
+    <!-- Native libmpv video surface placeholder: the native child window is positioned over this box. -->
+    <div v-show="player.mpvActive" ref="mpvSurface" class="mpv-surface"></div>
+    <video v-show="!player.mpvActive" ref="videoRef" class="vs-video" playsinline preload="auto" :poster="current.coverUrl || undefined"
       @timeupdate="onTime" @loadedmetadata="onMeta" @durationchange="onTime" @play="onPlay" @pause="onPause" @waiting="onWaiting" @playing="onPlaying" @ended="onEnded" @error="onError" @ratechange="onRateChange" @click="togglePlay" @dblclick="toggleFullscreen"></video>
     <!-- Canvas danmaku overlay (GPU-friendly, single layer) -->
     <canvas v-show="isBili && player.danmakuOn" ref="dmCanvas" class="dm-canvas" aria-hidden="true"></canvas>
@@ -215,7 +325,10 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
         <button v-if="isBili" class="glass-chip" title="查看评论" @click="openComments"><MessageSquareText :size="15" /> 评论</button>
         <button v-if="isBili" class="glass-chip" title="复制分享链接" @click="shareVideo"><Share2 :size="15" /></button>
         <button v-if="isBili" class="glass-chip" :class="{ on: player.danmakuOn }" title="开关弹幕 (D)" @click="player.toggleDanmaku()"><MessageSquare v-if="player.danmakuOn" :size="15" /><MessageSquareOff v-else :size="15" /> 弹幕 {{ player.danmaku.length || '' }}</button>
-        <button v-if="subtitles.length" class="glass-chip" @click="selectSub(activeSub ? '' : subtitles[0].url)"><CaptionsOff v-if="activeSub" :size="15" /><Captions v-else :size="15" /> 字幕</button>
+        <button v-if="player.mpvActive" class="glass-chip" title="切换内封/外挂字幕轨" @click="cycleMpvSubtitle"><Captions :size="15" /> 字幕轨</button>
+        <button v-if="player.mpvActive" class="glass-chip" title="开关字幕显示" @click="toggleMpvSubs"><CaptionsOff :size="15" /> 字幕开关</button>
+        <button v-if="player.mpvActive" class="glass-chip" title="切换音轨" @click="cycleMpvAudio"><Radio :size="15" /> 音轨</button>
+        <button v-if="subtitles.length" class="glass-chip" @click="selectSub(activeSub ? '' : subtitles[0].url)"><CaptionsOff v-if="activeSub" :size="15" /><Captions v-else :size="15" /> 在线字幕</button>
         <button v-if="isNetease" class="glass-chip" @click="toggleLike"><Heart :size="15" :fill="likedNow ? 'currentColor' : 'none'" /> {{ likedNow ? '已喜欢' : '喜欢' }}</button>
         <button class="glass-chip" @click="togglePip"><PictureInPicture2 :size="15" /> 画中画</button>
       </div>
@@ -291,7 +404,7 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
         <button class="vs-btn" title="全屏 (双击画面)" @click="toggleFullscreen"><Maximize :size="18" /></button>
       </div>
       <div class="vs-statline mono">
-        <span>{{ stats.width }}×{{ stats.height }}</span><span>·</span><span :class="{ warn: stats.fps > 0 && stats.fps < 24 }">{{ stats.fps }} FPS</span><span>·</span><span>丢帧 {{ stats.dropped }}</span><span>·</span><span>弹幕 {{ player.danmaku.length }}</span>
+        <span v-if="player.mpvActive" class="hw-badge">{{ player.mpvHwdec ? '硬解 ' + player.mpvHwdec : 'GPU 渲染' }}</span><span v-if="player.mpvActive">·</span><span>{{ stats.width }}×{{ stats.height }}</span><span>·</span><span :class="{ warn: stats.fps > 0 && stats.fps < 24 }">{{ stats.fps }} FPS</span><span>·</span><span>丢帧 {{ stats.dropped }}</span><span>·</span><span>弹幕 {{ player.danmaku.length }}</span>
       </div>
     </div>
 
@@ -325,6 +438,8 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
 .video-stage { position: absolute; inset: 0; background: #03040a; overflow: hidden; display: flex; flex-direction: column; }
 .vs-backdrop { position: absolute; inset: 0; background: radial-gradient(60% 60% at 50% 45%, color-mix(in srgb, var(--accent-b) 26%, #05070f), #03040a 80%); }
 .vs-video { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: transparent; will-change: transform; transform: translateZ(0); }
+.mpv-surface { position: absolute; z-index: 1; left: 0; right: 0; top: 0; bottom: 0; background: transparent; pointer-events: none; }
+.hw-badge { color: var(--accent-a); font-weight: 700; }
 .dm-canvas { position: absolute; z-index: 2; left: 0; right: 0; top: 64px; bottom: 96px; width: 100%; height: calc(100% - 160px); pointer-events: none; }
 .vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: flex-start; gap: 16px; padding: 14px 20px 34px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
 .video-stage.idle .vs-top { opacity: 0; transform: translateY(-10px); pointer-events: none; }

@@ -50,6 +50,7 @@ export interface FavFolder { id: number; title: string; mediaCount: number }
 export interface UserSummary { mid: number; uname: string; face: string; sign: string }
 export interface UpdateInfo { current: string; latest?: string; hasUpdate?: boolean; url?: string; assetUrl?: string; notes?: string; publishedAt?: string; error?: string }
 export interface EqState { freqs: number[]; gains: number[]; preamp: number; enabled: boolean }
+export interface MpvState { available: boolean; active: boolean; positionMs: number; durationMs: number; paused: boolean; ended: boolean; hwdec: string; vo: string; videoW: number; videoH: number; fps: number; droppedFrames: number; subtitle: string; tracks: { id: number; kind: string; title: string; lang: string; selected: boolean; external: boolean; codec: string }[] }
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 async function core(): Promise<typeof import('@tauri-apps/api/core')> { return import('@tauri-apps/api/core') }
@@ -101,6 +102,21 @@ export const api = {
   audioStatus: () => invoke<AudioStatus>('audio_status'),
   audioSpectrum: () => invoke<number[]>('audio_spectrum'),
 
+  // native libmpv video engine
+  mpvAvailable: () => invoke<boolean>('mpv_available'),
+  mpvOpen: (url: string, startMs = 0, paused = false, audioOnly = false, title = '') => invoke<MpvState>('mpv_open', { url, startMs, paused, audioOnly, title }),
+  mpvState: () => invoke<MpvState>('mpv_state'),
+  mpvSetPause: (paused: boolean) => invoke<void>('mpv_set_pause', { paused }),
+  mpvSeek: (ms: number) => invoke<void>('mpv_seek', { ms }),
+  mpvSetBounds: (x: number, y: number, w: number, h: number, visible: boolean) => invoke<void>('mpv_set_bounds', { x, y, w, h, visible }),
+  mpvSetVolume: (volume: number) => invoke<void>('mpv_set_volume', { volume }),
+  mpvSetRate: (rate: number) => invoke<void>('mpv_set_rate', { rate }),
+  mpvSetSubVisibility: (on: boolean) => invoke<void>('mpv_set_sub_visibility', { on }),
+  mpvAddSubtitle: (path: string) => invoke<void>('mpv_add_subtitle', { path }),
+  mpvAudioAdd: (url: string) => invoke<void>('mpv_audio_add', { url }),
+  mpvLoadDanmaku: (ass: string) => invoke<void>('mpv_load_danmaku', { ass }),
+  mpvSetOption: (name: string, value: string) => invoke<void>('mpv_set_option', { name, value }),
+  mpvStop: () => invoke<void>('mpv_stop'),
   // netease
   neSearch: (keywords: string, limit = 30, offset = 0) => invoke<MediaItem[]>('ne_search', { keywords, limit, offset }),
   neHotSearch: () => invoke<string[]>('ne_hot_search'),
@@ -114,6 +130,7 @@ export const api = {
   neQrKey: () => invoke<QrSession>('ne_qr_key'),
   neQrCheck: (key: string) => invoke<QrStatus>('ne_qr_check', { key }),
   neLoginPhone: (phone: string, password: string, countrycode = '86') => invoke<NeteaseAccount>('ne_login_phone', { phone, password, countrycode }),
+  neImportCookie: (cookie: string) => invoke<NeteaseAccount>('ne_import_cookie', { cookie }),
   neLogout: () => invoke<void>('ne_logout'),
   neLike: (id: number, like: boolean) => invoke<void>('ne_like', { id, like }),
   neLikelist: (uid: number) => invoke<number[]>('ne_likelist', { uid }),

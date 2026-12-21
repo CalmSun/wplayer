@@ -37,6 +37,13 @@ function open(url: string) { void api.openExternal(url).catch(() => {}) }
 const shortcuts = [
   ['Ctrl K', '唤起指令中心 / 全局搜索'], ['Space', '播放 / 暂停'], ['F', '进入或退出沉浸播放页'], ['Esc', '关闭面板 / 退出播放页'], ['M', '静音 / 取消静音'], ['Alt + → / ←', '下一首 / 上一首'], ['Ctrl + → / ←', '快进 / 快退 10 秒'], ['Alt + ↑ / ↓', '音量增大 / 减小'], ['视频中 ← / →', '后退 / 前进 5 秒'], ['双击卡片', '立即播放'],
 ]
+const cacheBusy = ref(false)
+const cacheMsg = ref('')
+async function clearAudioCache() {
+  if (!isTauri()) return
+  cacheBusy.value = true
+  try { const freed = await api.audioCacheClear(); cacheMsg.value = '已清理 ' + (freed / 1048576).toFixed(1) + ' MB。' } catch (e) { cacheMsg.value = (e as Error).message || '清理失败' } finally { cacheBusy.value = false }
+}
 </script>
 
 <template>
@@ -146,6 +153,11 @@ const shortcuts = [
             <div class="grow"><div class="acct-title">当前版本 v{{ info?.version ?? '0.1.2' }}</div><div class="muted acct-desc"><template v-if="updateState === 'idle'">从 GitHub Releases 检查最新版本，下载安装包后手动安装（不强制自动替换文件）。</template><template v-else-if="updateState === 'checking'">正在检查更新…</template><template v-else-if="updateState === 'latest'">已是最新版本 v{{ updateInfo?.latest }}。</template><template v-else-if="updateState === 'available'">发现新版本 <b>v{{ updateInfo?.latest }}</b> · {{ updateInfo?.publishedAt ? new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN') : '' }}</template><template v-else>{{ updateInfo?.error || '检查更新失败' }}</template></div></div>
             <button class="btn sm" :disabled="updateState === 'checking'" @click="doCheckUpdate"><LoaderCircle v-if="updateState === 'checking'" :size="14" class="spin" /><RefreshCw v-else :size="14" /> 检查更新</button>
             <button v-if="updateState === 'available'" class="btn sm primary" @click="downloadUpdate"><DownloadCloud :size="14" /> 获取新版</button>
+          </div>
+          <h3 class="sub-h">播放缓存</h3>
+          <div class="update-box glass">
+            <div class="grow"><div class="acct-title">网易云在线音频缓存</div><div class="muted acct-desc">在线歌曲首次播放前会下载到本地缓存，之后离线播放、拖动进度与切歌不再依赖网络。{{ cacheMsg }}</div></div>
+            <button class="btn sm" :disabled="cacheBusy" @click="clearAudioCache"><LoaderCircle v-if="cacheBusy" :size="14" class="spin" /><Trash2 v-else :size="14" /> 清理缓存</button>
           </div>
           <h3 class="sub-h">v0.1.2 新增能力</h3>
           <div class="crates"><div class="crate"><b>桌面歌词 / 任务栏歌词</b><span>独立透明置顶歌词窗，可拖动、锁定鼠标穿透、调透明度/字号；底栏与标题栏同步当前歌词</span></div><div class="crate"><b>全局媒体键</b><span>Alt+Space 播放/暂停，Alt+Shift+←/→ 上一首/下一首，Alt+Shift+L 桌面歌词，Alt+Shift+Space 停止</span></div><div class="crate"><b>10 段均衡器</b><span>Rust 音频引擎内实时 RBJ 峰值滤波，9 套预设 + 手动调节 + 前级增益</span></div><div class="crate"><b>评论中心</b><span>网易云热门/全部评论、B 站最热/最新评论分页、点赞、楼中楼回复</span></div><div class="crate"><b>B 站功能扩展</b><span>相关推荐、标签、点赞、收藏夹、关注动态、我的关注、观看历史、稍后再看</span></div><div class="crate"><b>托盘与更新</b><span>关闭窗口最小化到系统托盘、托盘菜单控制播放；GitHub Releases 检查更新</span></div></div>

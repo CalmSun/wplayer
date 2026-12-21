@@ -57,7 +57,7 @@ async function pollNetease() {
     if (r.code === 800) { qrState.value = 'expired'; statusText.value = '二维码已过期，请刷新'; stopPoll() }
     else if (r.code === 801) { statusText.value = '等待扫码…' }
     else if (r.code === 802) { qrState.value = 'scanned'; statusText.value = '已扫码，请在手机上确认登录' }
-    else if (r.code === 803 || r.loggedIn) {
+    else if (r.loggedIn || (r.code === 803 && r.account)) {
       qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
       await library.refreshNeteaseAccount()
       player.toast(`已登录网易云音乐 · \${r.account?.nickname ?? ''}`, 'success')

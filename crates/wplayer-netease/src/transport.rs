@@ -15,7 +15,8 @@ use serde_json::{json, Value};
 use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-const BASE: &str = "https://music.163.com";
+pub const BASE: &str = "https://music.163.com";
+pub const UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36 Edg/124.0.0.0";
 const IV: &[u8] = b"0102030405060708";
 const PRESET: &[u8] = b"0CoJUm6Qyw8W8jud";
 const EAPI_KEY: &[u8] = b"e82ckenh8dichen8";

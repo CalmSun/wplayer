@@ -69,7 +69,10 @@ export const usePlayerStore = defineStore('player', {
     async init() {
       if (!isTauri()) return
       await listen<AudioStatus>('audio://status', (s) => this.onAudioStatus(s))
-      await listen<number[]>('audio://spectrum', (arr) => { if (this.stage === 'now' || this.stage === 'pages') this.spectrum = arr })
+      await listen<number[]>('audio://spectrum', (arr) => {
+        // The spectrum only feeds visible visuals. Keep the array on the Now Playing / Home stages and drop it during video playback or background pages to avoid needless reactive updates.
+        if (this.stage !== 'video' && (this.stage === 'now' || this.stage === 'pages')) this.spectrum = arr
+      })
       try { const s = await api.audioStatus(); this.onAudioStatus(s); this.volume = s.volume || this.volume } catch { /* engine not ready yet */ }
       await listen<string>('media://key', (action) => this.handleMediaKey(action))
       await listen('lyrics://toggle', () => { void this.toggleDesktopLyrics() })
@@ -194,7 +197,13 @@ export const usePlayerStore = defineStore('player', {
     },
     async toggleDesktopLyrics() {
       if (!isTauri()) { this.toast('桌面歌词仅在桌面端可用', 'info'); return }
-      try { const open = await api.lyricsWindowState(); await api.lyricsWindowSet(!open); this.lyricsWindowOpen = !open; if (!open) { await sleep(450); this.syncLyricsWindow() } else this.toast('桌面歌词已关闭', 'info') } catch (e) { this.toast((e as Error).message, 'error') }
+      try {
+        const open = await api.lyricsWindowState(); await api.lyricsWindowSet(!open);
+        // The window creation runs on a blocking worker; wait until the webview reports it exists before broadcasting.
+        if (!open) { for (let i = 0; i < 20; i++) { await sleep(120); if (await api.lyricsWindowState().catch(() => false)) break } }
+        this.lyricsWindowOpen = !open
+        if (!open) { await sleep(350); this.syncLyricsWindow(); this.toast('桌面歌词已开启', 'success') } else this.toast('桌面歌词已关闭', 'info')
+      } catch (e) { this.toast((e as Error).message, 'error') }
     },
     syncLyricsWindow() {
       const c = this.current
@@ -219,15 +228,30 @@ export const usePlayerStore = defineStore('player', {
         this.loading = true
         const id = Number(item.nativeId ?? item.id.replace('ne:', ''))
         const quality = (localStorage.getItem('wplayer.neteaseQuality') || 'exhigh')
+        // Local cache first: once a track has been fetched, replay/seek/next never hit the network again.
+        const cached = await api.audioCacheGet(item.id, 'mp3').catch(() => null)
+        if (cached) {
+          if (this.current?.id !== item.id) return
+          this.playing = autoplay
+          void this.loadLyrics(item)
+          await api.audioLoad(cached, item.id, autoplay, startMs, durationMs || undefined)
+          await api.audioSetVolume(this.volume)
+          this.remember(item)
+          return
+        }
         const resolved = await api.neSongUrl(id, quality)
         if (resolved.trial) this.toast('当前账号仅可试听该歌曲片段', 'info')
         if (this.current?.id !== item.id) return
         this.loading = true
         this.playing = autoplay
         void this.loadLyrics(item)
-        const ext = (resolved.url.split('?')[0].split('.').pop() || 'mp3').toLowerCase()
-        await api.audioLoadUrl(resolved.url, item.id, autoplay, startMs, durationMs || undefined, ['mp3', 'flac', 'm4a', 'aac', 'ogg', 'wav'].includes(ext) ? ext : 'mp3')
+        // Download to the local cache before playback: decoding a local file avoids network jitter and
+        // gives the Rust engine exact seek/duration behaviour. The URL itself is fetched with the
+        // required Referer/User-Agent headers on the Rust side.
+        await api.audioLoadUrl(resolved.url, item.id, autoplay, startMs, durationMs || undefined, 'mp3')
         await api.audioSetVolume(this.volume)
+        this.remember(item)
+        void api.markPlayed(item.id, 'audio').catch(() => {})
         return
       }
       void this.loadLyrics(item)
@@ -244,7 +268,7 @@ export const usePlayerStore = defineStore('player', {
           if (this.current?.id === item.id) { this.lyrics = markRaw(lyr); this.updateActiveLine(); if (this.lyricsWindowOpen) this.syncLyricsWindow() }
         } else if (item.source === 'local') {
           const lyr = await loadLocalLyrics(item)
-          if (this.current?.id === item.id) { this.lyrics = lyr ? markRaw(lyr) : null; this.updateActiveLine() }
+          if (this.current?.id === item.id) { this.lyrics = lyr ? markRaw(lyr) : null; this.updateActiveLine(); if (this.lyricsWindowOpen) this.syncLyricsWindow() }
         }
       } catch { /* lyrics are optional */ } finally { this.lyricsLoading = false }
     },

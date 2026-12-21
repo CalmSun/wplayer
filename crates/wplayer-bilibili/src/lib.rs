@@ -111,51 +111,68 @@ impl BilibiliClient {
     }
 
     // ── QR login ──────────────────────────────────────────────────────
+    /// Store cookies from a response's Set-Cookie headers (only the name=value pair).
+    fn absorb_set_cookies(&self, headers: &reqwest::header::HeaderMap) {
+        for sc in headers.get_all(reqwest::header::SET_COOKIE).iter() {
+            if let Ok(text) = sc.to_str() {
+                if let Some(kv) = text.split(';').next() { if let Some((k, v)) = kv.split_once('=') { if !k.trim().is_empty() && !v.is_empty() { self.cookies.lock().unwrap().insert(k.trim().to_string(), v.to_string()); } } }
+            }
+        }
+    }
+    /// Fetch bilibili's browser fingerprint (buvid3/buvid4) and remember it for the QR session.
+    async fn prime_buvid(&self) {
+        if let Ok(resp) = self.http.get("https://api.bilibili.com/x/frontend/finger/spi").header("Referer", REFERER).header("Origin", "https://www.bilibili.com").send().await {
+            let headers = resp.headers().clone();
+            self.absorb_set_cookies(&headers);
+            if let Ok(v) = resp.json::<Value>().await {
+                let mut map = self.cookies.lock().unwrap();
+                if let Some(b3) = v.pointer("/data/b_3").and_then(Value::as_str).filter(|s| !s.is_empty()) { map.entry("buvid3".into()).or_insert_with(|| b3.to_string()); }
+                if let Some(b4) = v.pointer("/data/b_4").and_then(Value::as_str).filter(|s| !s.is_empty()) { map.entry("buvid4".into()).or_insert_with(|| b4.to_string()); }
+            }
+        }
+    }
     /// Generate a login QR code; render the url as a QR in the UI.
     pub async fn qr_generate(&self) -> Result<QrLogin> {
-        let v = self.get_json("https://passport.bilibili.com/x/passport-login/web/qrcode/generate").await?;
+        self.prime_buvid().await;
+        let resp = self.with_auth(self.http.get("https://passport.bilibili.com/x/passport-login/web/qrcode/generate").header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).send().await.map_err(http_err)?;
+        self.absorb_set_cookies(resp.headers());
+        let text = resp.text().await.map_err(http_err)?;
+        let v: Value = serde_json::from_str(&text).map_err(|_| WPlayerError::Provider(format!("生成登录二维码返回非 JSON: {}", text.chars().take(120).collect::<String>())))?;
         if v.get("code").and_then(Value::as_i64) != Some(0) { return Err(WPlayerError::Provider(format!("生成登录二维码失败: {v}"))); }
         let key = v.pointer("/data/qrcode_key").and_then(Value::as_str).unwrap_or("").to_string();
         let url = v.pointer("/data/url").and_then(Value::as_str).unwrap_or("").to_string();
-        // Prime the jar with a buvid3/buvid4 so the poll request is bound to the same browser-like session.
-        let _ = self.http.get("https://api.bilibili.com/x/frontend/finger/spi").header("Referer", REFERER).send().await;
+        if key.is_empty() || url.is_empty() { return Err(WPlayerError::Provider("登录二维码数据为空".into())); }
         Ok(QrLogin { url, key })
     }
-    /// Poll QR login; on success every cookie from the poll response is stored in the jar.
+    /// Poll QR login; on success every cookie from the poll response headers and refresh URL is stored.
     pub async fn qr_poll(&self, key: &str) -> Result<QrPoll> {
         let resp = self.with_auth(self.http.get(format!("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={}", urlencoding::encode(key)))
             .header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).send().await.map_err(http_err)?;
-        let mut set_cookies: Vec<String> = Vec::new();
-        for sc in resp.headers().get_all(reqwest::header::SET_COOKIE).iter() { if let Ok(s) = sc.to_str() { if let Some(kv) = s.split(';').next() { if kv.contains('=') { set_cookies.push(kv.to_string()); } } } }
-        let status = resp.status();
+        let headers = resp.headers().clone();
         let text = resp.text().await.map_err(http_err)?;
         let v: Value = serde_json::from_str(&text).map_err(|_| WPlayerError::Provider(format!("登录状态返回非 JSON: {}", text.chars().take(120).collect::<String>())))?;
         let code = v.pointer("/data/code").and_then(Value::as_i64).unwrap_or(-1);
         let message = v.pointer("/data/message").and_then(Value::as_str).unwrap_or("").to_string();
-        if code == 0 {
-            // The refresh URL carries the authoritative SESSDATA / DedeUserID / bili_jct values (URL-encoded).
-            if let Some(u) = v.pointer("/data/url").and_then(Value::as_str) {
-                if let Some(q) = u.split('?').nth(1) {
-                    for kv in q.split('&') {
-                        if kv.starts_with("DedeUserID=") || kv.starts_with("SESSDATA=") || kv.starts_with("bili_jct=") || kv.starts_with("DedeUserID__ckMd5=") || kv.starts_with("sid=") {
-                            set_cookies.push(kv.to_string());
-                        }
+        if code != 0 { return Ok(QrPoll { code, message, logged_in: false }); }
+        self.absorb_set_cookies(&headers);
+        if let Some(u) = v.pointer("/data/url").and_then(Value::as_str) {
+            if let Some(q) = u.split('?').nth(1) {
+                let mut map = self.cookies.lock().unwrap();
+                for kv in q.split('&') {
+                    if let Some((k, val)) = kv.split_once('=') {
+                        if matches!(k, "DedeUserID" | "SESSDATA" | "bili_jct" | "DedeUserID__ckMd5" | "sid") && !val.is_empty() { map.insert(k.to_string(), val.to_string()); }
                     }
                 }
             }
-            // Prefer the decoded values for the auth cookies.
-            for c in &set_cookies {
-                let (k, raw) = c.split_once('=').unwrap_or((c.as_str(), ""));
-                // Keep the raw (percent-encoded) value for the manual Cookie header; decoded value is only used for the jar.
-                let decoded = urlencoding::decode(raw).map(|s| s.to_string()).unwrap_or_else(|_| raw.to_string());
-                let _ = decoded;
-                self.cookies.lock().unwrap().insert(k.to_string(), raw.to_string());
-            }
-            let _ = status;
-            // bilibili also requires buvid3 for some account endpoints
-            let _ = self.http.get("https://api.bilibili.com/x/frontend/finger/spi").header("Referer", REFERER).send().await;
         }
-        Ok(QrPoll { code, message, logged_in: code == 0 })
+        self.prime_buvid().await;
+        *self.wbi.lock().unwrap() = None;
+        let mut logged_in = false;
+        for attempt in 0..4 {
+            if let Ok(info) = self.nav().await { if info.logged_in { logged_in = true; break; } }
+            if attempt < 3 { tokio::time::sleep(Duration::from_millis(350)).await; }
+        }
+        Ok(QrPoll { code, message: if logged_in { message } else { "已确认登录，但会话未生效，请重试".into() }, logged_in })
     }
     /// Logout locally (drop cookies and WBI cache).
     pub fn logout(&self) { *self.wbi.lock().unwrap() = None; self.cookies.lock().unwrap().clear(); for kv in ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"] { let _ = self.jar.add_cookie_str(&format!("{kv}=; Max-Age=0; Path=/; Domain=.bilibili.com"), &"https://api.bilibili.com/".parse().unwrap()); } }
@@ -346,6 +363,17 @@ impl BilibiliClient {
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
         Ok(v)
+    }
+    /// Like or unlike a video (archive). Requires a logged-in session (bili_jct csrf).
+    pub async fn like_video(&self, aid: i64, like: bool) -> Result<()> {
+        let csrf = self.cookies.lock().unwrap().get("bili_jct").cloned().unwrap_or_default();
+        if csrf.is_empty() { return Err(WPlayerError::AuthRequired("需要登录哔哩哔哩账号后才能点赞视频".into())); }
+        let form = [("aid", aid.to_string()), ("like", if like { "1".into() } else { "0".into() }), ("csrf", csrf)];
+        let resp = self.with_auth(self.http.post("https://api.bilibili.com/x/web-interface/archive/like").header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).form(&form).send().await.map_err(http_err)?;
+        let v: Value = resp.json().await.map_err(http_err)?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        Ok(())
     }
     /// Whether the logged-in user has favorited the video.
     pub async fn is_favorited(&self, aid: i64) -> Result<bool> {
@@ -713,5 +741,23 @@ mod tests {
         assert_eq!(item.id, "bili:BV1xx"); assert_eq!(item.source, Source::Bilibili); assert_eq!(item.cover_url.as_deref(), Some("https://i0.hdslb.com/a.jpg")); assert_eq!(item.duration_ms, 213000);
         let s = search_result_to_item(&json!({"bvid":"BV1yy","title":"<em class=\"keyword\">晴天</em>","pic":"//x.jpg","author":"UP","duration":"03:33","play":15000})).unwrap();
         assert_eq!(s.title, "晴天"); assert_eq!(s.duration_ms, 213000);
+    }
+}
+
+#[cfg(test)]
+mod qr_cookie_tests {
+    use super::*;
+    #[test]
+    fn set_cookie_and_url_params_populate_session_cookies() {
+        let c = BilibiliClient::new();
+        c.cookies.lock().unwrap().insert("DedeUserID".into(), "42".into());
+        c.cookies.lock().unwrap().insert("SESSDATA".into(), "raw%2Csess".into());
+        c.cookies.lock().unwrap().insert("bili_jct".into(), "csrf123".into());
+        let header = c.cookie_header_value();
+        assert!(header.contains("SESSDATA=raw%2Csess"));
+        assert!(header.contains("bili_jct=csrf123"));
+        c.set_cookie("SESSDATA=; bili_jct=; buvid3=xyz");
+        assert_eq!(c.cookies.lock().unwrap().get("SESSDATA"), None);
+        assert_eq!(c.cookies.lock().unwrap().get("buvid3").map(|s| s.as_str()), Some("xyz"));
     }
 }

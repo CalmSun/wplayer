@@ -89,6 +89,9 @@ export const api = {
   // audio engine
   audioLoad: (path: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number) => invoke<void>('audio_load', { path, trackId, autoplay, startMs, durationMs }),
   audioLoadUrl: (url: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number, ext = 'mp3') => invoke<string>('audio_load_url', { url, trackId, autoplay, startMs, durationMs, ext }),
+  audioCacheGet: (trackId: string, ext = 'mp3') => invoke<string | null>('audio_cache_get', { trackId, ext }),
+  audioCacheClear: () => invoke<number>('audio_cache_clear'),
+  audioCacheEnsure: (url: string, trackId: string, ext = 'mp3') => invoke<string>('audio_cache_ensure', { url, trackId, ext }),
   audioPlay: () => invoke<void>('audio_play'),
   audioPause: () => invoke<void>('audio_pause'),
   audioToggle: () => invoke<void>('audio_toggle'),
@@ -139,6 +142,7 @@ export const api = {
   biliCommentAction: (action: string, oid: number, rpid: number, message?: string) => invoke<Record<string, unknown>>('bili_comment_action', { action, oid, rpid, message }),
   biliArchiveFavorite: (aid: number) => invoke<boolean>('bili_archive_favorite', { aid }),
   biliArchiveLike: (aid: number) => invoke<boolean>('bili_archive_like', { aid }),
+  biliArchiveLikeSet: (aid: number, like: boolean) => invoke<void>('bili_archive_like_set', { aid, like }),
   biliFavoriteFolders: (rid: number, rtype = 2) => invoke<FavFolder[]>('bili_favorite_folders', { rid, rtype }),
   biliFavoriteDeal: (rid: number, add: boolean, folderIds: number[]) => invoke<void>('bili_favorite_deal', { rid, add, folderIds }),
   biliFollowing: (mid: number) => invoke<UserSummary[]>('bili_following', { mid }),

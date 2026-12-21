@@ -105,7 +105,7 @@ pub fn open_lyrics_window(app: &AppHandle) -> Result<(), String> {
     #[cfg(debug_assertions)]
     let lyrics_url = tauri::WebviewUrl::External("http://localhost:1420/index.html?lyrics=1".parse().unwrap());
     #[cfg(not(debug_assertions))]
-    let lyrics_url = tauri::WebviewUrl::App("index.html".into());
+    let lyrics_url = tauri::WebviewUrl::App("index.html?lyrics=1".into());
     let win = tauri::WebviewWindowBuilder::new(app, "lyrics", lyrics_url)
         .title("WPlayer 桌面歌词").inner_size(920.0, 170.0).min_inner_size(420.0, 110.0)
         .decorations(false).transparent(true).shadow(false).always_on_top(true).skip_taskbar(true).resizable(true).focused(false).visible(true)

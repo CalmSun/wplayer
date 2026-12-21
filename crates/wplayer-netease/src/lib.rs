@@ -5,6 +5,7 @@
 //! YRC lyrics are parsed here. A session cookie can be persisted to a caller
 //! supplied path (the desktop host stores it in the OS credential vault).
 
+pub mod plain;
 pub mod transport;
 
 use std::sync::{Arc, Mutex};
@@ -91,6 +92,8 @@ impl NeteaseClient {
     pub fn cookie(&self) -> Option<String> { self.inner.lock().unwrap().cookie.clone() }
     pub fn set_cookie(&self, cookie: Option<String>) { let mut g = self.inner.lock().unwrap(); g.client = create_client(cookie.clone()); g.cookie = cookie; }
     fn client(&self) -> ApiClient { self.inner.lock().unwrap().client.clone() }
+    pub(crate) fn plain_http(&self) -> reqwest::Client { self.inner.lock().unwrap().http.clone() }
+    pub(crate) fn plain_cookie(&self) -> String { self.inner.lock().unwrap().cookie.clone().unwrap_or_default() }
     fn absorb(&self, resp: &ApiResponse) {
         if resp.cookie.is_empty() { return; }
         let mut g = self.inner.lock().unwrap();
@@ -115,61 +118,107 @@ impl NeteaseClient {
     }
 
     // ── Login ─────────────────────────────────────────────────────────
-    /// Request a QR login key; render url as a QR code in the UI.
+    fn cookie_parts(cookie: &str) -> Vec<(String, String)> {
+        cookie.split(';').filter_map(|kv| { let (k, v) = kv.trim().split_once('=')?; let k = k.trim(); if k.is_empty() || k.starts_with(' ') { None } else { Some((k.to_string(), v.trim().to_string())) } }).collect()
+    }
+    pub fn merge_cookie(old: Option<&str>, new: &str) -> String {
+        let mut parts = Self::cookie_parts(old.unwrap_or(""));
+        for (k, v) in Self::cookie_parts(new) {
+            let lk = k.to_ascii_lowercase();
+            if ["path", "domain", "expires", "max-age", "httponly", "secure", "samesite", "version", "priority"].contains(&lk.as_str()) { continue; }
+            if v.is_empty() || v == "\"\"" { parts.retain(|(pk, _)| pk != &k); continue; }
+            if let Some(p) = parts.iter_mut().find(|(pk, _)| pk == &k) { p.1 = v; } else { parts.push((k, v)); }
+        }
+        parts.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+    /// Install a session cookie, rebuild the SDK client and persist when a store path is set.
+    fn install_cookie(&self, cookie: &str) {
+        let mut g = self.inner.lock().unwrap();
+        let merged = Self::merge_cookie(g.cookie.as_deref(), cookie);
+        g.client = create_client(Some(merged.clone())); g.cookie = Some(merged.clone());
+        if let Some(path) = g.cookie_path.clone() { let _ = std::fs::write(path, merged); }
+    }
+    fn http(&self) -> reqwest::Client { self.inner.lock().unwrap().http.clone() }
+    fn cookie_header(&self) -> String { self.inner.lock().unwrap().cookie.clone().unwrap_or_default() }
+    /// Request a QR login key. Uses the official plain endpoint first (returns unikey at top level);
+    /// weapi is only a fallback. Reference: kaoyan-helper v3.2.1 and ncm-api-rs login_qr_create.
     pub async fn qr_key(&self) -> Result<QrSession> {
-        // 1) SDK eapi path
-        let q = Query::new().param("timestamp", &now_ms().to_string());
+        let ts = now_ms().to_string();
+        let plain = self.http().get(format!("https://music.163.com/api/login/qrcode/unikey?type=3&timestamp={ts}"))
+            .header("User-Agent", transport::UA).header("Referer", transport::BASE).send().await;
+        if let Ok(resp) = plain {
+            if let Ok(text) = resp.text().await {
+                if let Some(v) = transport::parse_first_json(&text) {
+                    if let Some(key) = v.get("unikey").and_then(Value::as_str).filter(|k| !k.is_empty()) {
+                        return Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() });
+                    }
+                }
+            }
+        }
+        let q = Query::new().param("timestamp", &ts);
         if let Ok(resp) = self.client().login_qr_key(&q).await {
             if let Some(key) = resp.body.get("unikey").and_then(Value::as_str).filter(|k| !k.is_empty()) {
                 return Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() });
             }
         }
-        // 2) weapi fallback (eapi is frequently risk-controlled)
         let body = self.fallback("/login/qrcode/unikey", serde_json::json!({"type": 3}), false).await?;
         let key = body.get("unikey").and_then(Value::as_str).or_else(|| body.pointer("/data/unikey").and_then(Value::as_str)).filter(|k| !k.is_empty())
             .ok_or_else(|| prov_err(format!("获取二维码 key 失败: {body}")))?;
         Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() })
     }
     /// Poll QR login state: 800 expired, 801 waiting, 802 scanned, 803 success.
+    /// The session cookie is delivered by the official endpoint through Set-Cookie response
+    /// headers (MUSIC_U, __csrf, NMTID ...), NOT in the JSON body. Both headers and a body
+    /// cookie field are merged here; the final account check goes through the rebuilt client.
     pub async fn qr_check(&self, key: &str) -> Result<QrStatus> {
-        let q = Query::new().param("key", key).param("timestamp", &now_ms().to_string());
-        let body = match self.client().login_qr_check(&q).await {
-            Ok(resp) if resp.body.get("code").and_then(Value::as_i64).is_some() && resp.body.get("code").and_then(Value::as_i64) != Some(404) => resp.body,
-            _ => self.fallback("/login/qrcode/client/login", serde_json::json!({"key": key, "type": 3}), false).await?,
-        };
+        let ts = now_ms().to_string();
+        let url = format!("https://music.163.com/api/login/qrcode/client/login?key={}&type=3&timestamp={ts}", urlencoding::encode(key));
+        let resp = self.http().get(&url).header("User-Agent", transport::UA).header("Referer", transport::BASE)
+            .header("Cookie", self.cookie_header()).send().await.map_err(|e| prov_err(format!("二维码状态查询失败: {e}")))?;
+        let mut set_cookies: Vec<String> = resp.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
+        let text = resp.text().await.map_err(|e| prov_err(format!("二维码状态读取失败: {e}")))?;
+        let body = transport::parse_first_json(&text).ok_or_else(|| prov_err(format!("二维码状态响应无效: {}", text.chars().take(80).collect::<String>())))?;
         let code = body.get("code").and_then(Value::as_i64).unwrap_or(0) as i32;
         let message = body.get("message").and_then(Value::as_str).unwrap_or("").to_string();
-        if code == 803 {
-            if let Some(cookie) = body.get("cookie").and_then(Value::as_str) {
-                // Merge the new cookie parts with any existing state.
-                let mut g = self.inner.lock().unwrap();
-                let mut merged = cookie.to_string();
-                if let Some(old) = &g.cookie { for part in old.split(';') { let k = part.trim().split('=').next().unwrap_or(""); if !k.is_empty() && !merged.contains(&format!("{k}=")) { merged.push_str("; "); merged.push_str(part.trim()); } } }
-                g.client = create_client(Some(merged.clone())); g.cookie = Some(merged.clone());
-                if let Some(path) = g.cookie_path.clone() { let _ = std::fs::write(path, merged); }
-            }
-            let account = self.account().await.ok();
-            return Ok(QrStatus { code, message, logged_in: true, account });
+        if code != 803 {
+            return Ok(QrStatus { code, message, logged_in: false, account: None });
         }
-        Ok(QrStatus { code, message, logged_in: false, account: None })
+        let mut cookie_text = set_cookies.drain(..).map(|c| c.split(';').next().unwrap_or(&c).trim().to_string()).collect::<Vec<_>>().join("; ");
+        if let Some(c) = body.get("cookie").and_then(Value::as_str).filter(|c| !c.is_empty()) { if !cookie_text.is_empty() { cookie_text.push_str("; "); } cookie_text.push_str(c); }
+        if let Some(obj) = body.get("cookie").and_then(Value::as_object) { for (k, v) in obj { if let Some(s) = v.as_str() { if !cookie_text.is_empty() { cookie_text.push_str("; "); } cookie_text.push_str(&format!("{k}={s}")); } } }
+        if cookie_text.contains("MUSIC_U=") { self.install_cookie(&cookie_text); }
+        // The account endpoint can lag a few hundred ms behind the login confirmation; retry briefly.
+        let mut account = None;
+        for attempt in 0..6 {
+            match self.account().await { Ok(a) => { account = Some(a); break; } Err(_) if attempt < 5 => { tokio::time::sleep(std::time::Duration::from_millis(400)).await; } Err(_) => {} }
+        }
+        let logged_in = account.is_some() && self.inner.lock().unwrap().cookie.as_deref().map(|c| c.contains("MUSIC_U=")).unwrap_or(false);
+        if logged_in {
+            return Ok(QrStatus { code: 803, message: "登录成功".to_string(), logged_in: true, account });
+        }
+        // 803 without a usable session: report as "scanned, awaiting confirmation" so the UI keeps polling instead of claiming success.
+        Ok(QrStatus { code: 802, message: "已确认登录但会话尚未生效，请稍候…".to_string(), logged_in: false, account: None })
     }
-    /// Log in with phone + password. Uses the kaoyan-derived weapi transport because
-    /// the SDK eapi path is frequently risk-controlled (-460).
+    /// Log in with phone + password through weapi; cookies come from Set-Cookie headers.
     pub async fn login_cellphone(&self, phone: &str, password: &str, countrycode: &str) -> Result<Account> {
         let mut hasher = md5::Md5::new();
         use md5::Digest;
         hasher.update(password.as_bytes());
         let md5_password = format!("{:x}", hasher.finalize());
-        let data = serde_json::json!({"type": "1", "https": "true", "phone": phone, "countrycode": countrycode, "remember": "true", "password": md5_password});
-        let body = self.fallback("/w/login/cellphone", data, false).await?;
+        let data = serde_json::json!({"type": "1", "https": "true", "phone": phone, "countrycode": countrycode, "remember": "true", "password": md5_password, "timestamp": now_ms()});
+        let (params, enc) = transport::weapi(&data);
+        let form = format!("params={}&encSecKey={}", urlencoding::encode(&params), enc);
+        let resp = self.http().post("https://music.163.com/weapi/login/cellphone?csrf_token=")
+            .header("Content-Type", "application/x-www-form-urlencoded").header("Referer", transport::BASE).header("Origin", transport::BASE).header("User-Agent", transport::UA)
+            .body(form).send().await.map_err(net_err)?;
+        let cookies: Vec<String> = resp.headers().get_all(reqwest::header::SET_COOKIE).iter().filter_map(|v| v.to_str().ok().map(str::to_string)).collect();
+        let text = resp.text().await.map_err(net_err)?;
+        let body = transport::parse_first_json(&text).unwrap_or(Value::Null);
         let code = body.get("code").and_then(Value::as_i64).unwrap_or(0);
         if code != 200 { return Err(WPlayerError::AuthRequired(body.get("message").and_then(Value::as_str).unwrap_or("login failed").to_string())); }
-        // The login response carries the session cookie inside body.cookie.
-        if let Some(cookie) = body.get("cookie").and_then(Value::as_str) {
-            let mut g = self.inner.lock().unwrap();
-            g.client = create_client(Some(cookie.to_string())); g.cookie = Some(cookie.to_string());
-            if let Some(path) = g.cookie_path.clone() { let _ = std::fs::write(path, cookie); }
-        }
+        let mut cookie_text = cookies.iter().map(|c| c.split(';').next().unwrap_or(c).trim().to_string()).collect::<Vec<_>>().join("; ");
+        if let Some(c) = body.get("cookie").and_then(Value::as_str) { if !cookie_text.is_empty() { cookie_text.push_str("; "); } cookie_text.push_str(c); }
+        if cookie_text.contains("MUSIC_U=") { self.install_cookie(&cookie_text); }
         self.account().await
     }
     /// Current logged-in account (profile + VIP type). Tries the SDK eapi path, then weapi.
@@ -184,6 +233,7 @@ impl NeteaseClient {
         Ok(Account { uid: profile.get("userId").and_then(Value::as_i64).unwrap_or(0), nickname: profile.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
             avatar_url: profile.get("avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(), vip_type: body.get("account").and_then(|a| a.get("vipType")).and_then(Value::as_i64).unwrap_or(0) as i32 })
     }
+
     /// Clear the session locally. The remote logout call is best-effort and time-boxed.
     pub async fn logout(&self) -> Result<()> {
         self.set_cookie(None);
@@ -221,8 +271,9 @@ impl NeteaseClient {
     }
     pub async fn user_playlists(&self, uid: i64, limit: u32, offset: u32) -> Result<Vec<PlaylistInfo>> {
         let q = Query::new().param("uid", &uid.to_string()).param("limit", &limit.to_string()).param("offset", &offset.to_string()).param("timestamp", &now_ms().to_string());
-        let resp = self.client().user_playlist(&q).await.map_err(net_err)?;
-        Ok(resp.body.get("playlist").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
+        let list = match self.client().user_playlist(&q).await { Ok(resp) => resp.body.get("playlist").and_then(Value::as_array).cloned().unwrap_or_default(), Err(_) => vec![] };
+        if list.is_empty() { return self.user_playlists_plain(uid, limit, offset).await; }
+        Ok(list.iter().map(playlist_to_info).collect())
     }
     pub async fn playlist_detail(&self, id: i64) -> Result<(PlaylistInfo, Vec<MediaItem>)> {
         let q = Query::new().param("id", &id.to_string()).param("s", "8");
@@ -234,8 +285,9 @@ impl NeteaseClient {
     }
     pub async fn toplist(&self) -> Result<Vec<PlaylistInfo>> {
         let q = Query::new().param("timestamp", &now_ms().to_string());
-        let resp = self.client().toplist(&q).await.map_err(net_err)?;
-        Ok(resp.body.get("list").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
+        let list = match self.client().toplist(&q).await { Ok(resp) => resp.body.get("list").and_then(Value::as_array).cloned().unwrap_or_default(), Err(_) => vec![] };
+        if list.is_empty() { return self.toplist_plain().await; }
+        Ok(list.iter().map(playlist_to_info).collect())
     }
     /// Recommended playlists for the current (or anonymous) session.
     pub async fn recommended_playlists(&self) -> Result<Vec<PlaylistInfo>> {
@@ -243,6 +295,7 @@ impl NeteaseClient {
         let resp = self.client().recommend_resource(&q).await.map_err(net_err)?;
         let arr = resp.body.get("recommend").and_then(Value::as_array).cloned().unwrap_or_default();
         if !arr.is_empty() { return Ok(arr.iter().map(playlist_to_info).collect()); }
+        if let Ok(list) = self.recommended_plain().await { if !list.is_empty() { return Ok(list); } }
         let q2 = Query::new().param("limit", "12").param("timestamp", &now_ms().to_string());
         let resp2 = self.client().personalized(&q2).await.map_err(net_err)?;
         Ok(resp2.body.get("result").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
@@ -258,7 +311,9 @@ impl NeteaseClient {
     /// Resolve a playable URL for one song.
     /// Chain: SDK v1 (eapi) → kaoyan-derived weapi v1 → SDK legacy → weapi legacy.
     pub async fn song_url(&self, id: i64, quality: Quality) -> Result<ResolvedAudio> {
-        let item = self.song_detail(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))?;
+        // Plain official endpoints first: eapi/weapi are frequently risk-controlled for anonymous callers.
+        let item = match self.song_detail_plain(&[id]).await { Ok(v) if !v.is_empty() => v.into_iter().next().unwrap(), _ => self.song_detail(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))? };
+        if let Ok(a) = self.song_url_plain(id, &item, quality).await { return Ok(a); }
         let data_v1 = serde_json::json!({"ids": format!("[{id}]"), "level": quality.as_str(), "encodeType": "flac"});
         // 1) SDK eapi v1
         let q = Query::new().param("id", &id.to_string()).param("level", quality.as_str());
@@ -278,8 +333,9 @@ impl NeteaseClient {
     /// Fetch and parse LRC + translation + romanisation + YRC word timings.
     pub async fn lyric(&self, id: i64) -> Result<Lyrics> {
         let q = Query::new().param("id", &id.to_string()).param("timestamp", &now_ms().to_string());
-        let resp = self.client().lyric(&q).await.map_err(net_err)?;
-        Ok(parse_lyric_body(&resp.body))
+        if let Ok(resp) = self.client().lyric(&q).await { let parsed = parse_lyric_body(&resp.body); if parsed.synced || !parsed.lines.is_empty() { return Ok(parsed); } }
+        // Plain official fallback (no eapi/weapi needed).
+        self.lyric_plain(id).await
     }
 
     // ── Account actions ───────────────────────────────────────────────
@@ -529,5 +585,23 @@ mod tests {
         let lyr = parse_lyric_body(&json!({"lrc": {"lyric": "[00:02.00]line"}}));
         assert_eq!(lyr.lines[0].start_ms, 2000);
         assert!(lyr.lines[0].words.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod login_session_tests {
+    use super::*;
+
+    #[test]
+    fn merge_cookie_replaces_and_clears_entries() {
+        let merged = NeteaseClient::merge_cookie(Some("MUSIC_U=old; __csrf=abc; NMTID=1"), "__csrf=new; MUSIC_U=newu; MUSIC_A=deleted; Path=/");
+        assert!(merged.contains("MUSIC_U=newu"));
+        assert!(merged.contains("__csrf=new"));
+        assert!(!merged.contains("old"));
+        assert!(!merged.contains("Path=/"));
+        // An empty value removes the stale entry (server-side logout).
+        let cleared = NeteaseClient::merge_cookie(Some("MUSIC_U=abc; __csrf=x"), "MUSIC_U=; __csrf=y");
+        assert!(!cleared.contains("MUSIC_U="));
+        assert!(cleared.contains("__csrf=y"));
     }
 }

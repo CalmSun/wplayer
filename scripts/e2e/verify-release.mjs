@@ -1,0 +1,30 @@
+import { chromium } from 'playwright-core'
+const browser = await chromium.connectOverCDP('http://127.0.0.1:9224')
+const ctx = browser.contexts()[0]
+const page = ctx.pages()[0]
+const errors = []
+page.on('pageerror', (e) => errors.push('pageerror: ' + e.message))
+page.on('console', (m) => { if (m.type() === 'error') errors.push('console: ' + m.text().slice(0, 200)) })
+const shot = (n) => page.screenshot({ path: 'C:\\wplayer\\docs\\shots\\' + n + '.png' })
+const log = (...a) => console.log(...a)
+const inv = (cmd, args) => page.evaluate(([c, a]) => window.__TAURI_INTERNALS__.invoke(c, a), [cmd, args])
+await page.waitForTimeout(2500)
+log('url:', page.url(), 'title:', await page.title())
+log('isTauri:', await page.evaluate(() => '__TAURI_INTERNALS__' in window))
+await page.waitForTimeout(2500)
+await shot('release-01-home')
+log('HOME stats:', (await page.locator('.hero-stats').innerText()).replace(/\n+/g, ' '))
+// Local play
+await page.locator('.sidebar .nav-item').filter({ hasText: '本地曲库' }).click()
+await page.waitForTimeout(1500)
+const row = page.locator('.trow').filter({ hasText: '极光序曲' }).first()
+await row.dblclick()
+await page.waitForTimeout(6000)
+log('status:', JSON.stringify(await inv('audio_status')))
+log('spectrumMax:', await page.evaluate(async () => { const s = await window.__TAURI_INTERNALS__.invoke('audio_spectrum'); return Math.max(...s).toFixed(3) }))
+await page.locator('.playerbar .cover').click()
+await page.waitForTimeout(3000)
+log('active lyric:', await page.locator('.lyric-line.active').innerText().catch(() => '(none)'))
+await shot('release-02-nowplaying')
+log('errors:', JSON.stringify(errors.slice(0, 10), null, 2))
+await browser.close()

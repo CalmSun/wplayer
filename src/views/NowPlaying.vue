@@ -162,7 +162,7 @@ onBeforeUnmount(() => { /* nothing */ })
     <!-- Spectrum ribbon -->
     <div class="np-bottom">
       <div class="spec-bars" aria-hidden="true">
-        <i v-for="(v, i) in player.spectrum" :key="i" :style="{ height: Math.max(4, v * 100) + '%', opacity: 0.35 + v * 0.65 }"></i>
+        <i v-for="(v, i) in player.spectrum" :key="i" :style="{ height: Math.max(4, Math.pow(v, 0.72) * 100) + '%', opacity: 0.4 + Math.min(0.6, v * 1.1) }"></i></i>
       </div>
       <div class="np-progress">
         <span class="mono time">{{ fmt(player.positionMs) }}</span>
@@ -218,7 +218,7 @@ onBeforeUnmount(() => { /* nothing */ })
 .track-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 12px; }
 .track-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
 .np-lyrics { min-width: 0; height: 100%; min-height: 0; display: flex; align-items: center; }
-.lyric-frame { position: relative; width: 100%; height: min(100%, 540px); border-radius: 28px; background: linear-gradient(160deg, var(--glass-1), transparent); border: 1px solid var(--glass-stroke); overflow: hidden; }
+.lyric-frame { position: relative; width: 100%; height: min(100%, 540px); border-radius: 28px; background: linear-gradient(165deg, rgba(10, 13, 28, 0.62), rgba(8, 10, 22, 0.42)); border: 1px solid var(--glass-stroke); overflow: hidden; backdrop-filter: blur(26px) saturate(130%); -webkit-backdrop-filter: blur(26px) saturate(130%); box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 24px 60px -30px rgba(0,0,0,0.6); }
 .lyric-frame::before, .lyric-frame::after { content: ''; position: absolute; left: 0; right: 0; height: 74px; z-index: 3; pointer-events: none; }
 .lyric-frame::before { top: 0; background: linear-gradient(to bottom, color-mix(in srgb, var(--ink-950) 70%, transparent), transparent); opacity: 0.55; }
 .lyric-frame::after { bottom: 0; background: linear-gradient(to top, color-mix(in srgb, var(--ink-950) 70%, transparent), transparent); opacity: 0.55; }
@@ -226,10 +226,10 @@ onBeforeUnmount(() => { /* nothing */ })
 .lyric-scroll { height: 100%; overflow-y: auto; padding: 0 30px; scrollbar-width: none; scroll-behavior: smooth; mask-image: linear-gradient(to bottom, transparent 0, #000 16%, #000 84%, transparent 100%); }
 .lyric-scroll::-webkit-scrollbar { display: none; }
 .lyric-pad { height: 42%; }
-.lyric-line { position: relative; padding: 9px 4px; margin: 2px 0; font-size: clamp(17px, 1.9vw, 25px); font-weight: 700; line-height: 1.42; letter-spacing: -0.01em; color: var(--text-faint); transition: color 0.45s var(--ease-out), transform 0.55s var(--ease-out), opacity 0.45s, filter 0.45s; cursor: pointer; transform-origin: left center; opacity: calc(0.95 - var(--dist) * 0.13); }
-.lyric-line:hover { color: var(--text-mid); }
-.lyric-line.near { color: var(--text-low); }
-.lyric-line.active { color: var(--text-hi); transform: scale(1.04); opacity: 1; text-shadow: 0 0 34px color-mix(in srgb, var(--accent-a) 30%, transparent); }
+.lyric-line { position: relative; padding: 9px 4px; margin: 2px 0; font-size: clamp(17px, 1.9vw, 25px); font-weight: 700; line-height: 1.42; letter-spacing: -0.01em; color: rgba(214, 222, 255, 0.36); transition: color 0.45s var(--ease-out), transform 0.55s var(--ease-out), opacity 0.45s, filter 0.45s; cursor: pointer; transform-origin: left center; opacity: calc(0.95 - var(--dist) * 0.13); }
+.lyric-line:hover { color: var(--text-hi); }
+.lyric-line.near { color: rgba(214, 222, 255, 0.52); }
+.lyric-line.active { color: #ffffff; transform: scale(1.045); opacity: 1; text-shadow: 0 0 34px color-mix(in srgb, var(--accent-a) 40%, transparent), 0 2px 12px rgba(0,0,0,0.35); }
 .lyric-line.static { font-size: 17px; font-weight: 550; color: var(--text-mid); cursor: default; transform: none; opacity: 1; padding: 7px 4px; }
 .translation { margin-top: 6px; font-size: 0.66em; font-weight: 500; color: var(--text-low); letter-spacing: 0; }
 .lyric-line.active .translation { color: var(--text-mid); }
@@ -244,7 +244,7 @@ onBeforeUnmount(() => { /* nothing */ })
 .lyric-orb { width: 86px; height: 86px; border-radius: 50%; display: grid; place-items: center; color: var(--accent-a); background: radial-gradient(circle at 35% 30%, color-mix(in srgb, var(--accent-a) 30%, transparent), color-mix(in srgb, var(--accent-b) 16%, transparent)); box-shadow: 0 0 60px -10px color-mix(in srgb, var(--accent-a) 50%, transparent); animation: breathe 4s ease-in-out infinite; }
 .np-bottom { flex-shrink: 0; display: flex; flex-direction: column; gap: 10px; padding-top: 8px; }
 .spec-bars { display: flex; align-items: flex-end; justify-content: center; gap: 4px; height: 42px; padding: 0 6%; }
-.spec-bars i { display: block; flex: 1; max-width: 14px; border-radius: 99px 99px 3px 3px; background: linear-gradient(to top, var(--accent-a), var(--accent-b) 60%, var(--accent-c)); transition: height 70ms linear; box-shadow: 0 0 10px -2px color-mix(in srgb, var(--accent-a) 50%, transparent); }
+.spec-bars i { display: block; flex: 1; max-width: 14px; border-radius: 99px 99px 3px 3px; background: linear-gradient(to top, var(--accent-a), var(--accent-b) 60%, var(--accent-c)); transition: height 70ms linear; box-shadow: 0 0 10px -2px color-mix(in srgb, var(--accent-a) 50%, transparent); min-height: 4px; }
 .np-progress { display: flex; align-items: center; gap: 12px; max-width: 760px; margin: 0 auto; width: 100%; }
 .np-progress .time { font-size: 11px; min-width: 38px; text-align: center; }
 .prog-track { flex: 1; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; }

@@ -16,11 +16,13 @@ export const useNavStore = defineStore('nav', {
     playlistId: '' as string,
     playlistTitle: '' as string,
     globalSearchSeed: 0,
+    tick: 0,
   }),
   actions: {
     go(view: ViewName, opts: { playlistId?: string; title?: string } = {}) {
       if (this.view !== view) this.previousView = this.view
       this.view = view
+      this.tick++
       if (opts.playlistId) this.playlistId = opts.playlistId
       if (opts.title !== undefined) this.playlistTitle = opts.title
       if (view !== 'playlist-detail') { /* keep */ }

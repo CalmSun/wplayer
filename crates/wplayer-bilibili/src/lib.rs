@@ -57,6 +57,17 @@ impl BilibiliClient {
             .build().expect("http client");
         Self { http, jar, wbi: Arc::new(Mutex::new(None)), cookies: Arc::new(Mutex::new(HashMap::new())) }
     }
+    /// Build a raw Cookie header from the stored cookie map (values kept as originally encoded).
+    pub fn cookie_header_value(&self) -> String {
+        let map = self.cookies.lock().unwrap();
+        let mut pairs: Vec<(String, String)> = map.iter().filter(|(k, v)| !v.is_empty() && k.as_str() != "DedeUserID__ckMd5").map(|(k, v)| (k.clone(), v.clone())).collect();
+        pairs.sort_by(|a, b| a.0.cmp(&b.0));
+        pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
+    }
+    fn with_auth(&self, req: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        let h = self.cookie_header_value();
+        if h.is_empty() { req } else { req.header("Cookie", h) }
+    }
     /// Import a Cookie header string ("SESSDATA=...; bili_jct=...") into the jar.
     pub fn set_cookie(&self, cookie: &str) {
         for part in cookie.split(';') {
@@ -68,15 +79,10 @@ impl BilibiliClient {
         *self.wbi.lock().unwrap() = None;
     }
     /// Export the current cookie map as a single header string (for persistence by the host).
-    pub fn cookie_string(&self) -> String {
-        let mut map = self.cookies.lock().unwrap().clone();
-        map.retain(|k, v| !v.is_empty() && !k.starts_with("DedeUserID"));
-        let mut pairs: Vec<(String, String)> = map.into_iter().collect(); pairs.sort_by(|a, b| a.0.cmp(&b.0));
-        pairs.into_iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ")
-    }
+    pub fn cookie_string(&self) -> String { self.cookie_header_value() }
 
     async fn get_json(&self, url: &str) -> Result<Value> {
-        let resp = self.http.get(url).header("Referer", REFERER).header("Origin", "https://www.bilibili.com").send().await.map_err(http_err)?;
+        let resp = self.with_auth(self.http.get(url).header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).send().await.map_err(http_err)?;
         let text = resp.text().await.map_err(http_err)?;
         serde_json::from_str(&text).map_err(|_| WPlayerError::Provider(format!("Bilibili 返回了非 JSON 响应: {}", text.chars().take(80).collect::<String>())))
     }
@@ -109,25 +115,50 @@ impl BilibiliClient {
     pub async fn qr_generate(&self) -> Result<QrLogin> {
         let v = self.get_json("https://passport.bilibili.com/x/passport-login/web/qrcode/generate").await?;
         if v.get("code").and_then(Value::as_i64) != Some(0) { return Err(WPlayerError::Provider(format!("生成登录二维码失败: {v}"))); }
-        Ok(QrLogin { url: v.pointer("/data/url").and_then(Value::as_str).unwrap_or("").to_string(), key: v.pointer("/data/qrcode_key").and_then(Value::as_str).unwrap_or("").to_string() })
+        let key = v.pointer("/data/qrcode_key").and_then(Value::as_str).unwrap_or("").to_string();
+        let url = v.pointer("/data/url").and_then(Value::as_str).unwrap_or("").to_string();
+        // Prime the jar with a buvid3/buvid4 so the poll request is bound to the same browser-like session.
+        let _ = self.http.get("https://api.bilibili.com/x/frontend/finger/spi").header("Referer", REFERER).send().await;
+        Ok(QrLogin { url, key })
     }
-    /// Poll QR login; on success cookies from the response are stored in the jar.
+    /// Poll QR login; on success every cookie from the poll response is stored in the jar.
     pub async fn qr_poll(&self, key: &str) -> Result<QrPoll> {
-        let resp = self.http.get(format!("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={}", urlencoding::encode(key)))
-            .header("Referer", REFERER).send().await.map_err(http_err)?;
-        let mut extra_cookie: Vec<String> = Vec::new();
-        for sc in resp.headers().get_all(reqwest::header::SET_COOKIE).iter() { if let Ok(s) = sc.to_str() { if let Some(kv) = s.split(';').next() { if kv.contains('=') { extra_cookie.push(kv.to_string()); } } } }
-        let v: Value = resp.json().await.map_err(http_err)?;
+        let resp = self.with_auth(self.http.get(format!("https://passport.bilibili.com/x/passport-login/web/qrcode/poll?qrcode_key={}", urlencoding::encode(key)))
+            .header("Referer", REFERER).header("Origin", "https://www.bilibili.com")).send().await.map_err(http_err)?;
+        let mut set_cookies: Vec<String> = Vec::new();
+        for sc in resp.headers().get_all(reqwest::header::SET_COOKIE).iter() { if let Ok(s) = sc.to_str() { if let Some(kv) = s.split(';').next() { if kv.contains('=') { set_cookies.push(kv.to_string()); } } } }
+        let status = resp.status();
+        let text = resp.text().await.map_err(http_err)?;
+        let v: Value = serde_json::from_str(&text).map_err(|_| WPlayerError::Provider(format!("登录状态返回非 JSON: {}", text.chars().take(120).collect::<String>())))?;
         let code = v.pointer("/data/code").and_then(Value::as_i64).unwrap_or(-1);
         let message = v.pointer("/data/message").and_then(Value::as_str).unwrap_or("").to_string();
         if code == 0 {
-            if let Some(u) = v.pointer("/data/url").and_then(Value::as_str) { if let Some(q) = u.split('?').nth(1) { for kv in q.split('&') { if kv.starts_with("DedeUserID=") || kv.starts_with("SESSDATA=") || kv.starts_with("bili_jct=") { extra_cookie.push(kv.to_string()); } } } }
-            for c in &extra_cookie { self.set_cookie(c); }
+            // The refresh URL carries the authoritative SESSDATA / DedeUserID / bili_jct values (URL-encoded).
+            if let Some(u) = v.pointer("/data/url").and_then(Value::as_str) {
+                if let Some(q) = u.split('?').nth(1) {
+                    for kv in q.split('&') {
+                        if kv.starts_with("DedeUserID=") || kv.starts_with("SESSDATA=") || kv.starts_with("bili_jct=") || kv.starts_with("DedeUserID__ckMd5=") || kv.starts_with("sid=") {
+                            set_cookies.push(kv.to_string());
+                        }
+                    }
+                }
+            }
+            // Prefer the decoded values for the auth cookies.
+            for c in &set_cookies {
+                let (k, raw) = c.split_once('=').unwrap_or((c.as_str(), ""));
+                // Keep the raw (percent-encoded) value for the manual Cookie header; decoded value is only used for the jar.
+                let decoded = urlencoding::decode(raw).map(|s| s.to_string()).unwrap_or_else(|_| raw.to_string());
+                let _ = decoded;
+                self.cookies.lock().unwrap().insert(k.to_string(), raw.to_string());
+            }
+            let _ = status;
+            // bilibili also requires buvid3 for some account endpoints
+            let _ = self.http.get("https://api.bilibili.com/x/frontend/finger/spi").header("Referer", REFERER).send().await;
         }
         Ok(QrPoll { code, message, logged_in: code == 0 })
     }
     /// Logout locally (drop cookies and WBI cache).
-    pub fn logout(&self) { *self.wbi.lock().unwrap() = None; self.cookies.lock().unwrap().clear(); for kv in ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"] { self.jar.add_cookie_str(&format!("{kv}=; Max-Age=0; Path=/; Domain=.bilibili.com"), &"https://api.bilibili.com/".parse().unwrap()); } }
+    pub fn logout(&self) { *self.wbi.lock().unwrap() = None; self.cookies.lock().unwrap().clear(); for kv in ["SESSDATA", "bili_jct", "DedeUserID", "DedeUserID__ckMd5"] { let _ = self.jar.add_cookie_str(&format!("{kv}=; Max-Age=0; Path=/; Domain=.bilibili.com"), &"https://api.bilibili.com/".parse().unwrap()); } }
 
     // ── Discovery ─────────────────────────────────────────────────────
     /// Popular videos (hot feed).
@@ -230,6 +261,37 @@ impl BilibiliClient {
         Ok(PlayInfo { quality, accept_quality, accept_desc, videos: vec![], audios: vec![], progressive })
     }
 
+    /// Probe which progressive (muxed MP4) qualities are actually available for the current session.
+    /// Uses the quality list returned by the API (accept_quality / accept_description) and verifies each.
+    pub async fn progressive_qualities(&self, bvid: &str, cid: i64, preferred_qn: u32) -> Result<Vec<QualityOption>> {
+        // First request to learn the advertised qualities.
+        let base = self.playurl_progressive(bvid, cid, preferred_qn).await?;
+        let mut advertised: Vec<(u32, String)> = base.accept_quality.iter().zip(base.accept_desc.iter().cloned()).map(|(q, d)| (*q, d)).collect();
+        if advertised.is_empty() { advertised = vec![(64, "高清 720P".into()), (16, "流畅 360P".into())]; }
+        // Only request the top and bottom advertised qualities to keep latency low.
+        advertised.sort_by(|a, b| b.0.cmp(&a.0));
+        let mut picks: Vec<(u32, String)> = Vec::new();
+        if let Some(top) = advertised.first() { picks.push(top.clone()); }
+        if let Some(low) = advertised.last() { if advertised.len() > 1 && low.0 != picks[0].0 { picks.push(low.clone()); } }
+        // Also include the preferred quality if it is advertised but not top/bottom.
+        if !picks.iter().any(|(q, _)| *q == preferred_qn) { if let Some(p) = advertised.iter().find(|(q, _)| *q == preferred_qn) { picks.push(p.clone()); } }
+        fn option_from(info: &PlayInfo, requested: u32, label: &str) -> Option<QualityOption> {
+            let first = info.progressive.first()?;
+            if first.url.is_empty() { return None; }
+            let id = if info.quality != 0 { info.quality } else { requested };
+            let real_label = info.accept_quality.iter().zip(info.accept_desc.iter()).find(|(q, _)| **q == id).map(|(_, d)| d.clone()).unwrap_or_else(|| label.to_string());
+            Some(QualityOption { qn: id, label: real_label, size_mb: first.codecs.clone(), mime: first.mime_type.clone() })
+        }
+        let mut out: Vec<QualityOption> = Vec::new();
+        if let Some(o) = option_from(&base, preferred_qn, "") { out.push(o); }
+        for (qn, label) in picks {
+            if out.iter().any(|o| o.qn == qn) { continue; }
+            if let Ok(info) = self.playurl_progressive(bvid, cid, qn).await { if let Some(o) = option_from(&info, qn, &label) { if !out.iter().any(|x| x.qn == o.qn) { out.push(o); } } }
+        }
+        out.sort_by(|a, b| b.qn.cmp(&a.qn));
+        Ok(out)
+    }
+
     // ── Danmaku & subtitles ───────────────────────────────────────────
     /// Fetch all danmaku segments for a cid and return sorted by time.
     pub async fn danmaku(&self, cid: i64, duration_ms: u64) -> Result<Vec<Danmaku>> {
@@ -285,6 +347,10 @@ pub struct VideoDetail { pub item: MediaItem, pub aid: i64, pub desc: String, pu
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StreamInfo { pub url: String, pub backup_urls: Vec<String>, pub codecs: String, pub codecid: u32, pub mime_type: String, pub width: u32, pub height: u32, pub bandwidth: u64, pub id: u32, pub frame_rate: String }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QualityOption { pub qn: u32, pub label: String, pub size_mb: String, pub mime: String }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -49,7 +49,7 @@ function resetTilt() { artTilt.value = { x: 0, y: 0 } }
 function toggleTranslation() { showTranslation.value = !showTranslation.value; localStorage.setItem('wplayer.showTranslation', showTranslation.value ? '1' : '0') }
 function toggleRoman() { showRoman.value = !showRoman.value; localStorage.setItem('wplayer.showRoman', showRoman.value ? '1' : '0') }
 function shiftOffset(ms: number) { player.setLyricOffset(player.lyricOffsetMs + ms) }
-async function close() { player.fullPlayerOpen = false; if (nav.isFullscreen) await nav.toggleFullPlayer() }
+async function close() { if (nav.isFullscreen) await nav.toggleFullPlayer(); player.backToPages() }
 async function goFullscreen() { await nav.toggleFullPlayer() }
 function jumpLyric(i: number) { const l = lines.value[i]; if (l) void player.seek(Math.max(0, l.startMs - player.lyricOffsetMs)) }
 function fmt(ms: number) { const s = Math.floor(Math.max(0, ms) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
@@ -118,7 +118,6 @@ onBeforeUnmount(() => { /* nothing */ })
           </div>
           <div class="track-actions">
             <button v-if="player.current.source === 'netease'" class="btn sm" :class="{ primary: !likedNow }" @click="toggleLike"><Heart :size="14" :fill="likedNow ? 'currentColor' : 'none'" /> {{ likedNow ? '已喜欢' : '喜欢' }}</button>
-            <button v-if="isVideoItem" class="btn sm" @click="player.audioModeForVideo = !player.audioModeForVideo"><AudioLines :size="14" /> {{ player.audioModeForVideo ? '切回画面' : '只听模式' }}</button>
             <button class="btn sm" @click="nav.toggleQueue()"><ListMusic :size="14" /> 队列 {{ player.queue.length }}</button>
             <button v-if="player.current.webUrl" class="btn sm ghost" @click="api.openExternal(player.current.webUrl!).catch(() => {})">查看原页 ↗</button>
           </div>
@@ -162,7 +161,7 @@ onBeforeUnmount(() => { /* nothing */ })
     <!-- Spectrum ribbon -->
     <div class="np-bottom">
       <div class="spec-bars" aria-hidden="true">
-        <i v-for="(v, i) in player.spectrum" :key="i" :style="{ height: Math.max(4, Math.pow(v, 0.72) * 100) + '%', opacity: 0.4 + Math.min(0.6, v * 1.1) }"></i></i>
+        <i v-for="(v, i) in player.spectrum" :key="i" :style="{ height: Math.max(4, Math.pow(v, 0.72) * 100) + '%', opacity: 0.4 + Math.min(0.6, v * 1.1) }"></i>
       </div>
       <div class="np-progress">
         <span class="mono time">{{ fmt(player.positionMs) }}</span>

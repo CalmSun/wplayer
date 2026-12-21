@@ -56,7 +56,7 @@ async function loadMine() {
   try { recommendedSongs.value = await api.neRecommendSongs() } catch { /* requires login */ }
 }
 function setQuality(q: string) { quality.value = q; localStorage.setItem('wplayer.neteaseQuality', q); player.toast('已切换网易云音质偏好：' + (qualities.find((x) => x.v === q)?.l ?? q), 'success') }
-async function loginOut() { await api.neLogout().catch(() => {}); await library.refreshNeteaseAccount(); player.toast('已退出网易云音乐', 'info') }
+async function loginOut() { try { await api.neLogout(); player.toast('已退出网易云音乐，可扫码登录其他账号', 'success') } catch (e) { player.toast((e as Error).message, 'error') } library.likedIds = []; await library.refreshNeteaseAccount() }
 const account = computed(() => library.neteaseAccount)
 
 onMounted(async () => { await ne.init(); if (account.value) void loadMine() })

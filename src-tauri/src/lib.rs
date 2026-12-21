@@ -87,25 +87,7 @@ fn audio_load(state: St<'_>, path: String, track_id: String, autoplay: bool, sta
     state.audio.load(req);
     Ok(())
 }
-#[tauri::command]
-fn audio_play(state: St<'_>) { state.audio.play(); }
-#[tauri::command]
-fn audio_pause(state: St<'_>) { state.audio.pause(); }
-#[tauri::command]
-fn audio_toggle(state: St<'_>) { state.audio.toggle(); }
-#[tauri::command]
-fn audio_stop(state: St<'_>) { state.audio.stop(); }
-#[tauri::command]
-fn audio_seek(state: St<'_>, ms: u64) { state.audio.seek(ms); }
-#[tauri::command]
-fn audio_set_volume(state: St<'_>, volume: f32) { state.audio.set_volume(volume); }
-#[tauri::command]
-fn audio_status(state: St<'_>) -> wplayer_core::AudioStatus { state.audio.status() }
-#[tauri::command]
-fn audio_spectrum(state: St<'_>) -> Vec<f32> { state.audio.spectrum() }
-
-/// Download a remote audio stream (e.g. a NetEase CDN URL or local proxy) into the app cache,
-/// then hand the local file to the Rust audio engine (rodio needs a seekable file).
+/// Download a remote audio stream (e.g. a NetEase CDN URL) into the app cache, then hand the local file to the Rust engine.
 #[tauri::command]
 async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>, ext: Option<String>) -> Result<String, String> {
     let cache_dir = state.data_dir.join("audio-cache");
@@ -127,6 +109,22 @@ async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: 
     state.audio.load(req);
     Ok(path.to_string_lossy().to_string())
 }
+#[tauri::command]
+fn audio_play(state: St<'_>) { state.audio.play(); }
+#[tauri::command]
+fn audio_pause(state: St<'_>) { state.audio.pause(); }
+#[tauri::command]
+fn audio_toggle(state: St<'_>) { state.audio.toggle(); }
+#[tauri::command]
+fn audio_stop(state: St<'_>) { state.audio.stop(); }
+#[tauri::command]
+fn audio_seek(state: St<'_>, ms: u64) { state.audio.seek(ms); }
+#[tauri::command]
+fn audio_set_volume(state: St<'_>, volume: f32) { state.audio.set_volume(volume); }
+#[tauri::command]
+fn audio_status(state: St<'_>) -> wplayer_core::AudioStatus { state.audio.status() }
+#[tauri::command]
+fn audio_spectrum(state: St<'_>) -> Vec<f32> { state.audio.spectrum() }
 
 // ── NetEase ─────────────────────────────────────────────────────────────
 #[tauri::command]
@@ -156,7 +154,11 @@ async fn ne_account(state: St<'_>) -> Result<Option<wplayer_netease::Account>, S
 #[tauri::command]
 async fn ne_qr_key(state: St<'_>) -> Result<wplayer_netease::QrSession, String> { state.netease.qr_key().await.map_err(err) }
 #[tauri::command]
-async fn ne_qr_check(state: St<'_>, key: String) -> Result<wplayer_netease::QrStatus, String> { state.netease.qr_check(&key).await.map_err(err) }
+async fn ne_qr_check(state: St<'_>, key: String) -> Result<wplayer_netease::QrStatus, String> {
+    let r = state.netease.qr_check(&key).await.map_err(err)?;
+    if r.logged_in { state.persist_netease_cookie(); }
+    Ok(r)
+}
 #[tauri::command]
 async fn ne_login_phone(state: St<'_>, phone: String, password: String, countrycode: Option<String>) -> Result<wplayer_netease::Account, String> {
     let acc = state.netease.login_cellphone(&phone, &password, countrycode.as_deref().unwrap_or("86")).await.map_err(err)?;
@@ -164,7 +166,12 @@ async fn ne_login_phone(state: St<'_>, phone: String, password: String, countryc
     Ok(acc)
 }
 #[tauri::command]
-async fn ne_logout(state: St<'_>) -> Result<(), String> { state.netease.logout().await.map_err(err) }
+async fn ne_logout(state: St<'_>) -> Result<(), String> {
+    // Clear local state first so logout always succeeds even if the remote call fails.
+    state.netease.logout().await.map_err(err)?;
+    state.clear_secret("netease");
+    Ok(())
+}
 #[tauri::command]
 async fn ne_like(state: St<'_>, id: i64, like: bool) -> Result<(), String> { state.netease.like(id, like).await.map_err(err) }
 #[tauri::command]
@@ -186,9 +193,16 @@ async fn bili_search(state: St<'_>, keyword: String, limit: Option<u32>, page: O
 #[tauri::command]
 async fn bili_view(state: St<'_>, bvid: String) -> Result<wplayer_bilibili::VideoDetail, String> { state.bilibili.view(&bvid).await.map_err(err) }
 #[tauri::command]
-async fn bili_playurl(state: St<'_>, bvid: String, cid: i64, qn: Option<u32>, progressive: Option<bool>) -> Result<wplayer_bilibili::PlayInfo, String> {
-    if progressive.unwrap_or(false) { state.bilibili.playurl_progressive(&bvid, cid, qn.unwrap_or(64)).await.map_err(err) } else { state.bilibili.playurl(&bvid, cid, qn.unwrap_or(80)).await.map_err(err) }
+async fn bili_playurl(state: St<'_>, bvid: String, cid: i64, qn: Option<u32>, progressive: Option<bool>) -> Result<serde_json::Value, String> {
+    let info = if progressive.unwrap_or(false) {
+        state.bilibili.playurl_progressive(&bvid, cid, qn.unwrap_or(64)).await.map_err(err)?
+    } else {
+        state.bilibili.playurl(&bvid, cid, qn.unwrap_or(80)).await.map_err(err)?
+    };
+    serde_json::to_value(info).map_err(err)
 }
+#[tauri::command]
+async fn bili_qualities(state: St<'_>, bvid: String, cid: i64, preferred: Option<u32>) -> Result<Vec<wplayer_bilibili::QualityOption>, String> { state.bilibili.progressive_qualities(&bvid, cid, preferred.unwrap_or(64)).await.map_err(err) }
 #[tauri::command]
 async fn bili_danmaku(state: St<'_>, cid: i64, duration_ms: Option<u64>) -> Result<Vec<wplayer_bilibili::Danmaku>, String> { state.bilibili.danmaku(cid, duration_ms.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
@@ -206,7 +220,7 @@ async fn bili_qr_poll(state: St<'_>, key: String) -> Result<wplayer_bilibili::Qr
     Ok(r)
 }
 #[tauri::command]
-async fn bili_logout(state: St<'_>) -> Result<(), String> { state.bilibili.logout(); state.persist_bilibili_cookie(); Ok(()) }
+async fn bili_logout(state: St<'_>) -> Result<(), String> { state.bilibili.logout(); state.clear_secret("bilibili"); Ok(()) }
 
 /// Register an upstream URL with the loopback media proxy (adds Referer/UA/Cookie, streams Range).
 #[tauri::command]
@@ -243,11 +257,10 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("wplayer"));
             let _ = std::fs::create_dir_all(&data_dir);
-            let (state, proxy) = AppState::init(&data_dir);
+            let (state, _) = AppState::init(&data_dir);
             app.manage(Arc::new(state));
             // Push audio status + spectrum to the UI at ~20 fps while the webview exists.
             let handle = app.handle().clone();
-            let proxy_state = proxy;
             tauri::async_runtime::spawn(async move {
                 let mut last_state = String::new();
                 let mut ticker = tokio::time::interval(std::time::Duration::from_millis(50));
@@ -263,7 +276,6 @@ pub fn run() {
                     if matches!(status.state, wplayer_core::AudioState::Playing | wplayer_core::AudioState::Paused) {
                         let _ = handle.emit("audio://spectrum", st.audio.spectrum());
                     }
-                    let _ = &proxy_state;
                 }
             });
             if let Some(win) = main_window(app) { let _ = win.show(); }
@@ -275,7 +287,7 @@ pub fn run() {
             playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
             audio_load, audio_load_url, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
             ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_logout, ne_like, ne_likelist, ne_comments, ne_cloud_drive, ne_user_playlists,
-            bili_popular, bili_ranking, bili_search, bili_view, bili_playurl, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
+            bili_popular, bili_ranking, bili_search, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
             proxy_url, fetch_cover, open_external
         ])
         .run(tauri::generate_context!())

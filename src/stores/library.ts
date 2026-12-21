@@ -57,7 +57,7 @@ export const useLibraryStore = defineStore('library', {
       try { const rep = await api.scanConfigured(); await this.refresh(); return rep } finally { this.scanning = false }
     },
     async refreshNeteaseAccount() {
-      try { this.neteaseAccount = await api.neAccount(); if (this.neteaseAccount) await this.refreshLikes() } catch { /* ignore */ }
+      try { this.neteaseAccount = await api.neAccount(); if (this.neteaseAccount) await this.refreshLikes(); else this.likedIds = [] } catch { this.neteaseAccount = null; this.likedIds = [] }
     },
     async refreshLikes() { if (!this.neteaseAccount) return; try { this.likedIds = await api.neLikelist(this.neteaseAccount.uid) } catch { /* ignore */ } },
     async refreshBiliNav() { try { this.biliNav = await api.biliNav() } catch { this.biliNav = null } },

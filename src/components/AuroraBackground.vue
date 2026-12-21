@@ -1,14 +1,17 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { usePlayerStore } from '@/stores/player'
 
 const player = usePlayerStore()
+// While the video stage is visible the aurora canvas is hidden behind an opaque video layer:
+// skip the heavy per-frame painting to leave the GPU/compositor to the video.
 const canvas = ref<HTMLCanvasElement | null>(null)
 let raf = 0
 let t = 0
 let mouse = { x: 0.5, y: 0.4 }
 let sm = { x: 0.5, y: 0.4 }
 let running = true
+let lastDraw = 0
 
 function onMove(e: PointerEvent) { mouse = { x: e.clientX / window.innerWidth, y: e.clientY / window.innerHeight } }
 
@@ -22,11 +25,14 @@ function parseColor(c: string): [number, number, number] {
   return [f(0), f(8), f(4)]
 }
 
-function draw() {
+function draw(now = 0) {
   if (!running) return
   raf = requestAnimationFrame(draw)
+  if (now - lastDraw < 30) return
+  lastDraw = now
   const cv = canvas.value
   if (!cv) return
+  if (player.stage === 'video' || document.documentElement.dataset.theme === 'light' && false) { return }
   const ctx = cv.getContext('2d', { alpha: false })
   if (!ctx) return
   const dpr = Math.min(window.devicePixelRatio || 1, 1.5)
@@ -103,6 +109,7 @@ function draw() {
 }
 
 function onVis() { running = !document.hidden; if (running) raf = requestAnimationFrame(draw) }
+watch(() => player.stage, (st) => { if (st !== 'video' && running) { lastDraw = 0 } })
 onMounted(() => { window.addEventListener('pointermove', onMove, { passive: true }); document.addEventListener('visibilitychange', onVis); raf = requestAnimationFrame(draw) })
 onBeforeUnmount(() => { running = false; cancelAnimationFrame(raf); window.removeEventListener('pointermove', onMove); document.removeEventListener('visibilitychange', onVis) })
 </script>

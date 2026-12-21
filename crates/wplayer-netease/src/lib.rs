@@ -113,19 +113,31 @@ impl NeteaseClient {
     // ── Login ─────────────────────────────────────────────────────────
     /// Request a QR login key; render url as a QR code in the UI.
     pub async fn qr_key(&self) -> Result<QrSession> {
+        // 1) SDK eapi path
         let q = Query::new().param("timestamp", &now_ms().to_string());
-        let resp = self.client().login_qr_key(&q).await.map_err(net_err)?;
-        let key = resp.body.get("unikey").and_then(Value::as_str).ok_or_else(|| prov_err("missing unikey"))?.to_string();
-        Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key })
+        if let Ok(resp) = self.client().login_qr_key(&q).await {
+            if let Some(key) = resp.body.get("unikey").and_then(Value::as_str).filter(|k| !k.is_empty()) {
+                return Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() });
+            }
+        }
+        // 2) weapi fallback (eapi is frequently risk-controlled)
+        let body = self.fallback("/login/qrcode/unikey", serde_json::json!({"type": 3}), false).await?;
+        let key = body.get("unikey").and_then(Value::as_str).or_else(|| body.pointer("/data/unikey").and_then(Value::as_str)).filter(|k| !k.is_empty())
+            .ok_or_else(|| prov_err(format!("获取二维码 key 失败: {body}")))?;
+        Ok(QrSession { url: format!("https://music.163.com/login?codekey={key}"), key: key.to_string() })
     }
     /// Poll QR login state: 800 expired, 801 waiting, 802 scanned, 803 success.
     pub async fn qr_check(&self, key: &str) -> Result<QrStatus> {
         let q = Query::new().param("key", key).param("timestamp", &now_ms().to_string());
-        let resp = self.client().login_qr_check(&q).await.map_err(net_err)?;
-        let code = resp.body.get("code").and_then(Value::as_i64).unwrap_or(0) as i32;
-        let message = resp.body.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+        let body = match self.client().login_qr_check(&q).await {
+            Ok(resp) if resp.body.get("code").and_then(Value::as_i64).is_some() && resp.body.get("code").and_then(Value::as_i64) != Some(404) => resp.body,
+            _ => self.fallback("/login/qrcode/client/login", serde_json::json!({"key": key, "type": 3}), false).await?,
+        };
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(0) as i32;
+        let message = body.get("message").and_then(Value::as_str).unwrap_or("").to_string();
         if code == 803 {
-            if let Some(cookie) = resp.body.get("cookie").and_then(Value::as_str) {
+            if let Some(cookie) = body.get("cookie").and_then(Value::as_str) {
+                // Merge the new cookie parts with any existing state.
                 let mut g = self.inner.lock().unwrap();
                 let mut merged = cookie.to_string();
                 if let Some(old) = &g.cookie { for part in old.split(';') { let k = part.trim().split('=').next().unwrap_or(""); if !k.is_empty() && !merged.contains(&format!("{k}=")) { merged.push_str("; "); merged.push_str(part.trim()); } } }
@@ -156,17 +168,26 @@ impl NeteaseClient {
         }
         self.account().await
     }
-    /// Current logged-in account (profile + VIP type).
+    /// Current logged-in account (profile + VIP type). Tries the SDK eapi path, then weapi.
     pub async fn account(&self) -> Result<Account> {
         let q = Query::new().param("timestamp", &now_ms().to_string());
-        let resp = self.client().user_account(&q).await.map_err(net_err)?;
-        self.absorb(&resp);
-        let body = &resp.body;
-        let profile = body.get("profile").or_else(|| body.get("data").and_then(|d| d.get("profile"))).ok_or_else(|| WPlayerError::AuthRequired("not logged in".into()))?;
+        let mut body = match self.client().user_account(&q).await { Ok(resp) => resp.body, Err(_) => Value::Null };
+        let profile_ok = |b: &Value| b.get("profile").map(|p| !p.is_null()).unwrap_or(false) || b.pointer("/data/profile").map(|p| !p.is_null()).unwrap_or(false);
+        if !profile_ok(&body) {
+            if let Ok(b) = self.fallback("/w/nuser/account/get", serde_json::json!({}), false).await { body = b; }
+        }
+        let profile = body.get("profile").filter(|p| !p.is_null()).or_else(|| body.pointer("/data/profile").filter(|p| !p.is_null())).ok_or_else(|| WPlayerError::AuthRequired("not logged in".into()))?;
         Ok(Account { uid: profile.get("userId").and_then(Value::as_i64).unwrap_or(0), nickname: profile.get("nickname").and_then(Value::as_str).unwrap_or("").to_string(),
             avatar_url: profile.get("avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(), vip_type: body.get("account").and_then(|a| a.get("vipType")).and_then(Value::as_i64).unwrap_or(0) as i32 })
     }
-    pub async fn logout(&self) -> Result<()> { let _ = self.call("/logout", serde_json::json!({})).await; self.set_cookie(None); if let Some(path) = self.inner.lock().unwrap().cookie_path.clone() { let _ = std::fs::remove_file(path); } Ok(()) }
+    /// Clear the session locally. The remote logout call is best-effort and time-boxed.
+    pub async fn logout(&self) -> Result<()> {
+        self.set_cookie(None);
+        let path = self.inner.lock().unwrap().cookie_path.clone();
+        if let Some(p) = path { let _ = std::fs::remove_file(p); }
+        let _ = tokio::time::timeout(std::time::Duration::from_secs(4), self.call("/logout", serde_json::json!({}))).await;
+        Ok(())
+    }
 
     // ── Discovery ─────────────────────────────────────────────────────
     /// Song search via cloudsearch, with fallback to older endpoints.

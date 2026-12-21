@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, watchEffect } from 'vue'
+import { onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
+import { useRoute } from 'vue-router'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
 import { useNavStore } from '@/stores/nav'
@@ -18,13 +19,15 @@ import LoginModal from '@/components/LoginModal.vue'
 const player = usePlayerStore()
 const library = useLibraryStore()
 const nav = useNavStore()
-const booted = ref(false)
-const showLogin = ref(false)
+const route = useRoute()
+const loginOpen = ref(false)
 const loginProvider = ref<'netease' | 'bilibili'>('netease')
+function openLogin(provider: 'netease' | 'bilibili') { loginProvider.value = provider; loginOpen.value = true }
 
-function openLogin(provider: 'netease' | 'bilibili') { loginProvider.value = provider; showLogin.value = true }
+// Any navigation away from the overlays returns to the routed pages (playback keeps running).
+watch(() => nav.tick, () => { if (player.stage !== 'pages') player.backToPages() })
+watch(() => route.fullPath, () => { if (player.stage !== 'pages' && !player.isVideo) player.backToPages() })
 
-// Keyboard shortcuts
 function onKey(e: KeyboardEvent) {
   const tag = (e.target as HTMLElement)?.tagName
   const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable
@@ -39,8 +42,15 @@ function onKey(e: KeyboardEvent) {
     case 'ArrowUp': if (e.altKey) { e.preventDefault(); void player.setVolume(player.volume + 0.05) } break
     case 'ArrowDown': if (e.altKey) { e.preventDefault(); void player.setVolume(player.volume - 0.05) } break
     case 'm': case 'M': void player.toggleMute(); break
-    case 'f': case 'F': nav.toggleFullPlayer(); break
-    case 'Escape': if (player.fullPlayerOpen) player.fullPlayerOpen = false; else if (nav.paletteOpen) nav.paletteOpen = false; else if (nav.queueOpen) nav.queueOpen = false; break
+    case 'f': case 'F':
+      if (player.current && !player.isVideo) { if (player.stage !== 'now') player.openNowStage(); void nav.toggleFullPlayer() }
+      break
+    case 'Escape':
+      if (nav.paletteOpen) nav.paletteOpen = false
+      else if (loginOpen.value) loginOpen.value = false
+      else if (player.stage === 'now' || player.stage === 'video') { if (nav.isFullscreen) void nav.toggleFullPlayer(); player.backToPages() }
+      else if (nav.queueOpen) nav.queueOpen = false
+      break
   }
 }
 
@@ -50,8 +60,6 @@ onMounted(async () => {
   player.restoreHistory()
   void player.init()
   await Promise.allSettled([library.init(), nav.init()])
-  booted.value = true
-  // Fullscreen state sync for the full-player overlay
   try {
     if ('__TAURI_INTERNALS__' in window) {
       const { getCurrentWindow } = await import('@tauri-apps/api/window')
@@ -77,26 +85,34 @@ watchEffect(() => {
 </script>
 
 <template>
-  <div class="app-shell" :class="{ 'is-video': player.isVideo && player.current }">
+  <div class="app-shell" :class="{ 'is-video': player.stage === 'video' && player.isVideo }">
     <AuroraBackground />
     <TitleBar @login="openLogin" />
 
     <div class="app-body">
       <SideNav v-if="nav.sidebarVisible" @login="openLogin" />
       <main class="app-main">
-        <VideoStage v-if="player.current && player.isVideo" />
-        <NowPlaying v-else-if="player.fullPlayerOpen && player.current" />
-        <router-view v-else />
+        <!-- Routed pages stay mounted (and keep scroll/filter state) while overlays are shown. -->
+        <div class="pages-layer" v-show="player.stage === 'pages'">
+          <router-view v-slot="{ Component }">
+            <keep-alive>
+              <component :is="Component" />
+            </keep-alive>
+          </router-view>
+        </div>
+        <!-- Stages stay mounted while a video is loaded so playback survives browsing other pages; v-show only hides them. -->
+        <NowPlaying v-if="player.stage === 'now' && player.current && !player.isVideo" />
+        <VideoStage v-if="player.current && player.isVideo" v-show="player.stage === 'video'" />
       </main>
       <Transition name="slide-left">
         <QueuePanel v-if="nav.queueOpen" />
       </Transition>
     </div>
 
-    <MiniLyricBar v-if="!player.fullPlayerOpen && player.current" />
+    <MiniLyricBar v-if="player.stage !== 'now' && player.current && !player.isVideo" />
     <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
     <CommandPalette />
-    <LoginModal v-if="showLogin" :initial-provider="loginProvider" @close="showLogin = false" />
+    <LoginModal v-if="loginOpen" :initial-provider="loginProvider" @close="loginOpen = false" />
     <ToastHost />
   </div>
 </template>
@@ -105,6 +121,7 @@ watchEffect(() => {
 .app-shell { position: relative; height: 100vh; width: 100vw; display: flex; flex-direction: column; overflow: hidden; isolation: isolate; }
 .app-body { position: relative; z-index: 2; flex: 1; min-height: 0; display: flex; }
 .app-main { flex: 1; min-width: 0; min-height: 0; position: relative; overflow: hidden; }
+.pages-layer { position: absolute; inset: 0; }
 .slide-left-enter-active, .slide-left-leave-active { transition: transform 0.34s var(--ease-out), opacity 0.34s var(--ease-out); }
 .slide-left-enter-from, .slide-left-leave-to { transform: translateX(40px); opacity: 0; }
 </style>

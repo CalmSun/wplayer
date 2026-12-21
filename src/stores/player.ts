@@ -1,8 +1,10 @@
 import { defineStore } from 'pinia'
-import { api, listen, isTauri, type AudioStatus, type LyricLine, type Lyrics, type MediaItem, type Track, type VideoItem, type Danmaku } from '@/api'
+import { markRaw } from 'vue'
+import { api, listen, isTauri, type AudioStatus, type LyricLine, type Lyrics, type MediaItem, type Track, type VideoItem, type Danmaku, type QualityOption } from '@/api'
 import { paletteFromImage, FALLBACK_PALETTE, type Palette } from '@/lib/palette'
 
 export type RepeatMode = 'off' | 'all' | 'one'
+export type StageMode = 'pages' | 'now' | 'video'
 export interface Toast { id: number; kind: 'info' | 'success' | 'error'; text: string }
 
 function trackToItem(t: Track): MediaItem {
@@ -11,6 +13,7 @@ function trackToItem(t: Track): MediaItem {
 function videoToItem(v: VideoItem): MediaItem {
   return { id: v.id, source: 'local', kind: 'video', title: v.title, subtitle: v.format + ' 本地视频', artists: [], album: null, coverUrl: null, durationMs: v.durationMs, badges: ['本地视频', v.format], nativeId: v.id, webUrl: null, localPath: v.filePath }
 }
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms))
 
 export const usePlayerStore = defineStore('player', {
   state: () => ({
@@ -33,16 +36,16 @@ export const usePlayerStore = defineStore('player', {
     palette: { ...FALLBACK_PALETTE } as Palette,
     toasts: [] as Toast[],
     history: [] as MediaItem[],
+    // Non-reactive heavy objects (DOM elements / large arrays) are wrapped with markRaw in actions.
     videoEl: null as HTMLVideoElement | null,
-    videoObjectUrl: '' as string,
     videoResolving: false,
     danmaku: [] as Danmaku[],
     danmakuOn: true,
-    audioModeForVideo: false, // "listen only" mode for video items
-    fullPlayerOpen: false,
+    qualities: [] as QualityOption[],
+    qualityQn: 0,
+    /** Which stage is on screen. 'pages' shows the router view; 'now' shows the lyric stage; 'video' shows the video stage. */
+    stage: 'pages' as StageMode,
     _toastSeq: 1,
-    _startedAt: 0,
-    _pendingSeek: 0,
     _endedLock: false,
   }),
   getters: {
@@ -50,6 +53,7 @@ export const usePlayerStore = defineStore('player', {
     isVideo(state): boolean { const c = this.current; return !!c && c.kind === 'video' },
     progress(state): number { return state.durationMs > 0 ? Math.min(1, state.positionMs / state.durationMs) : 0 },
     activeLyric(state): LyricLine | null { return state.activeLine >= 0 ? state.lyrics?.lines[state.activeLine] ?? null : null },
+    qualityLabel(state): string { return state.qualities.find((q) => q.qn === state.qualityQn)?.label ?? '' },
   },
   actions: {
     toast(text: string, kind: Toast['kind'] = 'info') {
@@ -61,15 +65,13 @@ export const usePlayerStore = defineStore('player', {
     async init() {
       if (!isTauri()) return
       await listen<AudioStatus>('audio://status', (s) => this.onAudioStatus(s))
-      await listen<number[]>('audio://spectrum', (arr) => { this.spectrum = arr })
-      try {
-        const s = await api.audioStatus(); this.onAudioStatus(s); this.volume = s.volume || this.volume
-      } catch { /* engine not ready yet */ }
+      await listen<number[]>('audio://spectrum', (arr) => { if (this.stage === 'now' || this.stage === 'pages') this.spectrum = arr })
+      try { const s = await api.audioStatus(); this.onAudioStatus(s); this.volume = s.volume || this.volume } catch { /* engine not ready yet */ }
     },
 
     onAudioStatus(s: AudioStatus) {
-      // Ignore engine updates belonging to a previously loaded track while a new one is resolving.
-      if (this.isVideo && !this.audioModeForVideo) return
+      // While a video is the current item, the Rust audio engine is idle and its late events must not override video state.
+      if (this.isVideo) return
       if (s.trackId && this.current && s.trackId !== this.current.id && s.state !== 'idle' && s.state !== 'stopped') return
       this.engineState = s.state
       if (s.durationMs > 0) this.durationMs = s.durationMs
@@ -90,12 +92,22 @@ export const usePlayerStore = defineStore('player', {
       if (idx !== this.activeLine) this.activeLine = idx
     },
 
+    // ── Stage / navigation ──────────────────────────────────────────────
+    /** Open the lyric / now-playing stage for the current audio track. */
+    openNowStage() { if (!this.current) return; if (this.isVideo) { this.stage = 'video'; return } this.stage = 'now' },
+    /** Leave any overlay stage and return to the normal routed pages. Playback continues. */
+    backToPages() { this.stage = 'pages' },
+    /** Show the video stage again for the current video item. */
+    showVideoStage() { if (this.isVideo) this.stage = 'video' },
+    /** Video "back" button: video keeps playing in the background while the pages are shown. */
+    leaveVideoStage() { if (this.stage === 'video') this.stage = 'pages' },
+    attachVideo(el: HTMLVideoElement | null) { this.videoEl = el ? markRaw(el) : null },
+
     // ── Queue management ────────────────────────────────────────────────
     async playItem(item: MediaItem, opts: { startMs?: number; autoplay?: boolean } = {}) {
       const existing = this.queue.findIndex((q) => q.id === item.id)
       if (existing >= 0) this.index = existing
       else {
-        // Insert after current when playing from a list, otherwise append.
         if (this.index >= 0 && this.index < this.queue.length - 1) { this.queue.splice(this.index + 1, 0, item); this.index += 1 }
         else { this.queue.push(item); this.index = this.queue.length - 1 }
       }
@@ -110,7 +122,7 @@ export const usePlayerStore = defineStore('player', {
       if (!items.length) return
       if (next && this.index >= 0) this.queue.splice(this.index + 1, 0, ...items)
       else this.queue.push(...items)
-      this.toast(`已加入播放队列 · ${items.length} 首`, 'success')
+      this.toast(`已加入播放队列 · \${items.length} 首`, 'success')
     },
     removeFromQueue(i: number) {
       if (i < 0 || i >= this.queue.length) return
@@ -129,31 +141,44 @@ export const usePlayerStore = defineStore('player', {
     async startCurrent(startMs = 0, autoplay = true) {
       const item = this.current
       if (!item) return
+      const wasVideo = this.isVideo
       this.playing = autoplay
       this.loading = true
       this.positionMs = startMs
       this.durationMs = item.durationMs || 0
       this.activeLine = -1
       this.lyrics = null
-      this.audioModeForVideo = false
-      this._pendingSeek = startMs
-      this.teardownVideo()
-      if (item.kind === 'video') { await api.audioStop().catch(() => {}) }
+      this.qualities = []
+      this.qualityQn = 0
       void this.applyPalette(item)
       this.remember(item)
       try {
-        if (item.source === 'local') {
-          if (item.kind === 'video') await this.startLocalVideo(item, startMs, autoplay)
-          else await this.startRustAudio(item, startMs, autoplay, item.localPath ?? '', item.durationMs)
-        } else if (item.source === 'netease') {
-          await this.startRustAudio(item, startMs, autoplay, '', item.durationMs)
-        } else if (item.source === 'bilibili') {
-          await this.startBilibili(item, startMs, autoplay)
+        if (item.kind === 'video') {
+          // Video: bring the video stage to front, stop the Rust audio engine, then resolve and play.
+          this.stage = 'video'
+          if (!wasVideo || !this.videoEl) await api.audioStop().catch(() => {})
+          await this.waitForVideoEl()
+          this.teardownVideo()
+          if (item.source === 'local') await this.startLocalVideo(item, startMs, autoplay)
+          else if (item.source === 'bilibili') await this.startBilibili(item, startMs, autoplay)
+          else throw new Error('不支持的视频来源')
+        } else {
+          if (this.stage === 'video') this.stage = 'pages'
+          this.teardownVideo()
+          if (wasVideo) await api.audioStop().catch(() => {})
+          if (item.source === 'local') await this.startRustAudio(item, startMs, autoplay, item.localPath ?? '', item.durationMs)
+          else if (item.source === 'netease') await this.startRustAudio(item, startMs, autoplay, '', item.durationMs)
         }
       } catch (e) {
         this.loading = false; this.playing = false
         this.toast((e as Error).message || '播放失败', 'error')
       }
+    },
+
+    async waitForVideoEl(timeoutMs = 4000) {
+      const t0 = Date.now()
+      while (!this.videoEl && Date.now() - t0 < timeoutMs) await sleep(30)
+      if (!this.videoEl) throw new Error('视频舞台尚未就绪')
     },
 
     async startRustAudio(item: MediaItem, startMs: number, autoplay: boolean, localPath: string, durationMs: number) {
@@ -165,7 +190,7 @@ export const usePlayerStore = defineStore('player', {
         const quality = (localStorage.getItem('wplayer.neteaseQuality') || 'exhigh')
         const resolved = await api.neSongUrl(id, quality)
         if (resolved.trial) this.toast('当前账号仅可试听该歌曲片段', 'info')
-        if (this.current?.id !== item.id) return // user skipped while resolving
+        if (this.current?.id !== item.id) return
         this.loading = true
         this.playing = autoplay
         void this.loadLyrics(item)
@@ -173,9 +198,8 @@ export const usePlayerStore = defineStore('player', {
         await api.audioLoadUrl(resolved.url, item.id, autoplay, startMs, durationMs || undefined, ['mp3', 'flac', 'm4a', 'aac', 'ogg', 'wav'].includes(ext) ? ext : 'mp3')
         await api.audioSetVolume(this.volume)
         return
-      } else {
-        void this.loadLyrics(item)
       }
+      void this.loadLyrics(item)
       await api.audioLoad(path, item.id, autoplay, startMs, durationMs || undefined)
       await api.audioSetVolume(this.volume)
     },
@@ -186,18 +210,17 @@ export const usePlayerStore = defineStore('player', {
         if (item.source === 'netease') {
           const id = Number(item.nativeId ?? item.id.replace('ne:', ''))
           const lyr = await api.neLyric(id)
-          if (this.current?.id === item.id) { this.lyrics = lyr; this.updateActiveLine() }
+          if (this.current?.id === item.id) { this.lyrics = markRaw(lyr); this.updateActiveLine() }
         } else if (item.source === 'local') {
-          this.lyrics = await loadLocalLyrics(item)
-          this.updateActiveLine()
+          const lyr = await loadLocalLyrics(item)
+          if (this.current?.id === item.id) { this.lyrics = lyr ? markRaw(lyr) : null; this.updateActiveLine() }
         }
       } catch { /* lyrics are optional */ } finally { this.lyricsLoading = false }
     },
 
     async startLocalVideo(item: MediaItem, startMs: number, autoplay: boolean) {
       const el = this.videoEl
-      if (!el) { this.toast('视频舞台尚未就绪', 'error'); return }
-      this.teardownVideo()
+      if (!el) throw new Error('视频舞台尚未就绪')
       if (!isTauri() || !item.localPath) throw new Error('需要在桌面端播放本地视频')
       const { convertFileSrc } = await import('@tauri-apps/api/core')
       el.src = convertFileSrc(item.localPath)
@@ -205,7 +228,7 @@ export const usePlayerStore = defineStore('player', {
       await this.playVideoElement(el, startMs, autoplay)
     },
 
-    async startBilibili(item: MediaItem, startMs: number, autoplay: boolean) {
+    async startBilibili(item: MediaItem, startMs: number, autoplay: boolean, opts: { qn?: number } = {}) {
       if (!isTauri()) throw new Error('需要在桌面端播放 B 站视频')
       const el = this.videoEl
       if (!el) throw new Error('视频舞台尚未就绪')
@@ -216,18 +239,34 @@ export const usePlayerStore = defineStore('player', {
         let duration = item.durationMs
         if (!cid) { const d = await api.biliView(bvid); cid = d.item.cid ?? 0; duration = d.item.durationMs; item.cid = cid; item.durationMs = duration }
         if (this.current?.id !== item.id) return
-        const info = await api.biliPlayurl(bvid, cid, 80, true)
+        const qn = opts.qn ?? (this.qualityQn || 64)
+        const info = await api.biliPlayurl(bvid, cid, qn, true)
         if (this.current?.id !== item.id) return
-        const stream = info.progressive[0] ?? (await api.biliPlayurl(bvid, cid, 80, false)).progressive[0]
+        const stream = info.progressive[0]
         if (!stream) throw new Error('该视频暂未返回可直接播放的 MP4 流（可能需要登录或仅提供 DASH）')
         const local = await api.proxyUrl(stream.url, 'https://www.bilibili.com/')
-        this.teardownVideo()
-        el.src = local; el.load()
+        this.qualityQn = info.quality || qn
         this.durationMs = duration || this.durationMs
+        this.teardownVideo(false)
+        el.src = local; el.load()
         await this.playVideoElement(el, startMs, autoplay)
-        // Danmaku (optional, non-blocking)
-        api.biliDanmaku(cid, duration).then((list) => { if (this.current?.id === item.id) this.danmaku = list }).catch(() => { this.danmaku = [] })
+        // Probe available qualities & fetch danmaku in the background (do not block playback).
+        const itemId = item.id
+        api.biliQualities(bvid, cid, this.qualityQn).then((list) => { if (this.current?.id === itemId) this.qualities = markRaw(list) }).catch(() => {})
+        api.biliDanmaku(cid, duration).then((list) => { if (this.current?.id === itemId) this.danmaku = markRaw(list) }).catch(() => { if (this.current?.id === itemId) this.danmaku = [] })
       } finally { this.videoResolving = false; this.loading = false }
+    },
+
+    async setBilibiliQuality(qn: number) {
+      const item = this.current
+      if (!item || item.source !== 'bilibili') return
+      const el = this.videoEl
+      const t = el ? Math.round(el.currentTime * 1000) : this.positionMs
+      const wasPlaying = el ? !el.paused : this.playing
+      if (qn === this.qualityQn && el && el.src) { this.toast('已经是当前清晰度', 'info'); return }
+      const label = this.qualities.find((q) => q.qn === qn)?.label ?? String(qn)
+      this.toast(`正在切换到 \${label}…`, 'info')
+      try { await this.startBilibili(item, t, wasPlaying, { qn }) } catch (e) { this.toast((e as Error).message, 'error') }
     },
 
     async playVideoElement(el: HTMLVideoElement, startMs: number, autoplay: boolean) {
@@ -242,10 +281,10 @@ export const usePlayerStore = defineStore('player', {
       this.playing = autoplay && !el.paused
     },
 
-    teardownVideo() {
+    teardownVideo(clearDanmaku = true) {
       const el = this.videoEl
       if (el) { try { el.pause(); el.removeAttribute('src'); el.load() } catch { /* ignore */ } }
-      this.danmaku = []
+      if (clearDanmaku) { this.danmaku = []; this.qualities = [] }
     },
 
     async applyPalette(item: MediaItem) {
@@ -271,23 +310,21 @@ export const usePlayerStore = defineStore('player', {
     async toggle() {
       const item = this.current
       if (!item) return
-      if (this.isVideo && !this.audioModeForVideo) {
+      if (this.isVideo) {
         const el = this.videoEl
         if (!el) return
-        if (el.paused) { await el.play().catch(() => {}) } else { el.pause() }
-        this.playing = !el.paused
+        if (el.paused) { await el.play().catch(() => {}); this.playing = !el.paused } else { el.pause(); this.playing = false }
         return
       }
       if (this.engineState === 'idle' || this.engineState === 'stopped' || this.engineState === 'ended') { await this.startCurrent(this.positionMs, true); return }
       await api.audioToggle()
     },
-    async pause() { if (this.isVideo && !this.audioModeForVideo) { this.videoEl?.pause(); this.playing = false } else { await api.audioPause() } },
-    async play() { if (this.isVideo && !this.audioModeForVideo) { await this.videoEl?.play().catch(() => {}); this.playing = true } else { await api.audioPlay() } },
+    async pause() { if (this.isVideo) { this.videoEl?.pause(); this.playing = false } else { await api.audioPause() } },
+    async play() { if (this.isVideo) { await this.videoEl?.play().catch(() => {}); this.playing = true } else { await api.audioPlay() } },
     async seek(ms: number) {
       ms = Math.max(0, Math.min(ms, this.durationMs || ms))
       this.positionMs = ms
-      this._pendingSeek = ms
-      if (this.isVideo && !this.audioModeForVideo) { if (this.videoEl) this.videoEl.currentTime = ms / 1000 }
+      if (this.isVideo) { if (this.videoEl) this.videoEl.currentTime = ms / 1000 }
       else await api.audioSeek(ms)
       this.updateActiveLine()
     },
@@ -305,7 +342,7 @@ export const usePlayerStore = defineStore('player', {
     },
     async next(auto = false) {
       if (!this.queue.length) return
-      if (auto && this.repeat === 'one') { await this.seek(0); await api.audioSeek(0); if (this.isVideo && this.videoEl) { this.videoEl.currentTime = 0; await this.videoEl.play().catch(() => {}) } else { await api.audioPlay() } return }
+      if (auto && this.repeat === 'one') { if (this.isVideo) { if (this.videoEl) { this.videoEl.currentTime = 0; await this.videoEl.play().catch(() => {}) } } else { await api.audioSeek(0); await api.audioPlay() } return }
       if (this.shuffle && this.queue.length > 1) {
         let n = this.index; while (n === this.index) n = Math.floor(Math.random() * this.queue.length)
         this.index = n
@@ -328,6 +365,7 @@ export const usePlayerStore = defineStore('player', {
     async stopAll() {
       this.teardownVideo(); await api.audioStop().catch(() => {})
       this.playing = false; this.positionMs = 0; this.engineState = 'stopped'; this.spectrum.fill(0)
+      if (this.stage === 'video') this.stage = 'pages'
     },
     cycleRepeat() { this.repeat = this.repeat === 'off' ? 'all' : this.repeat === 'all' ? 'one' : 'off' },
     toggleShuffle() { this.shuffle = !this.shuffle },
@@ -337,7 +375,7 @@ export const usePlayerStore = defineStore('player', {
   },
 })
 
-/** Load sidecar .lrc / .yrc file for a local track through Tauri's fs plugin-less asset protocol. */
+/** Load sidecar .lrc / .yrc file for a local track through Tauri's asset protocol. */
 async function loadLocalLyrics(item: MediaItem): Promise<Lyrics | null> {
   const p = item.localPath ?? ''
   if (!p || !isTauri()) return null

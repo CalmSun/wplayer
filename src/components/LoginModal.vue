@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import QRCode from 'qrcode'
-import { X, Cloud, Tv, RefreshCw, Smartphone, ShieldCheck, LoaderCircle, CheckCircle2, LogOut } from 'lucide-vue-next'
+import { X, Cloud, Tv, RefreshCw, Smartphone, ShieldCheck, LoaderCircle, CheckCircle2, LogOut, ScanLine, AlertCircle } from 'lucide-vue-next'
 import { api } from '@/api'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
@@ -21,21 +21,31 @@ const busy = ref(false)
 const errorMsg = ref('')
 const mode = ref<'qr' | 'phone'>('qr')
 let pollTimer = 0
+let pollFailures = 0
+let generation = 0
 
 async function startQr() {
   stopPoll()
-  qrState.value = 'loading'; qrDataUrl.value = ''; qrKey.value = ''; errorMsg.value = ''
+  const gen = ++generation
+  qrState.value = 'loading'; qrDataUrl.value = ''; qrKey.value = ''; errorMsg.value = ''; pollFailures = 0
+  statusText.value = '正在生成登录二维码…'
   try {
     if (provider.value === 'netease') {
-      const s = await api.neQrKey(); qrKey.value = s.key
+      const s = await api.neQrKey()
+      if (gen !== generation) return
+      qrKey.value = s.key
       qrDataUrl.value = await QRCode.toDataURL(s.url, { width: 420, margin: 1, color: { dark: '#05070f', light: '#ffffff' }, errorCorrectionLevel: 'M' })
+      if (gen !== generation) return
       statusText.value = '请使用网易云音乐 App 扫码登录'; qrState.value = 'waiting'
-      pollTimer = window.setInterval(pollNetease, 2200)
+      pollTimer = window.setInterval(pollNetease, 1800)
     } else {
-      const s = await api.biliQrGenerate(); qrKey.value = s.key
+      const s = await api.biliQrGenerate()
+      if (gen !== generation) return
+      qrKey.value = s.key
       qrDataUrl.value = await QRCode.toDataURL(s.url, { width: 420, margin: 1, color: { dark: '#05070f', light: '#ffffff' }, errorCorrectionLevel: 'M' })
+      if (gen !== generation) return
       statusText.value = '请使用哔哩哔哩 App 扫码登录'; qrState.value = 'waiting'
-      pollTimer = window.setInterval(pollBili, 2400)
+      pollTimer = window.setInterval(pollBili, 1800)
     }
   } catch (e) { qrState.value = 'error'; errorMsg.value = (e as Error).message || '二维码生成失败'; statusText.value = '二维码生成失败' }
 }
@@ -43,31 +53,39 @@ async function pollNetease() {
   if (!qrKey.value || qrState.value === 'success') return
   try {
     const r = await api.neQrCheck(qrKey.value)
+    pollFailures = 0
     if (r.code === 800) { qrState.value = 'expired'; statusText.value = '二维码已过期，请刷新'; stopPoll() }
     else if (r.code === 801) { statusText.value = '等待扫码…' }
     else if (r.code === 802) { qrState.value = 'scanned'; statusText.value = '已扫码，请在手机上确认登录' }
     else if (r.code === 803 || r.loggedIn) {
       qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
       await library.refreshNeteaseAccount()
-      player.toast(`已登录网易云音乐 · ${r.account?.nickname ?? ''}`, 'success')
+      player.toast(`已登录网易云音乐 · \${r.account?.nickname ?? ''}`, 'success')
       window.setTimeout(() => emit('close'), 700)
-    }
-  } catch { /* transient poll failure, keep trying */ }
+    } else if (r.code !== 0) { statusText.value = r.message || '等待扫码…' }
+  } catch (e) {
+    pollFailures++
+    if (pollFailures >= 3) { errorMsg.value = (e as Error).message || '登录状态查询失败'; statusText.value = '轮询登录状态失败，将继续重试' }
+  }
 }
 async function pollBili() {
   if (!qrKey.value || qrState.value === 'success') return
   try {
     const r = await api.biliQrPoll(qrKey.value)
-    if (r.code === 86038) { qrState.value = 'expired'; statusText.value = '二维码已过期，请刷新'; stopPoll() }
+    pollFailures = 0
+    if (r.code === 86038 || r.code === 86039) { qrState.value = 'expired'; statusText.value = '二维码已过期，请刷新'; stopPoll() }
     else if (r.code === 86101) { statusText.value = '等待扫码…' }
     else if (r.code === 86090) { qrState.value = 'scanned'; statusText.value = '已扫码，请在手机上确认登录' }
     else if (r.code === 0 || r.loggedIn) {
       qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
       await library.refreshBiliNav()
-      player.toast(`已登录哔哩哔哩 · ${library.biliNav?.uname ?? ''}`, 'success')
+      player.toast(`已登录哔哩哔哩 · \${library.biliNav?.uname ?? ''}`, 'success')
       window.setTimeout(() => emit('close'), 700)
-    }
-  } catch { /* keep trying */ }
+    } else { statusText.value = r.message || '等待扫码…' }
+  } catch (e) {
+    pollFailures++
+    if (pollFailures >= 3) { errorMsg.value = (e as Error).message || '登录状态查询失败'; statusText.value = '轮询登录状态失败，将继续重试' }
+  }
 }
 async function phoneLogin() {
   if (!phone.value.trim() || !password.value) { errorMsg.value = '请输入手机号与密码'; return }
@@ -76,18 +94,23 @@ async function phoneLogin() {
     const acc = await api.neLoginPhone(phone.value.trim(), password.value)
     qrState.value = 'success'; statusText.value = '登录成功'
     await library.refreshNeteaseAccount()
-    player.toast(`已登录网易云音乐 · ${acc.nickname}`, 'success')
+    player.toast(`已登录网易云音乐 · \${acc.nickname}`, 'success')
     window.setTimeout(() => emit('close'), 600)
   } catch (e) { errorMsg.value = (e as Error).message || '登录失败' } finally { busy.value = false }
 }
 function stopPoll() { if (pollTimer) { window.clearInterval(pollTimer); pollTimer = 0 } }
 watch(provider, () => { mode.value = 'qr'; void startQr() })
 onMounted(() => { void startQr() })
-onBeforeUnmount(stopPoll)
+onBeforeUnmount(() => { generation++; stopPoll() })
 async function logout() {
-  try { if (provider.value === 'netease') { await api.neLogout(); await library.refreshNeteaseAccount() } else { await api.biliLogout(); await library.refreshBiliNav() } player.toast('已退出登录', 'success'); emit('close') } catch (e) { errorMsg.value = (e as Error).message }
+  try {
+    if (provider.value === 'netease') { await api.neLogout(); await library.refreshNeteaseAccount(); library.likedIds = []; player.toast('已退出网易云音乐，可重新扫码登录其他账号', 'success') }
+    else { await api.biliLogout(); await library.refreshBiliNav(); player.toast('已退出哔哩哔哩', 'success') }
+    emit('close')
+  } catch (e) { errorMsg.value = (e as Error).message }
 }
 const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.neteaseAccount : !!library.biliNav?.loggedIn)
+const accountName = computed(() => provider.value === 'netease' ? library.neteaseAccount?.nickname : library.biliNav?.uname)
 </script>
 
 <template>
@@ -98,7 +121,7 @@ const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.netea
         <div class="login-head">
           <div class="eyebrow mono">ACCOUNT</div>
           <h2>连接你的声源</h2>
-          <p class="muted">登录后可同步歌单、喜欢、评论与个人推荐。凭据仅保存在本机系统凭据库。</p>
+          <p class="muted">登录后可同步歌单、喜欢、评论与个人推荐。凭据仅保存在本机。</p>
         </div>
         <div class="tabs">
           <button class="tab" :class="{ on: provider === 'netease' }" @click="provider = 'netease'"><Cloud :size="16" /> 网易云音乐</button>
@@ -107,11 +130,11 @@ const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.netea
 
         <div v-if="isLoggedIn" class="already">
           <CheckCircle2 :size="34" />
-          <div>
-            <h3>{{ provider === 'netease' ? library.neteaseAccount?.nickname : library.biliNav?.uname }} 已登录</h3>
-            <p class="muted">你的会话已安全保存在本机。</p>
+          <div class="grow" style="min-width:0">
+            <h3 class="ellipsis">当前账号：{{ accountName }}</h3>
+            <p class="muted">如需切换到其他账号，请先退出当前登录，再重新扫码。</p>
           </div>
-          <button class="btn sm danger" @click="logout"><LogOut :size="14" /> 退出登录</button>
+          <button class="btn sm danger" @click="logout"><LogOut :size="14" /> 退出并切换账号</button>
         </div>
         <template v-else>
           <div class="mode-row" v-if="provider === 'netease'">
@@ -128,14 +151,16 @@ const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.netea
               <div v-if="qrState === 'success'" class="qr-overlay success"><CheckCircle2 :size="46" /></div>
             </div>
             <div class="qr-info">
-              <div class="status" :class="qrState"><LoaderCircle v-if="qrState === 'loading' || qrState === 'waiting'" :size="15" class="spin" /><ShieldCheck v-else :size="16" /><span>{{ statusText }}</span></div>
+              <div class="status" :class="qrState">
+                <LoaderCircle v-if="qrState === 'loading' || qrState === 'waiting'" :size="15" class="spin" /><ScanLine v-else-if="qrState === 'scanned'" :size="16" /><ShieldCheck v-else :size="16" /><span>{{ statusText }}</span>
+              </div>
               <ol class="steps">
-                <li>打开 <b>{{ provider === 'netease' ? '网易云音乐' : '哔哩哔哩' }}</b> 手机 App</li>
-                <li>点击扫一扫，扫描左侧二维码</li>
-                <li>在手机上确认授权，即可自动登录</li>
+                <li>打开 <b>{{ provider === 'netease' ? '网易云音乐' : '哔哩哔哩' }}</b> 手机 App，点击扫一扫</li>
+                <li>扫描左侧二维码，并在手机上确认授权</li>
+                <li>状态会自动变为「已扫码」→「登录成功」，无需刷新</li>
               </ol>
-              <button class="btn sm" @click="startQr"><RefreshCw :size="14" /> 重新生成</button>
-              <p class="note muted">若二维码无法加载或接口触发风控，请稍后重试；游客模式下搜索、榜单、歌词与大部分试听仍可用。</p>
+              <button class="btn sm" @click="startQr"><RefreshCw :size="14" /> 重新生成二维码</button>
+              <p class="note muted">若二维码显示过期请点击刷新；游客模式下搜索、榜单、歌词与大部分试听仍可用。</p>
             </div>
           </div>
           <div v-else class="phone-area">
@@ -144,7 +169,7 @@ const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.netea
             <button class="btn primary" :disabled="busy" @click="phoneLogin"><LoaderCircle v-if="busy" :size="15" class="spin" /> 登录</button>
             <p class="note muted">密码经 MD5 后加密传输，只发送给网易云官方接口，不会保存在本机。</p>
           </div>
-          <div v-if="errorMsg" class="error">{{ errorMsg }}</div>
+          <div v-if="errorMsg" class="error"><AlertCircle :size="14" /> {{ errorMsg }}</div>
         </template>
       </div>
     </div>
@@ -153,7 +178,7 @@ const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.netea
 
 <style scoped>
 .login-backdrop { position: fixed; inset: 0; z-index: 160; background: rgba(3,5,12,0.6); backdrop-filter: blur(10px); display: grid; place-items: center; }
-.login { position: relative; width: min(600px, 92vw); border-radius: 30px; padding: 30px 32px 28px; box-shadow: var(--shadow-deep); }
+.login { position: relative; width: min(620px, 92vw); border-radius: 30px; padding: 30px 32px 28px; box-shadow: var(--shadow-deep); }
 .close-btn { position: absolute; right: 16px; top: 16px; }
 .eyebrow { font-size: 10.5px; letter-spacing: 0.24em; color: var(--accent-a); font-weight: 600; }
 .login-head h2 { margin: 6px 0 6px; font-size: 26px; font-weight: 750; letter-spacing: -0.02em; }
@@ -175,14 +200,14 @@ const isLoggedIn = computed(() => provider.value === 'netease' ? !!library.netea
 .qr-info { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; align-items: flex-start; }
 .status { display: inline-flex; align-items: center; gap: 7px; font-size: 13.5px; font-weight: 600; color: var(--text-hi); }
 .status.success { color: var(--accent-a); }
+.status.scanned { color: var(--accent-a); }
 .steps { margin: 0; padding-left: 18px; font-size: 12.5px; color: var(--text-mid); line-height: 1.9; }
 .note { margin: 0; font-size: 11.5px; line-height: 1.6; }
 .phone-area { display: flex; flex-direction: column; gap: 12px; max-width: 360px; }
 .field { display: flex; align-items: center; gap: 8px; color: var(--text-low); }
 .field .input { user-select: text; }
-.error { margin-top: 12px; color: #ff8a9c; font-size: 12.5px; }
+.error { display: flex; align-items: center; gap: 6px; margin-top: 12px; color: #ff8a9c; font-size: 12.5px; }
 .already { display: flex; align-items: center; gap: 14px; padding: 16px; border-radius: 18px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--accent-a); }
-.already h3 { margin: 0 0 2px; font-size: 16px; color: var(--text-hi); }
+.already h3 { margin: 0 0 2px; font-size: 15px; color: var(--text-hi); }
 .already p { margin: 0; font-size: 12.5px; }
-.already .grow { flex: 1; }
 </style>

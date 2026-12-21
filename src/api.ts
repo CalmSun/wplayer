@@ -33,6 +33,7 @@ export interface BiliNav { loggedIn: boolean; uname: string; mid: number; face: 
 export interface StreamInfo { url: string; backupUrls: string[]; codecs: string; codecid: number; mimeType: string; width: number; height: number; bandwidth: number; id: number; frameRate: string }
 export interface PlayInfo { quality: number; acceptQuality: number[]; acceptDesc: string[]; videos: StreamInfo[]; audios: StreamInfo[]; progressive: StreamInfo[] }
 export interface Danmaku { timeMs: number; mode: number; color: number; fontSize: number; text: string }
+export interface QualityOption { qn: number; label: string; sizeMb: string; mime: string }
 export interface SubtitleInfo { lan: string; lanDoc: string; url: string }
 export interface VideoDetail { item: MediaItem; aid: number; desc: string; pages: { cid: number; page: number; title: string; durationMs: number }[] }
 export interface QrSession { key: string; url: string }
@@ -115,6 +116,7 @@ export const api = {
   biliSearch: (keyword: string, limit = 24, page = 1) => invoke<MediaItem[]>('bili_search', { keyword, limit, page }),
   biliView: (bvid: string) => invoke<VideoDetail>('bili_view', { bvid }),
   biliPlayurl: (bvid: string, cid: number, qn = 80, progressive = false) => invoke<PlayInfo>('bili_playurl', { bvid, cid, qn, progressive }),
+  biliQualities: (bvid: string, cid: number, preferred = 64) => invoke<QualityOption[]>('bili_qualities', { bvid, cid, preferred }),
   biliDanmaku: (cid: number, durationMs = 0) => invoke<Danmaku[]>('bili_danmaku', { cid, durationMs }),
   biliSubtitles: (bvid: string, cid: number, aid: number) => invoke<SubtitleInfo[]>('bili_subtitles', { bvid, cid, aid }),
   biliSubtitle: (url: string) => invoke<Lyrics>('bili_subtitle', { url }),

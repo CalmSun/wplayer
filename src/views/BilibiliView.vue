@@ -38,7 +38,7 @@ async function doSearch() {
 function play(item: MediaItem) { void player.playItem(item) }
 function enqueue(item: MediaItem) { player.enqueue([item], true) }
 function playAll() { const list = tab.value === 'ranking' ? ranking.value : tab.value === 'search' ? results.value : popular.value; if (list.length) void player.playQueue(list, 0) }
-async function logout() { await api.biliLogout().catch(() => {}); await library.refreshBiliNav(); player.toast('已退出哔哩哔哩', 'info') }
+async function logout() { try { await api.biliLogout(); player.toast('已退出哔哩哔哩', 'success') } catch (e) { player.toast((e as Error).message, 'error') } await library.refreshBiliNav() }
 const navInfo = computed(() => library.biliNav)
 onMounted(() => { void load() })
 </script>

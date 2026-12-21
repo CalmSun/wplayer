@@ -54,29 +54,15 @@ async function toggleLike() {
   if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可收藏喜欢的歌曲', 'info'); return }
   try { const next = !likedNow.value; await api.neLike(isNeteaseId.value, next); await library.refreshLikes(); player.toast(next ? '已添加到「我喜欢的音乐」' : '已取消喜欢', 'success') } catch (e) { player.toast((e as Error).message, 'error') }
 }
-async function toggleVideo() {
-  // Switch between video stage and audio-only ("listen") mode for the current item.
-  player.audioModeForVideo = !player.audioModeForVideo
-  if (player.audioModeForVideo) {
-    const t = player.videoEl?.currentTime ?? 0
-    player.teardownVideo()
-    const item = player.current
-    if (!item) return
-    if (item.source === 'local' && item.localPath) { await player.startRustAudio(item, Math.round(t * 1000), true, item.localPath, item.durationMs) }
-    else if (item.source === 'bilibili') {
-      // Audio-only: reuse the Rust engine on the proxied progressive MP4's audio track is not decodable by rodio; instead keep the video element visible but shrink it.
-      player.audioModeForVideo = false; player.toast('B 站视频请使用画面模式或画中画', 'info')
-    }
-  }
-}
-function goFull() { if (!player.fullPlayerOpen) player.fullPlayerOpen = true; else void nav.toggleFullPlayer() }
+function toggleStage() { if (!player.current) return; if (player.isVideo) { player.stage === 'video' ? player.backToPages() : player.showVideoStage() } else { player.stage === 'now' ? player.backToPages() : player.openNowStage() } }
+function goFull() { if (player.stage === 'now') { void nav.toggleFullPlayer() } else if (player.current && !player.isVideo) { player.openNowStage() } }
 onMounted(() => { /* state comes from store */ })
 </script>
 
 <template>
   <footer class="playerbar" :class="{ compact: !!player.current && player.isVideo }">
     <div class="pb-left">
-      <div class="cover" :class="{ spinning: player.playing && !player.isVideo }" @click="player.fullPlayerOpen = !player.fullPlayerOpen; if (player.fullPlayerOpen) nav.go('home')" :title="player.fullPlayerOpen ? '收起播放页' : '打开正在播放'">
+      <div class="cover" :class="{ spinning: player.playing && !player.isVideo }" @click="toggleStage()" :title="player.stage === 'now' ? '收起播放页' : '打开正在播放'">
         <Transition name="cover-fade" mode="out-in">
           <img v-if="current?.coverUrl" :key="current.id" :src="current.coverUrl" alt="" referrerpolicy="no-referrer" />
           <div v-else class="cover-fallback" :key="current?.id || 'none'">
@@ -131,7 +117,7 @@ onMounted(() => { /* state comes from store */ })
 
     <div class="pb-right">
       <span v-if="player.current" class="fmt-badge mono">{{ player.engineState === 'playing' ? 'LIVE' : '' }}</span>
-      <button class="icon-btn" title="频谱 / 歌词" @click="player.fullPlayerOpen = !player.fullPlayerOpen; if (player.fullPlayerOpen) nav.go('home')"><Mic2 :size="17" /></button>
+      <button class="icon-btn" title="频谱 / 歌词" :class="{ active: player.stage === 'now' }" @click="toggleStage()"><Mic2 :size="17" /></button>
       <button class="icon-btn" title="播放队列" :class="{ active: nav.queueOpen }" @click="nav.toggleQueue()"><ListMusic :size="17" /></button>
       <div class="vol">
         <button class="icon-btn" :title="player.muted ? '取消静音 (M)' : '静音 (M)'" @click="player.toggleMute()">

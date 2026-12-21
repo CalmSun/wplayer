@@ -1,67 +1,125 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, MessageSquareOff, ArrowLeft, Heart, LoaderCircle, RotateCcw } from 'lucide-vue-next'
+import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
-import { api } from '@/api'
+import { api, type Danmaku } from '@/api'
+import { DanmakuRenderer, DEFAULT_DANMAKU_OPTIONS, type DanmakuOptions } from '@/lib/danmaku'
 
 const player = usePlayerStore()
 const nav = useNavStore()
 const library = useLibraryStore()
 const wrap = ref<HTMLDivElement | null>(null)
 const videoRef = ref<HTMLVideoElement | null>(null)
+const dmCanvas = ref<HTMLCanvasElement | null>(null)
 const controlsVisible = ref(true)
 const subtitles = ref<{ lan: string; lanDoc: string; url: string }[]>([])
 const activeSub = ref<string>('')
 const subText = ref('')
 const subLines = ref<{ startMs: number; endMs?: number | null; text: string }[]>([])
+const detailDesc = ref('')
+const descOpen = ref(false)
+const qualityOpen = ref(false)
+const dmSettingsOpen = ref(false)
+const rateOpen = ref(false)
+const rates = [0.75, 1, 1.25, 1.5, 2]
+const rate = ref(1)
+const stats = ref({ fps: 0, dropped: 0, width: 0, height: 0 })
+const dmOpts = ref<DanmakuOptions>({ ...DEFAULT_DANMAKU_OPTIONS, ...loadDmOptions() })
 let hideTimer = 0
 let lastMove = 0
-const descOpen = ref(false)
-const detailDesc = ref('')
+let renderer: DanmakuRenderer | null = null
+let statsTimer = 0
+let fpsRaf = 0
+let lastFrameAt = 0
+let frames = 0
+let fpsWindowStart = 0
+let ro: ResizeObserver | null = null
+
+function loadDmOptions(): Partial<DanmakuOptions> { try { return JSON.parse(localStorage.getItem('wplayer.danmakuOpts') || '{}') } catch { return {} } }
+function saveDmOptions() { try { localStorage.setItem('wplayer.danmakuOpts', JSON.stringify(dmOpts.value)); } catch { /* ignore */ } }
+function applyDmOptions() { renderer?.setOptions(dmOpts.value); saveDmOptions() }
 
 const current = computed(() => player.current)
 const isBili = computed(() => current.value?.source === 'bilibili')
 const isNetease = computed(() => current.value?.source === 'netease')
-const likedNow = computed(() => isNetease.value && library.likedIds.includes(Number(current.value?.nativeId ?? current.value?.id.replace('ne:', ''))))
-const elapsed = computed(() => player.positionMs / 1000)
+const likedNow = computed(() => isNetease.value && (library.likedIds as number[]).includes(Number(current.value?.nativeId ?? current.value?.id.replace('ne:', ''))))
+const qualityOptions = computed(() => player.qualities)
+const currentQualityLabel = computed(() => player.qualityLabel || (current.value?.badges?.[0] ?? '自动'))
 
 onMounted(() => {
-  player.videoEl = videoRef.value
-  if (player.current) { void startFromCurrent(0) }
-  window.addEventListener('mousemove', wake)
-})
-onBeforeUnmount(() => { window.removeEventListener('mousemove', wake); if (player.videoEl === videoRef.value) player.videoEl = null; player.teardownVideo() })
-
-async function startFromCurrent(startMs: number) {
-  const c = player.current
-  if (!c) return
-  if (c.source === 'local' && c.localPath) { try { await player.startLocalVideo(c, startMs, true) } catch (e) { player.toast((e as Error).message, 'error') } }
-  else if (c.source === 'bilibili') {
+  if (videoRef.value) player.attachVideo(videoRef.value)
+  if (dmCanvas.value) {
     try {
-      await player.startBilibili(c, startMs, true)
-      const bvid = c.nativeId ?? c.id.replace('bili:', '')
-      if (c.cid) {
-        const d = await api.biliView(bvid).catch(() => null)
-        detailDesc.value = d?.desc ?? ''
-        const subs = await api.biliSubtitles(bvid, c.cid, d?.aid ?? 0).catch(() => [])
-        subtitles.value = subs
-        if (subs.length) { activeSub.value = subs[0].url; const lyr = await api.biliSubtitle(subs[0].url).catch(() => null); subLines.value = lyr?.lines ?? [] }
-      }
-    } catch (e) { player.toast((e as Error).message, 'error') }
+      renderer = new DanmakuRenderer(dmCanvas.value, (_fps, low) => { if (low) player.toast('检测到帧率偏低，已自动降低弹幕密度', 'info') })
+      renderer.setOptions(dmOpts.value)
+    } catch { renderer = null }
+  }
+  ro = new ResizeObserver(() => { renderer?.resize() })
+  if (dmCanvas.value) ro.observe(dmCanvas.value)
+  window.addEventListener('mousemove', wake)
+  window.addEventListener('keydown', onKey)
+  // Keep the canvas renderer attached to the current video element and data.
+  watch(() => player.danmaku, (list) => { renderer?.setData(list as Danmaku[]) }, { immediate: true })
+  watch(() => player.danmakuOn, (on) => { if (!on) renderer?.clear() })
+  if (videoRef.value && renderer) { renderer.attach(videoRef.value); renderer.start() }
+  startFpsMeter()
+  if (current.value) void initExtras()
+})
+onBeforeUnmount(() => {
+  window.removeEventListener('mousemove', wake); window.removeEventListener('keydown', onKey)
+  window.clearTimeout(hideTimer); cancelAnimationFrame(fpsRaf); window.clearInterval(statsTimer); ro?.disconnect()
+  renderer?.stop(); renderer = null
+  if (player.videoEl === videoRef.value) player.attachVideo(null)
+})
+
+async function initExtras() {
+  const c = current.value
+  if (!c) return
+  if (c.source === 'bilibili') {
+    const bvid = c.nativeId ?? c.id.replace('bili:', '')
+    if (c.cid) {
+      const d = await api.biliView(bvid).catch(() => null)
+      detailDesc.value = d?.desc ?? ''
+      const subs = await api.biliSubtitles(bvid, c.cid, d?.aid ?? 0).catch(() => [])
+      subtitles.value = subs
+      if (subs.length) { activeSub.value = subs[0].url; const lyr = await api.biliSubtitle(subs[0].url).catch(() => null); subLines.value = lyr?.lines ?? [] }
+    }
   }
 }
 
-function bindMedia() {
-  const el = videoRef.value
-  if (!el) return
-  player.videoEl = el
+function startFpsMeter() {
+  lastFrameAt = performance.now(); fpsWindowStart = lastFrameAt; frames = 0
+  const loop = (now: number) => {
+    fpsRaf = requestAnimationFrame(loop)
+    frames++
+    if (now - fpsWindowStart >= 1000) {
+      const fps = Math.round((frames * 1000) / (now - fpsWindowStart))
+      const v = videoRef.value
+      const q = (v as any)?.getVideoPlaybackQuality?.()
+      stats.value = { fps, dropped: q?.droppedVideoFrames ?? 0, width: v?.videoWidth ?? 0, height: v?.videoHeight ?? 0 }
+      frames = 0; fpsWindowStart = now
+    }
+  }
+  fpsRaf = requestAnimationFrame(loop)
 }
-watch(videoRef, (el) => { if (el) player.videoEl = el })
 
-function onTime() { const el = videoRef.value; if (!el) return; player.positionMs = Math.round(el.currentTime * 1000); if (!el.duration || !Number.isFinite(el.duration)) player.durationMs = Math.max(player.durationMs, player.positionMs); else player.durationMs = Math.round(el.duration * 1000); player.playing = !el.paused && !el.ended; updateSub() }
-function onMeta() { const el = videoRef.value; if (!el) return; if (Number.isFinite(el.duration) && el.duration > 0) { player.durationMs = Math.round(el.duration * 1000); const c = player.current; if (c?.source === 'local' && isTauriSafe()) void api.setVideoDuration(c.id, player.durationMs).catch(() => {}) } player.loading = false }
+// ── Media element events ───────────────────────────────────────────────
+function onTime() {
+  const el = videoRef.value; if (!el) return
+  player.positionMs = Math.round(el.currentTime * 1000)
+  if (Number.isFinite(el.duration) && el.duration > 0) player.durationMs = Math.round(el.duration * 1000)
+  else player.durationMs = Math.max(player.durationMs, player.positionMs)
+  player.playing = !el.paused && !el.ended
+  updateSub()
+}
+function onMeta() {
+  const el = videoRef.value; if (!el) return
+  if (Number.isFinite(el.duration) && el.duration > 0) { player.durationMs = Math.round(el.duration * 1000); const c = player.current; if (c?.source === 'local' && isTauriSafe()) void api.setVideoDuration(c.id, player.durationMs).catch(() => {}) }
+  player.loading = false
+  stats.value.width = el.videoWidth; stats.value.height = el.videoHeight
+}
 function isTauriSafe() { return '__TAURI_INTERNALS__' in window }
 function onPlay() { player.playing = true; player.loading = false }
 function onPause() { player.playing = false }
@@ -69,6 +127,7 @@ function onWaiting() { player.loading = true }
 function onPlaying() { player.loading = false; player.playing = true }
 function onEnded() { player.playing = false; player.onEnded() }
 function onError() { if (videoRef.value?.getAttribute('src')) { player.loading = false; player.toast('视频加载失败，可能是画质、版权或网络限制', 'error') } }
+function onRateChange() { if (videoRef.value) rate.value = videoRef.value.playbackRate }
 
 function updateSub() {
   if (!subLines.value.length) return
@@ -79,29 +138,46 @@ function updateSub() {
 }
 async function selectSub(url: string) { activeSub.value = url; if (!url) { subLines.value = []; subText.value = ''; return } const lyr = await api.biliSubtitle(url).catch(() => null); subLines.value = lyr?.lines ?? [] }
 
-function togglePlay() { const el = videoRef.value; if (!el) return; if (el.paused) void el.play().catch(() => {}) ; else el.pause() }
+// ── Controls ───────────────────────────────────────────────────────────
+function togglePlay() { const el = videoRef.value; if (!el) return; if (el.paused) void el.play().catch(() => {}); else el.pause() }
 function seekBy(delta: number) { const el = videoRef.value; if (!el) return; el.currentTime = Math.max(0, Math.min(el.duration || 0, el.currentTime + delta)); player.positionMs = Math.round(el.currentTime * 1000) }
-function seekTo(e: PointerEvent) { const el = videoRef.value; const bar = (e.currentTarget as HTMLElement); const r = bar.getBoundingClientRect(); const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width)); if (el && Number.isFinite(el.duration)) { el.currentTime = ratio * el.duration; player.positionMs = Math.round(el.currentTime * 1000) } }
+function seekTo(e: PointerEvent) {
+  const el = videoRef.value; const bar = e.currentTarget as HTMLElement; const r = bar.getBoundingClientRect()
+  const ratio = Math.max(0, Math.min(1, (e.clientX - r.left) / r.width))
+  if (el && Number.isFinite(el.duration)) { el.currentTime = ratio * el.duration; player.positionMs = Math.round(el.currentTime * 1000) }
+  else { void player.seekRatio(ratio) }
+}
 async function toggleFullscreen() { const el = wrap.value; if (!el) return; if (document.fullscreenElement) await document.exitFullscreen().catch(() => {}); else await el.requestFullscreen().catch(() => {}) }
 async function togglePip() { const el = videoRef.value; if (!el) return; try { if (document.pictureInPictureElement) await document.exitPictureInPicture(); else await el.requestPictureInPicture() } catch { player.toast('当前环境不支持画中画', 'info') } }
-function wake() { const now = Date.now(); if (now - lastMove < 60) return; lastMove = now; controlsVisible.value = true; window.clearTimeout(hideTimer); hideTimer = window.setTimeout(() => { if (player.playing) controlsVisible.value = false }, 2600) }
-function onKey(e: KeyboardEvent) { if ((e.target as HTMLElement)?.tagName === 'INPUT') return; if (e.key === 'ArrowRight') seekBy(5); else if (e.key === 'ArrowLeft') seekBy(-5); else if (e.key === 'ArrowUp') void player.setVolume(player.volume + 0.05); else if (e.key === 'ArrowDown') void player.setVolume(player.volume - 0.05) }
-onMounted(() => window.addEventListener('keydown', onKey))
-onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); window.clearTimeout(hideTimer) })
+function wake() { const now = Date.now(); if (now - lastMove < 80) return; lastMove = now; controlsVisible.value = true; window.clearTimeout(hideTimer); hideTimer = window.setTimeout(() => { if (player.playing && !qualityOpen.value && !dmSettingsOpen.value && !rateOpen.value) controlsVisible.value = false }, 2800) }
+function onKey(e: KeyboardEvent) {
+  const tag = (e.target as HTMLElement)?.tagName
+  if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return
+  if (e.key === 'ArrowRight') seekBy(5); else if (e.key === 'ArrowLeft') seekBy(-5)
+  else if (e.key === 'ArrowUp') void player.setVolume(player.volume + 0.05); else if (e.key === 'ArrowDown') void player.setVolume(player.volume - 0.05)
+  else if (e.key === 'd' || e.key === 'D') player.toggleDanmaku()
+}
 function fmt(ms: number) { const s = Math.floor(Math.max(0, ms) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
-function exitStage() { player.fullPlayerOpen = false; if (current.value?.source === 'local') { /* keep playing audio? stop video */ } player.teardownVideo(); player.playing = false }
+function exitStage() { if (document.fullscreenElement) void document.exitFullscreen().catch(() => {}); player.leaveVideoStage() }
 async function toggleLike() { const c = player.current; if (!c || c.source !== 'netease') return; if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可喜欢歌曲', 'info'); return } try { const id = Number(c.nativeId ?? c.id.replace('ne:', '')); await api.neLike(id, !likedNow.value); await library.refreshLikes() } catch (e) { player.toast((e as Error).message, 'error') } }
+async function pickQuality(qn: number) { qualityOpen.value = false; await player.setBilibiliQuality(qn) }
+function setRate(r: number) { rateOpen.value = false; if (videoRef.value) { videoRef.value.playbackRate = r; rate.value = r } }
+function toggleDmSetting(key: keyof DanmakuOptions) { const cur = dmOpts.value[key]; if (typeof cur === 'boolean') { (dmOpts.value as any)[key] = !cur } applyDmOptions() }
+function setNum(key: keyof DanmakuOptions, v: number) { (dmOpts.value as any)[key] = v; applyDmOptions() }
+function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptions() }
 </script>
 
 <template>
-  <section v-if="current" ref="wrap" class="video-stage fade-up" :class="{ idle: !controlsVisible && player.playing }" @pointermove="wake">
+  <section v-if="current" ref="wrap" class="video-stage fade-up" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen }" @pointermove="wake">
     <div class="vs-backdrop"></div>
     <video ref="videoRef" class="vs-video" playsinline preload="auto" :poster="current.coverUrl || undefined"
-      @timeupdate="onTime" @loadedmetadata="onMeta" @play="onPlay" @pause="onPause" @waiting="onWaiting" @playing="onPlaying" @ended="onEnded" @error="onError" @click="togglePlay" @dblclick="toggleFullscreen"></video>
+      @timeupdate="onTime" @loadedmetadata="onMeta" @durationchange="onTime" @play="onPlay" @pause="onPause" @waiting="onWaiting" @playing="onPlaying" @ended="onEnded" @error="onError" @ratechange="onRateChange" @click="togglePlay" @dblclick="toggleFullscreen"></video>
+    <!-- Canvas danmaku overlay (GPU-friendly, single layer) -->
+    <canvas v-show="isBili && player.danmakuOn" ref="dmCanvas" class="dm-canvas" aria-hidden="true"></canvas>
 
     <!-- Top overlay -->
     <div class="vs-top">
-      <button class="glass-chip" @click="exitStage"><ArrowLeft :size="16" /> 返回</button>
+      <button class="glass-chip" title="返回页面（视频在后台继续播放）" @click="exitStage"><ArrowLeft :size="16" /> 返回</button>
       <div class="vs-title">
         <div class="vs-eyebrow mono">{{ current.source === 'local' ? 'LOCAL VIDEO' : current.source === 'netease' ? 'NETEASE MV' : 'BILIBILI' }}</div>
         <div class="vs-name ellipsis">{{ current.title }}</div>
@@ -109,7 +185,7 @@ async function toggleLike() { const c = player.current; if (!c || c.source !== '
       </div>
       <div class="vs-top-actions">
         <span class="chip violet" v-if="isBili">哔哩哔哩</span>
-        <button v-if="isBili" class="glass-chip" :class="{ on: player.danmakuOn }" @click="player.toggleDanmaku()"><MessageSquare v-if="player.danmakuOn" :size="15" /><MessageSquareOff v-else :size="15" /> 弹幕 {{ player.danmaku.length || '' }}</button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: player.danmakuOn }" title="开关弹幕 (D)" @click="player.toggleDanmaku()"><MessageSquare v-if="player.danmakuOn" :size="15" /><MessageSquareOff v-else :size="15" /> 弹幕 {{ player.danmaku.length || '' }}</button>
         <button v-if="subtitles.length" class="glass-chip" @click="selectSub(activeSub ? '' : subtitles[0].url)"><CaptionsOff v-if="activeSub" :size="15" /><Captions v-else :size="15" /> 字幕</button>
         <button v-if="isNetease" class="glass-chip" @click="toggleLike"><Heart :size="15" :fill="likedNow ? 'currentColor' : 'none'" /> {{ likedNow ? '已喜欢' : '喜欢' }}</button>
         <button class="glass-chip" @click="togglePip"><PictureInPicture2 :size="15" /> 画中画</button>
@@ -117,9 +193,6 @@ async function toggleLike() { const c = player.current; if (!c || c.source !== '
     </div>
 
     <!-- Danmaku layer -->
-    <div v-if="isBili && player.danmakuOn" class="dm-layer" aria-hidden="true">
-      <div v-for="(d, i) in player.danmaku.filter((x) => Math.abs(x.timeMs / 1000 - elapsed) < 4.2 && x.mode < 6).slice(0, 26)" :key="i" class="dm-item" :class="{ top: d.mode === 5 }" :style="{ top: (d.mode === 5 ? 10 + (i % 5) * 9 : 8 + ((i * 37) % 62)) + '%', color: '#' + d.color.toString(16).padStart(6, '0'), animationDuration: (d.mode === 5 ? 4.2 : 8 + ((i * 13) % 30) / 10) + 's', animationDelay: '-' + ((d.mode === 5 ? 4.2 : 8) - Math.abs(d.timeMs / 1000 - elapsed)) + 's', fontSize: Math.max(15, Math.min(26, (d.fontSize || 25) * 0.82)) + 'px' }">{{ d.text }}</div>
-    </div>
     <div v-if="subText" class="vs-subtitle">{{ subText }}</div>
 
     <!-- Center loading / play hint -->
@@ -127,26 +200,76 @@ async function toggleLike() { const c = player.current; if (!c || c.source !== '
     <button v-else-if="!player.playing" class="vs-bigplay" @click="togglePlay"><Play :size="34" fill="currentColor" /></button>
 
     <!-- Bottom controls -->
-    <div class="vs-bottom">
+    <div class="vs-bottom" @pointerdown="wake" @pointerenter="wake">
       <div class="vs-progress" @pointerdown="seekTo"><div class="vs-progress-fill" :style="{ width: (player.progress * 100) + '%' }"></div><div class="vs-progress-thumb" :style="{ left: (player.progress * 100) + '%' }"></div></div>
       <div class="vs-ctrls">
-        <button class="vs-btn" @click="togglePlay"><LoaderCircle v-if="player.loading" :size="22" class="spin" /><Pause v-else-if="player.playing" :size="22" fill="currentColor" /><Play v-else :size="22" fill="currentColor" /></button>
+        <button class="vs-btn" title="播放 / 暂停 (空格)" @click="togglePlay"><LoaderCircle v-if="player.loading" :size="22" class="spin" /><Pause v-else-if="player.playing" :size="22" fill="currentColor" /><Play v-else :size="22" fill="currentColor" /></button>
         <button class="vs-btn" title="上一首" @click="player.prev()"><SkipBack :size="19" /></button>
         <button class="vs-btn" title="下一首" @click="player.next()"><SkipForward :size="19" /></button>
-        <button class="vs-btn" title="后退 5 秒" @click="seekBy(-5)"><RotateCcw :size="17" /></button>
+        <button class="vs-btn" title="后退 5 秒 (←)" @click="seekBy(-5)"><RotateCcw :size="17" /></button>
         <span class="vs-time mono">{{ fmt(player.positionMs) }} <span class="muted">/ {{ fmt(player.durationMs) }}</span></span>
         <div class="grow"></div>
-        <span v-if="current.badges?.length" class="vs-quality chip">{{ current.badges[0] }}</span>
+
+        <!-- Quality picker -->
+        <div v-if="isBili" class="pop-wrap">
+          <button class="glass-chip vs-ctl-chip" title="清晰度" @click="qualityOpen = !qualityOpen; rateOpen = false; dmSettingsOpen = false">
+            <Settings2 :size="15" /> {{ currentQualityLabel }}
+          </button>
+          <Transition name="pop">
+            <div v-if="qualityOpen" class="pop-panel glass-strong">
+              <div class="pop-title">清晰度 <span class="muted">· 当前会话可用</span></div>
+              <div v-if="qualityOptions.length === 0" class="pop-note muted">正在探测可用清晰度…</div>
+              <button v-for="q in qualityOptions" :key="q.qn" class="pop-item" :class="{ on: q.qn === player.qualityQn }" @click="pickQuality(q.qn)">
+                <span class="pop-label">{{ q.label }}</span><span class="pop-sub mono">{{ q.qn }}</span>
+                <Check v-if="q.qn === player.qualityQn" :size="15" />
+              </button>
+              <div class="pop-note muted">游客模式通常最高 720P；1080P 及以上需要登录 B 站账号，且取决于视频本身画质。</div>
+            </div>
+          </Transition>
+        </div>
+
+        <!-- Rate -->
+        <div class="pop-wrap">
+          <button class="glass-chip vs-ctl-chip" title="播放倍速" @click="rateOpen = !rateOpen; qualityOpen = false; dmSettingsOpen = false"><Gauge :size="15" /> {{ rate }}x</button>
+          <Transition name="pop">
+            <div v-if="rateOpen" class="pop-panel glass-strong narrow">
+              <div class="pop-title">播放倍速</div>
+              <button v-for="r in rates" :key="r" class="pop-item" :class="{ on: r === rate }" @click="setRate(r)"><span class="pop-label">{{ r }}x</span><Check v-if="r === rate" :size="15" /></button>
+            </div>
+          </Transition>
+        </div>
+
+        <!-- Danmaku settings -->
+        <div v-if="isBili" class="pop-wrap">
+          <button class="glass-chip vs-ctl-chip" title="弹幕设置" @click="dmSettingsOpen = !dmSettingsOpen; qualityOpen = false; rateOpen = false"><MessageSquare :size="15" /> 弹幕设置</button>
+          <Transition name="pop">
+            <div v-if="dmSettingsOpen" class="pop-panel glass-strong dm-panel">
+              <div class="pop-title">弹幕设置 <button class="reset-btn" @click="resetDm">恢复默认</button></div>
+              <label class="dm-row"><span>显示滚动弹幕</span><input type="checkbox" :checked="!dmOpts.blockScroll" @change="toggleDmSetting('blockScroll')" /></label>
+              <label class="dm-row"><span>显示顶部弹幕</span><input type="checkbox" :checked="!dmOpts.blockTop" @change="toggleDmSetting('blockTop')" /></label>
+              <label class="dm-row"><span>显示底部弹幕</span><input type="checkbox" :checked="!dmOpts.blockBottom" @change="toggleDmSetting('blockBottom')" /></label>
+              <label class="dm-slider"><span>不透明度 <b class="mono">{{ Math.round(dmOpts.opacity * 100) }}%</b></span><input type="range" min="0.2" max="1" step="0.02" :value="dmOpts.opacity" @input="setNum('opacity', Number(($event.target as HTMLInputElement).value))" /></label>
+              <label class="dm-slider"><span>字号 <b class="mono">{{ Math.round(dmOpts.scale * 100) }}%</b></span><input type="range" min="0.7" max="1.4" step="0.05" :value="dmOpts.scale" @input="setNum('scale', Number(($event.target as HTMLInputElement).value))" /></label>
+              <label class="dm-slider"><span>显示区域 <b class="mono">{{ Math.round(dmOpts.area * 100) }}%</b></span><input type="range" min="0.35" max="1" step="0.05" :value="dmOpts.area" @input="setNum('area', Number(($event.target as HTMLInputElement).value))" /></label>
+              <label class="dm-slider"><span>弹幕速度 <b class="mono">{{ dmOpts.speed.toFixed(1) }}x</b></span><input type="range" min="0.6" max="1.6" step="0.1" :value="dmOpts.speed" @input="setNum('speed', Number(($event.target as HTMLInputElement).value))" /></label>
+              <label class="dm-slider"><span>同屏上限 <b class="mono">{{ dmOpts.density }}</b></span><input type="range" min="8" max="80" step="2" :value="dmOpts.density" @input="setNum('density', Number(($event.target as HTMLInputElement).value))" /></label>
+            </div>
+          </Transition>
+        </div>
+
         <button class="vs-btn" title="静音" @click="player.toggleMute()"><VolumeX v-if="player.muted || player.volume <= 0.001" :size="18" /><Volume2 v-else :size="18" /></button>
         <input class="vs-vol" type="range" min="0" max="1" step="0.01" :value="player.muted ? 0 : player.volume" @input="player.setVolume(Number(($event.target as HTMLInputElement).value))" />
-        <button class="vs-btn" title="全屏" @click="toggleFullscreen"><Maximize :size="18" /></button>
+        <button class="vs-btn" title="全屏 (双击画面)" @click="toggleFullscreen"><Maximize :size="18" /></button>
+      </div>
+      <div class="vs-statline mono">
+        <span>{{ stats.width }}×{{ stats.height }}</span><span>·</span><span :class="{ warn: stats.fps > 0 && stats.fps < 24 }">{{ stats.fps }} FPS</span><span>·</span><span>丢帧 {{ stats.dropped }}</span><span>·</span><span>弹幕 {{ player.danmaku.length }}</span>
       </div>
     </div>
 
     <!-- Side info panel -->
     <Transition name="slide-info">
       <aside v-if="descOpen && isBili" class="vs-info glass-strong">
-        <div class="row" style="justify-content:space-between"><h3>视频简介</h3><button class="icon-btn" @click="descOpen = false">✕</button></div>
+        <div class="row" style="justify-content:space-between"><h3>视频简介</h3><button class="icon-btn" @click="descOpen = false"><X :size="16" /></button></div>
         <p>{{ detailDesc || '暂无简介' }}</p>
         <button class="btn sm" @click="api.openExternal(current.webUrl!).catch(() => {})">在 B 站打开 ↗</button>
       </aside>
@@ -158,43 +281,62 @@ async function toggleLike() { const c = player.current; if (!c || c.source !== '
 <style scoped>
 .video-stage { position: absolute; inset: 0; background: #03040a; overflow: hidden; display: flex; flex-direction: column; }
 .vs-backdrop { position: absolute; inset: 0; background: radial-gradient(60% 60% at 50% 45%, color-mix(in srgb, var(--accent-b) 26%, #05070f), #03040a 80%); }
-.vs-video { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: transparent; }
-.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: flex-start; gap: 16px; padding: 16px 20px 34px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), transparent); transition: opacity 0.35s, transform 0.35s var(--ease-out); }
+.vs-video { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: transparent; will-change: transform; transform: translateZ(0); }
+.dm-canvas { position: absolute; z-index: 2; left: 0; right: 0; top: 64px; bottom: 96px; width: 100%; height: calc(100% - 160px); pointer-events: none; }
+.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: flex-start; gap: 16px; padding: 14px 20px 34px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
 .video-stage.idle .vs-top { opacity: 0; transform: translateY(-10px); pointer-events: none; }
 .video-stage.idle .vs-bottom { opacity: 0; transform: translateY(10px); pointer-events: none; }
 .video-stage.idle { cursor: none; }
 .glass-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: #fff; background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(16px); transition: background var(--dur-fast); white-space: nowrap; }
 .glass-chip:hover { background: rgba(255,255,255,0.18); }
 .glass-chip.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 40%, transparent); }
+.vs-ctl-chip { height: 30px; padding: 0 11px; font-size: 12px; }
 .vs-title { flex: 1; min-width: 0; text-align: left; }
 .vs-eyebrow { font-size: 10px; letter-spacing: 0.22em; color: var(--accent-a); }
 .vs-name { font-size: 17px; font-weight: 700; margin-top: 2px; text-shadow: 0 2px 12px rgba(0,0,0,0.6); }
 .vs-owner { font-size: 12px; color: rgba(255,255,255,0.62); margin-top: 2px; }
 .vs-top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
-.dm-layer { position: absolute; z-index: 3; inset: 70px 0 110px; overflow: hidden; pointer-events: none; }
-.dm-item { position: absolute; left: 100%; white-space: nowrap; font-weight: 700; text-shadow: 0 1px 3px rgba(0,0,0,0.85), 0 0 1px #000; animation-name: dmFly; animation-timing-function: linear; animation-fill-mode: forwards; will-change: transform; }
-.dm-item.top { left: 50%; transform: translateX(-50%); animation-name: dmTop; animation-timing-function: ease-out; }
-@keyframes dmFly { from { transform: translateX(0); } to { transform: translateX(calc(-100vw - 100%)); } }
-@keyframes dmTop { from { opacity: 0; } 15% { opacity: 1; } 80% { opacity: 1; } to { opacity: 0; } }
-.vs-subtitle { position: absolute; z-index: 4; left: 50%; bottom: 120px; transform: translateX(-50%); max-width: 78%; text-align: center; font-size: clamp(17px, 2vw, 25px); font-weight: 700; color: #fff; padding: 5px 16px; border-radius: 10px; background: rgba(0,0,0,0.42); backdrop-filter: blur(8px); text-shadow: 0 2px 4px rgba(0,0,0,0.8); }
+.vs-subtitle { position: absolute; z-index: 4; left: 50%; bottom: 128px; transform: translateX(-50%); max-width: 78%; text-align: center; font-size: clamp(17px, 2vw, 25px); font-weight: 700; color: #fff; padding: 5px 16px; border-radius: 10px; background: rgba(0,0,0,0.42); backdrop-filter: blur(8px); text-shadow: 0 2px 4px rgba(0,0,0,0.8); }
 .vs-center { position: absolute; z-index: 4; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: rgba(255,255,255,0.85); font-size: 13px; pointer-events: none; }
 .vs-bigplay { position: absolute; z-index: 4; left: 50%; top: 50%; width: 84px; height: 84px; transform: translate(-50%, -50%); border-radius: 50%; display: grid; place-items: center; color: #050a14; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); box-shadow: 0 16px 50px -8px color-mix(in srgb, var(--accent-b) 80%, transparent); transition: transform var(--dur-fast) var(--ease-spring); }
 .vs-bigplay:hover { transform: translate(-50%, -50%) scale(1.08); }
-.vs-bottom { position: absolute; z-index: 5; left: 0; right: 0; bottom: 0; padding: 40px 22px 14px; background: linear-gradient(to top, rgba(3,5,12,0.9), rgba(3,5,12,0.4) 60%, transparent); transition: opacity 0.35s, transform 0.35s var(--ease-out); }
+.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 40px 22px 10px; background: linear-gradient(to top, rgba(3,5,12,0.92), rgba(3,5,12,0.45) 62%, transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
 .vs-progress { position: relative; height: 16px; display: flex; align-items: center; cursor: pointer; }
 .vs-progress::before { content: ''; position: absolute; left: 0; right: 0; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.18); }
 .vs-progress-fill { position: relative; height: 4px; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); box-shadow: 0 0 12px color-mix(in srgb, var(--accent-b) 60%, transparent); pointer-events: none; }
 .vs-progress-thumb { position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-b) 50%, transparent); pointer-events: none; }
-.vs-ctrls { display: flex; align-items: center; gap: 6px; margin-top: 6px; color: #fff; }
-.vs-btn { width: 38px; height: 38px; border-radius: 50%; display: grid; place-items: center; color: rgba(255,255,255,0.88); transition: background var(--dur-fast), color var(--dur-fast); }
+.vs-ctrls { display: flex; align-items: center; gap: 4px; margin-top: 6px; color: #fff; }
+.vs-btn { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; color: rgba(255,255,255,0.88); transition: background var(--dur-fast), color var(--dur-fast); flex-shrink: 0; }
 .vs-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
-.vs-time { font-size: 12.5px; margin-left: 8px; font-variant-numeric: tabular-nums; }
-.vs-quality { margin-right: 8px; }
-.vs-vol { width: 86px; accent-color: var(--accent-a); cursor: pointer; }
-.vs-info { position: absolute; z-index: 6; right: 20px; top: 70px; width: 320px; max-height: 60%; overflow-y: auto; border-radius: 20px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
+.vs-time { font-size: 12.5px; margin-left: 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vs-vol { width: 76px; accent-color: var(--accent-a); cursor: pointer; margin: 0 4px; }
+.vs-statline { display: flex; align-items: center; gap: 6px; padding: 5px 2px 0; font-size: 10.5px; color: rgba(255,255,255,0.5); }
+.vs-statline .warn { color: #ffcf6b; }
+.pop-wrap { position: relative; }
+.pop-panel { position: absolute; right: 0; bottom: 44px; min-width: 230px; max-width: 300px; padding: 10px; border-radius: 18px; box-shadow: var(--shadow-deep); display: flex; flex-direction: column; gap: 2px; color: var(--text-hi); z-index: 20; }
+.pop-panel.narrow { min-width: 150px; }
+.pop-panel.dm-panel { min-width: 290px; padding: 14px 16px; gap: 8px; max-height: 70vh; overflow-y: auto; }
+.pop-title { display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; font-weight: 650; padding: 2px 6px 6px; color: var(--text-hi); }
+.pop-title .muted { font-weight: 400; font-size: 11px; }
+.pop-item { display: flex; align-items: center; gap: 8px; width: 100%; padding: 8px 10px; border-radius: 11px; font-size: 13px; color: var(--text-mid); text-align: left; transition: background var(--dur-fast); }
+.pop-item:hover { background: var(--glass-2); color: var(--text-hi); }
+.pop-item.on { color: var(--accent-a); background: color-mix(in srgb, var(--accent-a) 14%, transparent); font-weight: 600; }
+.pop-label { flex: 1; }
+.pop-sub { font-size: 10.5px; opacity: 0.6; }
+.pop-note { font-size: 11px; line-height: 1.6; padding: 8px 6px 2px; border-top: 1px solid var(--glass-stroke); margin-top: 4px; }
+.reset-btn { font-size: 11.5px; color: var(--accent-a); font-weight: 500; }
+.dm-row { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; color: var(--text-mid); padding: 2px 2px; cursor: pointer; }
+.dm-row input { accent-color: var(--accent-a); width: 16px; height: 16px; }
+.dm-slider { display: flex; flex-direction: column; gap: 4px; font-size: 12.5px; color: var(--text-mid); }
+.dm-slider span { display: flex; justify-content: space-between; }
+.dm-slider b { font-weight: 500; color: var(--accent-a); }
+.dm-slider input { accent-color: var(--accent-a); width: 100%; }
+.pop-enter-active, .pop-leave-active { transition: opacity 0.18s, transform 0.22s var(--ease-out); }
+.pop-enter-from, .pop-leave-to { opacity: 0; transform: translateY(8px) scale(0.97); }
+.vs-info { position: absolute; z-index: 7; right: 20px; top: 70px; width: 320px; max-height: 60%; overflow-y: auto; border-radius: 20px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
 .vs-info h3 { margin: 0; font-size: 15px; }
 .vs-info p { margin: 0; font-size: 12.5px; color: var(--text-mid); white-space: pre-wrap; line-height: 1.7; user-select: text; }
-.vs-desc-toggle { position: absolute; z-index: 5; right: 22px; bottom: 84px; }
+.vs-desc-toggle { position: absolute; z-index: 5; right: 22px; bottom: 92px; }
 .slide-info-enter-active, .slide-info-leave-active { transition: opacity 0.25s, transform 0.3s var(--ease-out); }
 .slide-info-enter-from, .slide-info-leave-to { opacity: 0; transform: translateX(20px); }
 </style>

@@ -55,6 +55,10 @@ export const usePlayerStore = defineStore('player', {
     mpvHwdec: '',
     mpvVo: '',
     mpvSubtitle: '',
+    heartbeatOn: false,
+    heartbeatSeed: 0,
+    heartbeatPlaylist: 0,
+    biliMaxQn: Number(localStorage.getItem('wplayer.biliMaxQn') || '0') || 0,
     _toastSeq: 1,
     _endedLock: false,
   }),
@@ -72,6 +76,16 @@ export const usePlayerStore = defineStore('player', {
       window.setTimeout(() => { this.toasts = this.toasts.filter((t) => t.id !== id) }, kind === 'error' ? 4200 : 2600)
     },
 
+    /** 心动模式：网易云官方 intelligence/list，参数与 kaoyan-helper 一致（songId,type,playlistId,startMusicId,count）。 */
+    async startHeartbeat(songId: number, playlistId: number) {
+      const list = await api.neIntelligence(songId, playlistId)
+      if (!list.length) { this.toast('心动模式暂时没有可用歌曲', 'info'); return 0 }
+      this.queue = [...list]; this.index = 0; this.heartbeatOn = true; this.heartbeatSeed = songId; this.heartbeatPlaylist = playlistId
+      await this.startCurrent(0, true)
+      this.toast('心动模式已开启：' + list.length + ' 首', 'success')
+      return list.length
+    },
+    stopHeartbeat() { this.heartbeatOn = false },
     async init() {
       if (!isTauri()) return
       await listen<AudioStatus>('audio://status', (s) => this.onAudioStatus(s))
@@ -82,6 +96,7 @@ export const usePlayerStore = defineStore('player', {
       try { const s = await api.audioStatus(); this.onAudioStatus(s); this.volume = s.volume || this.volume } catch { /* engine not ready yet */ }
       await listen<string>('media://key', (action) => this.handleMediaKey(action))
       await listen('lyrics://toggle', () => { void this.toggleDesktopLyrics() })
+      await listen('lyrics://lock-toggle', () => { void this.toggleLyricsLock() })
     },
 
     onAudioStatus(s: AudioStatus) {
@@ -98,6 +113,7 @@ export const usePlayerStore = defineStore('player', {
       if (s.state === 'ended') this.onEnded()
       if (s.state === 'error') { this.toast('音频引擎无法播放当前曲目', 'error'); this.playing = false }
       this.updateActiveLine()
+      if (this.lyricsWindowOpen && this.playing) this.syncLyricsWindow()
     },
 
     updateActiveLine() {
@@ -132,6 +148,7 @@ export const usePlayerStore = defineStore('player', {
     },
     async playQueue(items: MediaItem[], startIndex = 0) {
       if (!items.length) return
+      this.heartbeatOn = false
       this.queue = [...items]; this.index = Math.max(0, Math.min(startIndex, items.length - 1))
       await this.startCurrent(0, true)
     },
@@ -139,7 +156,7 @@ export const usePlayerStore = defineStore('player', {
       if (!items.length) return
       if (next && this.index >= 0) this.queue.splice(this.index + 1, 0, ...items)
       else this.queue.push(...items)
-      this.toast(`已加入播放队列 · \${items.length} 首`, 'success')
+      this.toast(`已加入播放队列 · ${items.length} 首`, 'success')
     },
     removeFromQueue(i: number) {
       if (i < 0 || i >= this.queue.length) return
@@ -202,6 +219,7 @@ export const usePlayerStore = defineStore('player', {
       else if (action === 'prev') await this.prev()
       else if (action === 'stop') await this.stopAll()
       else if (action === 'desktop_lyrics') await this.toggleDesktopLyrics()
+      else if (action === 'lyrics_lock') await this.toggleLyricsLock()
     },
     async toggleDesktopLyrics() {
       if (!isTauri()) { this.toast('桌面歌词仅在桌面端可用', 'info'); return }
@@ -210,13 +228,22 @@ export const usePlayerStore = defineStore('player', {
         // The window creation runs on a blocking worker; wait until the webview reports it exists before broadcasting.
         if (!open) { for (let i = 0; i < 20; i++) { await sleep(120); if (await api.lyricsWindowState().catch(() => false)) break } }
         this.lyricsWindowOpen = !open
-        if (!open) { await sleep(350); this.syncLyricsWindow(); this.toast('桌面歌词已开启', 'success') } else this.toast('桌面歌词已关闭', 'info')
+        if (!open) { await api.lyricsWindowSetLocked(false).catch(() => {}); await sleep(200); this.syncLyricsWindow(); this.toast('桌面歌词已开启', 'success') } else { await api.lyricsWindowSetLocked(false).catch(() => {}); this.toast('桌面歌词已关闭', 'info') }
       } catch (e) { this.toast((e as Error).message, 'error') }
+    },
+    async toggleLyricsLock() {
+      if (!isTauri()) return
+      try { const cur = await api.lyricsWindowGetLocked().catch(() => false); await api.lyricsWindowSetLocked(!cur); this.toast(!cur ? '桌面歌词已锁定（鼠标穿透）· 托盘菜单或 Alt+Shift+U 解锁' : '桌面歌词已解锁，可拖动与设置', 'info') } catch (e) { this.toast((e as Error).message, 'error') }
     },
     syncLyricsWindow() {
       const c = this.current
-      broadcastLyrics({ title: c?.title ?? '', subtitle: c?.subtitle ?? '', lines: this.lyrics?.synced ? this.lyrics.lines.map((l) => ({ startMs: l.startMs, text: l.text, translation: l.translation ?? null })) : [], positionMs: this.positionMs, playing: this.playing, accent: this.palette.a, accentB: this.palette.b })
+      const payload = { title: c?.title ?? '', subtitle: c?.subtitle ?? '', lines: this.lyrics?.synced ? this.lyrics.lines.map((l) => ({ startMs: l.startMs, text: l.text, translation: l.translation ?? null })) : [], positionMs: this.positionMs, playing: this.playing, accent: this.palette.a, accentB: this.palette.b }
+      broadcastLyrics(payload)
+      try { localStorage.setItem('wplayer.lyricsState', JSON.stringify(payload)) } catch { /* ignore */ }
+      // Direct Tauri event to the lyrics window: more reliable than BroadcastChannel right after the window is created.
+      if (isTauri()) void api.lyricsBroadcast(payload as any).catch(() => {})
     },
+
     updateTrayTitle() {
       if (!isTauri()) return
       const c = this.current
@@ -323,8 +350,16 @@ export const usePlayerStore = defineStore('player', {
         let duration = item.durationMs
         if (!cid) { const d = await api.biliView(bvid); cid = d.item.cid ?? 0; duration = d.item.durationMs; item.cid = cid; item.durationMs = duration }
         if (this.current?.id !== item.id) return
-        const qn = opts.qn ?? (this.qualityQn || 64)
-        const info = await api.biliPlayurl(bvid, cid, qn, true)
+        const cap = Number(localStorage.getItem('wplayer.biliMaxQn') || this.biliMaxQn || 0) || 0
+        this.biliMaxQn = cap
+        let qn = opts.qn ?? (this.qualityQn || 80)
+        if (cap > 0 && qn > cap) qn = cap
+        const info = await api.biliPlayurlCapped(bvid, cid, qn, cap)
+        if (cap > 0 && info.quality > cap) {
+          // The server ignored the cap: keep the lower stream list by filtering above the cap.
+          info.videos = info.videos.filter((v) => v.id <= cap)
+          if (info.videos.length === 0 && info.progressive.length === 0) throw new Error('当前清晰度上限不可用，请调高清晰度上限')
+        }
         if (this.current?.id !== item.id) return
         const stream = info.progressive[0]
         const mpvOk = await api.mpvAvailable().catch(() => false)
@@ -364,7 +399,7 @@ export const usePlayerStore = defineStore('player', {
         }
         // Probe available qualities & fetch danmaku in the background (do not block playback).
         const itemId = item.id
-        api.biliQualities(bvid, cid, this.qualityQn).then((list) => { if (this.current?.id === itemId) this.qualities = markRaw(list) }).catch(() => {})
+        api.biliQualitiesFull(bvid, cid, Math.max(80, this.qualityQn)).then((list) => { if (this.current?.id === itemId) this.qualities = markRaw(list) }).catch(() => api.biliQualities(bvid, cid, this.qualityQn).then((list) => { if (this.current?.id === itemId) this.qualities = markRaw(list) }).catch(() => {}))
         api.biliDanmaku(cid, duration).then((list) => { if (this.current?.id === itemId) this.danmaku = markRaw(list) }).catch(() => { if (this.current?.id === itemId) this.danmaku = [] })
       } finally { this.videoResolving = false; this.loading = false }
     },
@@ -375,9 +410,11 @@ export const usePlayerStore = defineStore('player', {
       const el = this.videoEl
       const t = el ? Math.round(el.currentTime * 1000) : this.positionMs
       const wasPlaying = el ? !el.paused : this.playing
-      if (qn === this.qualityQn && el && el.src) { this.toast('已经是当前清晰度', 'info'); return }
+      if (qn === this.qualityQn) { this.toast('已经是当前清晰度', 'info'); return }
+      const cap = this.biliMaxQn
+      if (cap > 0 && qn > cap) { this.toast('该清晰度超过当前清晰度上限，请先在设置中调高上限', 'info'); return }
       const label = this.qualities.find((q) => q.qn === qn)?.label ?? String(qn)
-      this.toast(`正在切换到 \${label}…`, 'info')
+      this.toast(`正在切换到 ${label}…`, 'info')
       try { await this.startBilibili(item, t, wasPlaying, { qn }) } catch (e) { this.toast((e as Error).message, 'error') }
     },
 
@@ -445,8 +482,9 @@ export const usePlayerStore = defineStore('player', {
       ms = Math.max(0, Math.min(ms, this.durationMs || ms))
       this.positionMs = ms
       if (this.isVideo) { if (this.mpvActive) await api.mpvSeek(ms).catch(() => {}); else if (this.videoEl) this.videoEl.currentTime = ms / 1000 }
-      else await api.audioSeek(ms)
+      else { this.positionMs = ms; await api.audioSeek(ms) }
       this.updateActiveLine()
+      if (this.lyricsWindowOpen) this.syncLyricsWindow()
     },
     async seekRatio(r: number) { await this.seek(Math.round(Math.max(0, Math.min(1, r)) * (this.durationMs || 0))) },
     async setVolume(v: number) {

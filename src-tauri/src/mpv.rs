@@ -121,6 +121,8 @@ mod win {
     pub static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
     pub static HOST_POS: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
     pub static HOST_VISIBLE: AtomicBool = AtomicBool::new(false);
+    /// Video aspect ratio (width / height) reported by the engine; 0 means unknown.
+    pub static HOST_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     /// 30 Hz sync timer owned by the Win32 message loop: keeps the native video rectangle glued to
     /// the placeholder while the user scrolls, resizes or switches stage.
     pub unsafe extern "system" fn sync_timer(_hwnd: isize, _msg: u32, _id: usize, _time: u32) {
@@ -129,8 +131,16 @@ mod win {
         let main = MAIN_HWND.load(Ordering::Relaxed);
         let visible = HOST_VISIBLE.load(Ordering::Relaxed);
         if !visible { ShowWindow(host, 0); return; }
-        let (x, y, w, h) = *HOST_POS.lock().unwrap();
+        let (mut x, mut y, mut w, mut h) = *HOST_POS.lock().unwrap();
         if w < 8 || h < 8 { ShowWindow(host, 0); return; }
+        // Keep the native video surface at the video's own aspect ratio inside the placeholder rectangle.
+        let aspect_bits = HOST_ASPECT.load(Ordering::Relaxed);
+        let aspect = f32::from_bits(aspect_bits);
+        if aspect > 0.2 && aspect < 5.0 {
+            let target_w = ((h as f32) * aspect).round() as i32;
+            if target_w < w { x += (w - target_w) / 2; w = target_w.max(8); }
+            else { let target_h = ((w as f32) / aspect).round() as i32; if target_h < h { y += (h - target_h) / 2; h = target_h.max(8); } }
+        }
         // Convert the desired client-rect to screen coordinates relative to the main window.
         let mut origin = POINT { x: 0, y: 0 };
         let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
@@ -261,6 +271,7 @@ impl MpvEngine {
         if !hwdec.is_empty() { g.hwdec = hwdec; }
         if !vo.is_empty() { g.vo = vo; }
         g.video_w = w.max(0) as u32; g.video_h = hh.max(0) as u32;
+        if w > 0 && hh > 0 { win::HOST_ASPECT.store((w as f32 / hh as f32).to_bits(), Ordering::Relaxed); }
         if fps > 0.0 { g.fps = fps; }
         g.dropped = dropped.max(0) as u64;
         if !sub.is_empty() { g.subtitle = sub; }

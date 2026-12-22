@@ -243,7 +243,9 @@ impl BilibiliClient {
     }
     /// A user's submitted videos (space archive list).
     pub async fn user_videos(&self, mid: i64, page: u32) -> Result<Vec<MediaItem>> {
-        let v = self.get_json(&format!("https://api.bilibili.com/x/space/arc/search?mid={mid}&pn={page}&ps=24&order=pubdate")).await?;
+        // Since 2023 the unsigned /x/space/arc/search endpoint is risk-controlled (-799); the web UI calls the WBI-signed /x/space/wbi/arc/search.
+        let params: Vec<(&str, String)> = vec![("mid", mid.to_string()), ("pn", page.to_string()), ("ps", "24".into()), ("order", "pubdate".into()), ("tid", "0".into()), ("platform", "web".into()), ("web_location", "1550101".into()), ("order_avoided", "true".into()), ("dm_img_list", "[]".into()), ("dm_img_str", "V2ViR0wgMS4wIChPcGVuR0wgRVMgMi4wIENocm9taXVtKQ".into()), ("dm_img_inter", "{\"ds\":[],\"wh\":[0,0,0],\"of\":[0,0,0]}".into())];
+        let v = match self.get_signed("https://api.bilibili.com/x/space/wbi/arc/search", &params).await { Ok(v) => v, Err(_) => self.get_json(&format!("https://api.bilibili.com/x/space/arc/search?mid={mid}&pn={page}&ps=24&order=pubdate")).await? };
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
         let list = v.pointer("/data/list/vlist").and_then(Value::as_array).cloned().unwrap_or_default();
@@ -253,13 +255,16 @@ impl BilibiliClient {
             if bvid.is_empty() { continue; }
             let title = clean_title(x.get("title").and_then(Value::as_str).unwrap_or(""));
             let author = x.get("author").and_then(Value::as_str).unwrap_or("").to_string();
-            let pic = x.get("pic").and_then(Value::as_str).unwrap_or("").to_string();
+            let pic = x.get("pic").and_then(Value::as_str).unwrap_or("");
+            let cover = if let Some(rest) = pic.strip_prefix("//") { format!("https://{rest}") } else { pic.replace("http://", "https://") };
             let duration = x.get("length").and_then(Value::as_str).map(parse_hms).unwrap_or(0);
-            let cover = if let Some(rest) = pic.strip_prefix("//") { format!("https://{rest}") } else { pic };
-            out.push(MediaItem { id: format!("bili:{bvid}"), source: Source::Bilibili, kind: MediaKind::Video, title, subtitle: author.clone(), artists: vec![Artist { name: author, id: None }], album: None, cover_url: if cover.is_empty() { None } else { Some(cover) }, duration_ms: duration, badges: vec!["B站".into()], native_id: Some(bvid.clone()), cid: None, web_url: Some(format!("https://www.bilibili.com/video/{bvid}")), local_path: None });
+            let mut badges = vec!["B站".to_string()];
+            if let Some(pc) = x.get("play").and_then(Value::as_u64) { badges.push(format_views(pc)); }
+            out.push(MediaItem { id: format!("bili:{bvid}"), source: Source::Bilibili, kind: MediaKind::Video, title, subtitle: author.clone(), artists: vec![Artist { name: author, id: Some(mid.to_string()) }], album: None, cover_url: if cover.is_empty() { None } else { Some(cover) }, duration_ms: duration, badges, native_id: Some(bvid.clone()), cid: None, web_url: Some(format!("https://www.bilibili.com/video/{bvid}")), local_path: None });
         }
         Ok(out)
     }
+
     /// Video details including pages (parts).
     pub async fn view(&self, bvid: &str) -> Result<VideoDetail> {
         let v = self.get_json(&format!("https://api.bilibili.com/x/web-interface/view?bvid={}", urlencoding::encode(bvid))).await?;
@@ -305,6 +310,38 @@ impl BilibiliClient {
         Ok(PlayInfo { quality, accept_quality, accept_desc, videos, audios, progressive })
     }
 
+    /// Full list of qualities the current session may request through DASH, with a playback-availability probe.
+    pub async fn qualities_full(&self, bvid: &str, cid: i64, preferred_qn: u32) -> Result<Vec<QualityOption>> {
+        let probe_qn = preferred_qn.max(80);
+        let base = self.playurl(bvid, cid, probe_qn).await?;
+        let mut out: Vec<QualityOption> = Vec::new();
+        let mut advertised: Vec<(u32, String)> = base.accept_quality.iter().zip(base.accept_desc.iter().cloned()).map(|(q, d)| (*q, d)).collect();
+        if advertised.is_empty() { advertised = vec![(80, "高清 1080P".into()), (64, "高清 720P".into()), (32, "清晰 480P".into()), (16, "流畅 360P".into())]; }
+        advertised.sort_by(|a, b| b.0.cmp(&a.0));
+        for (qn, label) in advertised {
+            // Trust the advertised list: if playurl returned a DASH video for the highest probe, lower qualities are generally fetchable too; verify lazily on selection.
+            let has = base.videos.iter().any(|v| v.id == qn) || base.quality == qn;
+            if has || qn <= base.quality || base.videos.iter().any(|v| v.id >= qn) { out.push(QualityOption { qn, label, size_mb: String::new(), mime: "video/mp4".into() }); }
+        }
+        if out.is_empty() { out = self.progressive_qualities(bvid, cid, preferred_qn).await?; }
+        Ok(out)
+    }
+    /// Resolve the highest playable quality not above `cap_qn` (0 = no cap).
+    pub async fn playurl_capped(&self, bvid: &str, cid: i64, preferred_qn: u32, cap_qn: u32) -> Result<PlayInfo> {
+        let mut qn = preferred_qn.max(16);
+        if cap_qn > 0 && qn > cap_qn { qn = cap_qn; }
+        let mut info = self.playurl(bvid, cid, qn).await?;
+        if cap_qn > 0 && info.quality > cap_qn {
+            // Server ignored the cap (e.g. returned 1080P+): re-request at the cap.
+            info = self.playurl(bvid, cid, cap_qn).await?;
+            if info.quality > cap_qn {
+                // Filter DASH streams above the cap; if none remain fall back to progressive.
+                info.videos.retain(|v| v.id <= cap_qn);
+                if info.videos.is_empty() { let p = self.playurl_progressive(bvid, cid, cap_qn.min(64)).await?; info.progressive = p.progressive; info.quality = p.quality; }
+            }
+        }
+        Ok(info)
+    }
     /// Progressive (muxed MP4) playback info via fnval=1 — suitable for a plain HTML5 video element.
     pub async fn playurl_progressive(&self, bvid: &str, cid: i64, qn: u32) -> Result<PlayInfo> {
         let url = format!("https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&qn={qn}&fnval=1&fnver=0&platform=html5&high_quality=1", urlencoding::encode(bvid));
@@ -527,7 +564,24 @@ impl BilibiliClient {
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
         let arr = v.pointer("/data/list").and_then(Value::as_array).cloned().unwrap_or_default();
-        Ok(arr.iter().filter_map(|h| { let hb = h.get("history")?; let bvid = hb.get("bvid").and_then(Value::as_str)?; let mut item = video_to_item(h)?; item.badges.push(format!("看到 {}", format_duration(hb.get("progress").and_then(Value::as_u64).unwrap_or(0) * 1000))); let _ = bvid; Some(item) }).collect())
+        let mut out = Vec::new();
+        for h in arr {
+            // The history API returns flat records: { title, cover, history: { bvid, cid }, progress (seconds), duration (seconds), author_name, author_mid, tag_name, is_finish }.
+            let Some(hb) = h.get("history") else { continue; };
+            let bvid = hb.get("bvid").and_then(Value::as_str).unwrap_or("");
+            if bvid.is_empty() { continue; }
+            let title = clean_title(h.get("title").and_then(Value::as_str).unwrap_or(""));
+            let author = h.get("author_name").and_then(Value::as_str).unwrap_or("").to_string();
+            let pic = h.get("cover").and_then(Value::as_str).unwrap_or("");
+            let cover = if let Some(rest) = pic.strip_prefix("//") { format!("https://{rest}") } else { pic.replace("http://", "https://") };
+            let dur_s = h.get("duration").and_then(Value::as_u64).unwrap_or(0);
+            let prog_s = h.get("progress").and_then(Value::as_u64).unwrap_or(0);
+            let mut badges = vec!["B站".to_string()];
+            if let Some(tag) = h.get("tag_name").and_then(Value::as_str) { if !tag.is_empty() { badges.push(tag.to_string()); } }
+            if prog_s > 0 { badges.push(if h.get("is_finish").and_then(Value::as_u64).unwrap_or(0) == 1 { "已看完".to_string() } else { format!("看到 {}", format_duration(prog_s * 1000)) }); }
+            out.push(MediaItem { id: format!("bili:{bvid}"), source: Source::Bilibili, kind: MediaKind::Video, title, subtitle: author.clone(), artists: vec![Artist { name: author, id: h.get("author_mid").and_then(Value::as_i64).map(|x| x.to_string()) }], album: None, cover_url: if cover.is_empty() { None } else { Some(cover) }, duration_ms: dur_s * 1000, badges, native_id: Some(bvid.to_string()), cid: hb.get("cid").and_then(Value::as_i64), web_url: Some(format!("https://www.bilibili.com/video/{bvid}")), local_path: None });
+        }
+        Ok(out)
     }
     /// Watch later list (needs login).
     pub async fn watch_later(&self) -> Result<Vec<MediaItem>> {
@@ -559,12 +613,46 @@ impl BilibiliClient {
         Ok(v.pointer("/data/list").and_then(Value::as_array).map(|a| a.iter().any(|x| x.get("aid").and_then(Value::as_i64) == Some(aid))).unwrap_or(false))
     }
 
+    /// Following feed (followed uploaders' new videos), via the current web dynamic endpoint.
     pub async fn dynamic_feed(&self) -> Result<Vec<MediaItem>> {
-        let v = self.get_json("https://api.vc.bilibili.com/dynamic_svr/v1/dynamic_svr/get_dynamic_list?features=itemOpusStyle&offset=&type=8&uid=0").await?;
-        let arr = v.pointer("/data/cards").and_then(Value::as_array).cloned().unwrap_or_default();
+        let v = self.get_json("https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all?timezone_offset=-480&type=all&offset=&page=1&features=itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote").await?;
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let arr = v.pointer("/data/items").and_then(Value::as_array).cloned().unwrap_or_default();
+        let mut out: Vec<MediaItem> = Vec::new();
+        for item in arr {
+            let Some(archive) = item.pointer("/modules/module_dynamic/major/archive") else { continue; };
+            let Some(bvid) = archive.get("bvid").and_then(Value::as_str) else { continue; };
+            let author = item.pointer("/modules/module_author/name").and_then(Value::as_str).unwrap_or("").to_string();
+            let mid = item.pointer("/modules/module_author/mid").and_then(Value::as_i64).map(|x| x.to_string());
+            let pub_time = item.pointer("/modules/module_author/pub_time").and_then(Value::as_str).unwrap_or("").to_string();
+            let title = clean_title(archive.get("title").and_then(Value::as_str).unwrap_or(""));
+            let pic = archive.get("cover").and_then(Value::as_str).unwrap_or("");
+            let cover = if let Some(rest) = pic.strip_prefix("//") { format!("https://{rest}") } else { pic.replace("http://", "https://") };
+            let duration_ms = archive.get("duration_text").and_then(Value::as_str).map(parse_hms).unwrap_or(0);
+            let mut badges = vec!["B站".to_string(), "关注动态".to_string()];
+            if !pub_time.is_empty() { badges.push(pub_time); }
+            if let Some(view) = archive.pointer("/stat/view").and_then(Value::as_str).and_then(|x| x.parse::<u64>().ok()) { badges.push(format_views(view)); }
+            if out.iter().any(|x| x.native_id.as_deref() == Some(bvid)) { continue; }
+            out.push(MediaItem { id: format!("bili:{bvid}"), source: Source::Bilibili, kind: MediaKind::Video, title, subtitle: author.clone(), artists: vec![Artist { name: author, id: mid }], album: None, cover_url: if cover.is_empty() { None } else { Some(cover) }, duration_ms, badges, native_id: Some(bvid.to_string()), cid: None, web_url: Some(format!("https://www.bilibili.com/video/{bvid}")), local_path: None });
+        }
+        Ok(out)
+    }
+    /// Recommended videos for the current user (falls back to the anonymous recommendation endpoint).
+    pub async fn rcmd(&self, limit: u32) -> Result<Vec<MediaItem>> {
+        let params: Vec<(&str, String)> = vec![("web_location", "1430650".into()), ("y_num", "4".into()), ("fresh_type", "4".into()), ("feed_version", "V8".into()), ("fresh_idx_1h", "1".into()), ("fetch_row", "1".into()), ("fresh_idx", "1".into()), ("brush", "0".into()), ("homepage_ver", "1".into()), ("ps", limit.to_string())];
+        let mut v = self.get_signed("https://api.bilibili.com/x/web-interface/wbi/index/top/feed/rcmd", &params).await.unwrap_or(Value::Null);
+        if v.get("code").and_then(Value::as_i64) != Some(0) || v.pointer("/data/item").and_then(Value::as_array).map(|a| a.is_empty()).unwrap_or(true) {
+            v = self.get_json(&format!("https://api.bilibili.com/x/web-interface/index/top/rcmd?fresh_type=3&ps={limit}&version=1")).await?;
+        }
+        let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
+        if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
+        let arr = v.pointer("/data/item").and_then(Value::as_array).cloned().unwrap_or_default();
         let mut out = Vec::new();
-        for c in arr { if let Some(major) = c.pointer("/modules/module_dynamic/dyn_archive") { if let Some(item) = video_to_item(major) { out.push(item); } } }
-        if out.is_empty() { if let Ok(list) = self.related("BV1GJ411x7h7").await { return Ok(list.into_iter().take(12).collect()); } }
+        for it in arr {
+            let goto = it.get("goto").and_then(Value::as_str).unwrap_or(""); if !goto.is_empty() && goto != "av" { continue; } if it.get("bvid").and_then(Value::as_str).unwrap_or("").is_empty() { continue; }
+            if let Some(mut item) = video_to_item(&it) { if let Some(rc) = it.get("rcmd_reason") { if let Some(s) = rc.as_str() { if !s.is_empty() { item.badges.push(s.to_string()); } } else if let Some(s) = rc.get("content").and_then(Value::as_str) { if !s.is_empty() { item.badges.push(s.to_string()); } } } out.push(item); }
+        }
         Ok(out)
     }
 

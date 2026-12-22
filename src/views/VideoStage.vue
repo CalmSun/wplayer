@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X, MessageSquareText, Star, ThumbsUp, Share2, Radio, Coins, Bookmark, BookmarkCheck } from 'lucide-vue-next'
+import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, X, MessageSquareText, Star, ThumbsUp, Share2, Radio, Coins, Bookmark, BookmarkCheck, Sparkles, ChevronDown, CheckCircle2, ListVideo } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
@@ -33,6 +33,14 @@ const stats = ref({ fps: 0, dropped: 0, width: 0, height: 0 })
 const aid = ref(0)
 const isFav = ref(false)
 const isLikedVideo = ref(false)
+const rcmdVideos = ref<any[]>([])
+const rcmdLoading = ref(false)
+const showPages = ref(false)
+const pageList = ref<{ cid: number; page: number; title: string; durationMs: number }[]>([])
+const activeCid = ref(0)
+const maxQn = ref(Number(localStorage.getItem('wplayer.biliMaxQn') || '0') || 0)
+const qnCaps = [{ v: 0, l: '不限制（自动最高）' }, { v: 127, l: '8K' }, { v: 126, l: '杜比视界' }, { v: 125, l: 'HDR' }, { v: 120, l: '4K' }, { v: 116, l: '1080P 60帧' }, { v: 112, l: '1080P 高码率' }, { v: 80, l: '1080P' }, { v: 64, l: '720P' }, { v: 32, l: '480P' }, { v: 16, l: '360P' }]
+const activePage = computed(() => pageList.value.find((x) => x.cid === activeCid.value)?.page ?? 1)
 const coinBusy = ref(false)
 const coinOpen = ref(false)
 const inLater = ref(false)
@@ -61,13 +69,14 @@ function saveDmOptions() { try { localStorage.setItem('wplayer.danmakuOpts', JSO
 function applyDmOptions() { renderer?.setOptions(dmOpts.value); saveDmOptions() }
 
 // Any drawer/modal opened above the video hides the native mpv child window (WebView cannot paint over it); playback keeps running behind.
-const overlayOpen = computed(() => !!(nav.commentsOpen || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen || descOpen.value || favOpen.value || coinOpen.value))
+const overlayOpen = computed(() => !!(nav.commentsOpen || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen || descOpen.value || favOpen.value || coinOpen.value || qualityOpen.value || dmSettingsOpen.value || rateOpen.value || showPages.value))
 const current = computed(() => player.current)
 const isBili = computed(() => current.value?.source === 'bilibili')
 const isNetease = computed(() => current.value?.source === 'netease')
 const likedNow = computed(() => isNetease.value && (library.likedIds as number[]).includes(Number(current.value?.nativeId ?? current.value?.id.replace('ne:', ''))))
 const qualityOptions = computed(() => player.qualities)
-const currentQualityLabel = computed(() => player.qualityLabel || (current.value?.badges?.[0] ?? '自动'))
+const currentQualityLabel = computed(() => { const l = player.qualityLabel || (current.value?.badges?.[0] ?? '自动'); return maxQn.value > 0 ? l + ' · 上限 ' + (qnCaps.find((x) => x.v === maxQn.value)?.l ?? maxQn.value) : l })
+const filteredQualities = computed(() => maxQn.value > 0 ? qualityOptions.value.filter((q) => q.qn <= maxQn.value) : qualityOptions.value)
 
 onMounted(() => {
   if (videoRef.value) player.attachVideo(videoRef.value)
@@ -115,6 +124,8 @@ async function initExtras() {
         api.biliArchiveLike(aid.value).then((f) => { if (current.value?.id === c.id) isLikedVideo.value = f }).catch(() => {})
         api.biliIsInLater(aid.value).then((f) => { if (current.value?.id === c.id) inLater.value = f }).catch(() => {})
       }
+      if (d?.pages?.length) { pageList.value = d.pages; activeCid.value = c.cid || d.pages[0].cid } else { pageList.value = [] }
+      void loadRcmd()
       const subs = await api.biliSubtitles(bvid, c.cid, d?.aid ?? 0).catch(() => [])
       subtitles.value = subs
       if (subs.length) { activeSub.value = subs[0].url; const lyr = await api.biliSubtitle(subs[0].url).catch(() => null); subLines.value = lyr?.lines ?? [] }
@@ -122,6 +133,20 @@ async function initExtras() {
   }
 }
 
+async function loadRcmd() {
+  if (!isBili.value || rcmdLoading.value) return
+  rcmdLoading.value = true
+  try { rcmdVideos.value = (await api.biliRcmd(12)).slice(0, 12) } catch { rcmdVideos.value = [] } finally { rcmdLoading.value = false }
+}
+function switchPage(p: { cid: number; page: number; title: string; durationMs: number }) {
+  showPages.value = false
+  const c = current.value; if (!c || c.source !== 'bilibili' || p.cid === activeCid.value) return
+  activeCid.value = p.cid
+  const it: any = { ...c, id: c.id + '#p' + p.page + '' + p.cid, cid: p.cid, durationMs: p.durationMs || c.durationMs, title: c.title + (pageList.value.length > 1 ? ' · P' + p.page : '') }
+  void player.playItem(it)
+}
+function toggleDesc() { descOpen.value = !descOpen.value; if (descOpen.value) { favOpen.value = false; coinOpen.value = false; sideTab.value = 'related'; void loadRcmd() } }
+async function setMaxQn(v: number) { maxQn.value = v; localStorage.setItem('wplayer.biliMaxQn', String(v)); player.biliMaxQn = v; player.toast(v ? '清晰度上限已设为 ' + (qnCaps.find((x) => x.v === v)?.l ?? String(v)) : '已取消清晰度上限', 'success'); if (v > 0 && player.qualityQn > v) { const best = qualityOptions.value.filter((q) => q.qn <= v).sort((a, b) => b.qn - a.qn)[0]; if (best) { await player.setBilibiliQuality(best.qn) } } }
 function openComments() { const c = current.value; if (!c || c.source !== 'bilibili') return; window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: aid.value || (c as any).aid || 0, title: c.title, subtitle: c.subtitle } })) }
 async function likeVideo() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能点赞视频', 'info'); return } try { const next = !isLikedVideo.value; await api.biliArchiveLikeSet(aid.value, next); isLikedVideo.value = next; player.toast(next ? '已点赞' : '已取消点赞', 'success') } catch (e) { player.toast((e as Error).message || '点赞失败', 'error') } }
 async function toggleLater() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能使用稍后再看', 'info'); return } if (laterBusy.value) return; laterBusy.value = true; try { const next = !inLater.value; await api.biliWatchLaterToggle(aid.value, !next); inLater.value = next; player.toast(next ? '已加入稍后再看' : '已从稍后再看移除', 'success') } catch (e) { player.toast((e as Error).message || '操作失败', 'error') } finally { laterBusy.value = false } }
@@ -132,7 +157,7 @@ async function coinVideo(multiply: number) {
   coinBusy.value = true
   try { await api.biliCoin(aid.value, multiply, false); player.toast('已投 ' + multiply + ' 枚硬币，感谢支持 UP 主', 'success'); coinOpen.value = false } catch (e) { player.toast((e as Error).message || '投币失败，可能硬币不足或已投过币', 'error') } finally { coinBusy.value = false }
 }
-async function openFav() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能收藏视频', 'info'); return } try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2); favOpen.value = true } catch (e) { player.toast((e as Error).message, 'error') } }
+async function openFav() { if (!isBili.value || !aid.value) return; if (!library.biliNav?.loggedIn) { player.toast('登录哔哩哔哩后才能收藏视频', 'info'); return } try { favFolders.value = await api.biliFavoriteFolders(library.biliNav.mid, 2); favOpen.value = true; descOpen.value = false; coinOpen.value = false } catch (e) { player.toast((e as Error).message, 'error') } }
 async function dealFav(folderId: number) { try { const add = !favSelected.value.includes(folderId); await api.biliFavoriteDeal(aid.value, add, [folderId]); favSelected.value = add ? [...favSelected.value, folderId] : favSelected.value.filter((x) => x !== folderId); isFav.value = favSelected.value.length > 0; player.toast(add ? '已收藏到「' + (favFolders.value.find((f) => f.id === folderId)?.title ?? '') + '」' : '已取消收藏', 'success') } catch (e) { player.toast((e as Error).message, 'error') } }
 function playRelated(v: any) { void player.playItem(v) }
 function shareVideo() { const c = current.value; if (!c) return; const url = c.webUrl ?? ''; if (url) { navigator.clipboard?.writeText(url).catch(() => {}); player.toast('已复制视频链接', 'success') } }
@@ -337,15 +362,19 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
       </div>
       <div class="vs-top-actions">
         <span class="chip violet" v-if="isBili">哔哩哔哩</span>
-        <button v-if="isBili" class="glass-chip" :class="{ on: isLikedVideo }" title="点赞视频" @click="likeVideo"><ThumbsUp :size="15" :fill="isLikedVideo ? 'currentColor' : 'none'" /> {{ isLikedVideo ? '已赞' : '点赞' }}</button><div v-if="isBili" class="coin-wrap"><button class="glass-chip" title="给视频投币" @click="openCoin"><Coins :size="15" /> 投币</button>  <div v-if="coinOpen" class="coin-pop glass-strong"><div class="coin-title">投币支持 UP 主</div><button class="btn sm primary" :disabled="coinBusy" @click="coinVideo(1)">投 1 枚硬币</button><button class="btn sm" :disabled="coinBusy" @click="coinVideo(2)">投 2 枚硬币</button></div></div><button v-if="isBili" class="glass-chip" :class="{ on: inLater }" title="稍后再看" @click="toggleLater"><component :is="inLater ? BookmarkCheck : Bookmark" :size="15" /> {{ inLater ? '已在稍后再看' : '稍后再看' }}</button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: isLikedVideo }" title="点赞视频" @click="likeVideo"><ThumbsUp :size="15" :fill="isLikedVideo ? 'currentColor' : 'none'" /> {{ isLikedVideo ? '已赞' : '点赞' }}</button>
+        <div v-if="isBili" class="coin-wrap"><button class="glass-chip" :class="{ on: coinOpen }" title="给视频投币" @click="openCoin"><Coins :size="15" /> 投币</button>
+          <div v-if="coinOpen" class="coin-pop glass-strong"><div class="coin-title">投币支持 UP 主</div><button class="btn sm primary" :disabled="coinBusy" @click="coinVideo(1)">投 1 枚硬币</button><button class="btn sm" :disabled="coinBusy" @click="coinVideo(2)">投 2 枚硬币</button><div class="muted small">硬币不可退回，请确认后再投</div></div>
+        </div>
         <button v-if="isBili" class="glass-chip" :class="{ on: isFav }" title="收藏视频" @click="openFav"><Star :size="15" :fill="isFav ? 'currentColor' : 'none'" /> {{ isFav ? '已收藏' : '收藏' }}</button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: inLater }" title="稍后再看" @click="toggleLater"><component :is="inLater ? BookmarkCheck : Bookmark" :size="15" /> {{ inLater ? '已在稍后再看' : '稍后再看' }}</button>
         <button v-if="isBili" class="glass-chip" title="查看评论" @click="openComments"><MessageSquareText :size="15" /> 评论</button>
-        <button v-if="isBili" class="glass-chip" title="复制分享链接" @click="shareVideo"><Share2 :size="15" /></button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: descOpen }" title="简介与推荐视频" @click="toggleDesc"><Sparkles :size="15" /> {{ descOpen ? '收起推荐' : '推荐视频' }}</button>
         <button v-if="isBili" class="glass-chip" :class="{ on: player.danmakuOn }" title="开关弹幕 (D)" @click="player.toggleDanmaku()"><MessageSquare v-if="player.danmakuOn" :size="15" /><MessageSquareOff v-else :size="15" /> 弹幕 {{ player.danmaku.length || '' }}</button>
-        <button v-if="player.mpvActive" class="glass-chip" title="切换内封/外挂字幕轨" @click="cycleMpvSubtitle"><Captions :size="15" /> 字幕轨</button>
-        <button v-if="player.mpvActive" class="glass-chip" title="开关字幕显示" @click="toggleMpvSubs"><CaptionsOff :size="15" /> 字幕开关</button>
-        <button v-if="player.mpvActive" class="glass-chip" title="切换音轨" @click="cycleMpvAudio"><Radio :size="15" /> 音轨</button>
-        <button v-if="subtitles.length" class="glass-chip" @click="selectSub(activeSub ? '' : subtitles[0].url)"><CaptionsOff v-if="activeSub" :size="15" /><Captions v-else :size="15" /> 在线字幕</button>
+        <button v-if="player.mpvActive && !isBili" class="glass-chip" title="切换内封/外挂字幕轨" @click="cycleMpvSubtitle"><Captions :size="15" /> 字幕轨</button>
+        <button v-if="player.mpvActive && !isBili" class="glass-chip" title="开关字幕显示" @click="toggleMpvSubs"><CaptionsOff :size="15" /> 字幕开关</button>
+        <button v-if="player.mpvActive && !isBili" class="glass-chip" title="切换音轨" @click="cycleMpvAudio"><Radio :size="15" /> 音轨</button>
+        <button v-if="subtitles.length && isBili" class="glass-chip" @click="selectSub(activeSub ? '' : subtitles[0].url)"><CaptionsOff v-if="activeSub" :size="15" /><Captions v-else :size="15" /> 在线字幕</button>
         <button v-if="isNetease" class="glass-chip" @click="toggleLike"><Heart :size="15" :fill="likedNow ? 'currentColor' : 'none'" /> {{ likedNow ? '已喜欢' : '喜欢' }}</button>
         <button class="glass-chip" @click="togglePip"><PictureInPicture2 :size="15" /> 画中画</button>
       </div>
@@ -377,12 +406,20 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
           <Transition name="pop">
             <div v-if="qualityOpen" class="pop-panel glass-strong">
               <div class="pop-title">清晰度 <span class="muted">· 当前会话可用</span></div>
-              <div v-if="qualityOptions.length === 0" class="pop-note muted">正在探测可用清晰度…</div>
-              <button v-for="q in qualityOptions" :key="q.qn" class="pop-item" :class="{ on: q.qn === player.qualityQn }" @click="pickQuality(q.qn)">
+              <div v-if="filteredQualities.length === 0" class="pop-note muted">正在探测可用清晰度…</div>
+              <button v-for="q in filteredQualities" :key="q.qn" class="pop-item" :class="{ on: q.qn === player.qualityQn }" @click="pickQuality(q.qn)">
                 <span class="pop-label">{{ q.label }}</span><span class="pop-sub mono">{{ q.qn }}</span>
                 <Check v-if="q.qn === player.qualityQn" :size="15" />
               </button>
-              <div class="pop-note muted">游客模式通常最高 720P；1080P 及以上需要登录 B 站账号，且取决于视频本身画质。</div>
+              <div v-if="pageList.length > 1" class="qcap">
+                <div class="qcap-title"><ListVideo :size="13" /> 分 P 选集 <span class="muted">{{ pageList.length }} P</span></div>
+                <button v-for="pg in pageList" :key="pg.cid" class="pop-item" :class="{ on: pg.cid === activeCid }" @click="switchPage(pg)"><span class="pop-label ellipsis">{{ pg.page }}. {{ pg.title }}</span><Check v-if="pg.cid === activeCid" :size="14" /></button>
+              </div>
+              <div class="qcap">
+                <div class="qcap-title"><Gauge :size="13" /> 清晰度上限</div>
+                <select class="qcap-select" :value="maxQn" @change="setMaxQn(Number(($event.target as HTMLSelectElement).value))"><option v-for="c in qnCaps" :key="c.v" :value="c.v">{{ c.l }}</option></select>
+                <div class="muted qcap-note">上限用于限制自动选择和手动切换的最高清晰度，避免卡顿或流量消耗；实际可用档位取决于账号与视频本身。</div>
+              </div>
             </div>
           </Transition>
         </div>
@@ -428,6 +465,25 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
     <!-- Side info panel -->
     <Transition name="slide-info">
       <aside v-if="descOpen && isBili" class="vs-info glass-strong">
+        <div class="row" style="justify-content:space-between"><div class="row gap-8"><button class="vs-side-tab" :class="{ on: sideTab === 'info' }" @click="sideTab = 'info'">简介 / 标签</button><button class="vs-side-tab" :class="{ on: sideTab === 'related' }" @click="sideTab = 'related'; void loadRcmd()">推荐视频</button></div><button class="icon-btn" @click="descOpen = false"><X :size="16" /></button></div>
+        <template v-if="sideTab === 'info'">
+          <div v-if="pageList.length > 1" class="vs-pages"><button v-for="pg in pageList" :key="pg.cid" class="vs-page-chip" :class="{ on: pg.cid === activeCid }" @click="switchPage(pg)">P{{ pg.page }} · {{ pg.title }}</button></div>
+          <p>{{ detailDesc || '暂无简介' }}</p>
+          <div v-if="tags.length" class="vs-tags"><span v-for="t in tags" :key="t" class="chip cyan">{{ t }}</span></div>
+          <button class="btn sm" @click="api.openExternal(current.webUrl!).catch(() => {})">在 B 站打开 ↗</button>
+        </template>
+        <template v-else>
+          <div class="vs-side-sub"><Sparkles :size="13" /> 为你推荐 <span class="muted">· 基于观看兴趣</span></div>
+          <div v-if="rcmdLoading && !rcmdVideos.length" class="muted small">正在获取推荐视频…</div>
+          <div v-else-if="!rcmdVideos.length" class="muted small">暂时没有推荐视频</div>
+          <button v-for="r in rcmdVideos" :key="r.id" class="vs-related" @click="playRelated(r)"><img v-if="r.coverUrl" :src="r.coverUrl" alt="" loading="lazy" referrerpolicy="no-referrer" /><div class="grow" style="min-width:0"><div class="ellipsis vs-rel-title">{{ r.title }}</div><div class="muted small ellipsis">{{ r.subtitle }}</div></div></button>
+          <div v-if="relatedVideos.length" class="vs-side-sub" style="margin-top:6px"><MessageSquareText :size="13" /> 相关推荐</div>
+          <button v-for="r in relatedVideos" :key="r.id" class="vs-related" @click="playRelated(r)"><img v-if="r.coverUrl" :src="r.coverUrl" alt="" loading="lazy" referrerpolicy="no-referrer" /><div class="grow" style="min-width:0"><div class="ellipsis vs-rel-title">{{ r.title }}</div><div class="muted small ellipsis">{{ r.subtitle }}</div></div></button>
+        </template>
+      </aside>
+    </Transition>
+    <Transition name="slide-info">
+      <aside v-if="descOpen && isBili" class="vs-info glass-strong">
         <div class="row" style="justify-content:space-between"><div class="row gap-8"><button class="vs-side-tab" :class="{ on: sideTab === 'info' }" @click="sideTab = 'info'">简介 / 标签</button><button class="vs-side-tab" :class="{ on: sideTab === 'related' }" @click="sideTab = 'related'">相关推荐 {{ relatedVideos.length }}</button></div><button class="icon-btn" @click="descOpen = false"><X :size="16" /></button></div>
         <template v-if="sideTab === 'info'">
           <p>{{ detailDesc || '暂无简介' }}</p>
@@ -447,7 +503,6 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
         <button v-for="f in favFolders" :key="f.id" class="vs-fav-item" :class="{ on: favSelected.includes(f.id) }" @click="dealFav(f.id)"><Star :size="14" :fill="favSelected.includes(f.id) ? 'currentColor' : 'none'" /><span class="grow ellipsis">{{ f.title }}</span><span class="muted small">{{ f.mediaCount }}</span></button>
       </aside>
     </Transition>
-    <button v-if="isBili && !descOpen" class="glass-chip vs-desc-toggle" @click="descOpen = true">简介 / 推荐</button>
   </section>
 </template>
 
@@ -516,7 +571,15 @@ function resetDm() { dmOpts.value = { ...DEFAULT_DANMAKU_OPTIONS }; applyDmOptio
 .vs-info { position: absolute; z-index: 7; right: 20px; top: 70px; width: 320px; max-height: 60%; overflow-y: auto; border-radius: 20px; padding: 16px; display: flex; flex-direction: column; gap: 10px; }
 .vs-info h3 { margin: 0; font-size: 15px; }
 .vs-info p { margin: 0; font-size: 12.5px; color: var(--text-mid); white-space: pre-wrap; line-height: 1.7; user-select: text; }
-.vs-desc-toggle { position: absolute; z-index: 5; right: 22px; bottom: 92px; }
+.qcap { display: flex; flex-direction: column; gap: 4px; margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--glass-stroke); max-height: 220px; overflow-y: auto; }
+.qcap-title { display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 650; color: var(--text-mid); padding: 0 6px; }
+.qcap-select { height: 30px; border-radius: 10px; padding: 0 8px; font-size: 12px; color: var(--text-hi); background: var(--glass-2); border: 1px solid var(--glass-stroke); outline: none; }
+.qcap-select option { background: #10162e; color: #fff; }
+.qcap-note { font-size: 10.5px; line-height: 1.55; padding: 2px 6px 0; }
+.vs-pages { display: flex; flex-wrap: wrap; gap: 5px; }
+.vs-page-chip { padding: 3px 9px; border-radius: 99px; font-size: 11.5px; color: var(--text-mid); background: var(--glass-2); border: 1px solid transparent; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.vs-page-chip.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 40%, transparent); }
+.vs-side-sub { display: flex; align-items: center; gap: 5px; font-size: 11.5px; font-weight: 650; color: var(--text-mid); }
 .slide-info-enter-active, .slide-info-leave-active { transition: opacity 0.25s, transform 0.3s var(--ease-out); }
 .slide-info-enter-from, .slide-info-leave-to { opacity: 0; transform: translateX(20px); }
 .vs-side-tab { font-size: 12.5px; padding: 4px 10px; border-radius: 99px; color: var(--text-low); }

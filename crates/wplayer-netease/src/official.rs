@@ -219,6 +219,43 @@ impl NeteaseClient {
         std::fs::write(dest, &bytes).map_err(|e| WPlayerError::Io(e))?;
         Ok(url)
     }
+
+    /// Comments sorted by time (网易云「最新评论」): the plain endpoint accepts `beforeTime` (ms timestamp) for cursor pagination and returns newest-first comments when `sortType=2` is combined with a fresh `beforeTime` on the first page.
+    pub async fn comments_sorted_official(&self, song_id: i64, limit: u32, offset: u32, before_time: Option<i64>) -> Result<crate::CommentPage> {
+        let bt = before_time.unwrap_or(0);
+        let url = format!("https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?offset={offset}&limit={limit}&beforeTime={bt}&sortType=2&timestamp={}", super::now_ms());
+        let body = self.plain_json(&url).await?;
+        let code = code_of(&body);
+        if code != 200 { return Err(prov_err(format!("读取最新评论失败（code={code} {}）", msg_of(&body)))); }
+        let mut page = super::parse_comment_page(&body);
+        // Merge hot comments into the regular list like kaoyan-helper sortType=2, de-duplicated and sorted by time descending.
+        let mut all: Vec<crate::Comment> = Vec::new();
+        for c in page.hot.drain(..).chain(page.comments.drain(..)) { if !all.iter().any(|x| x.id == c.id) { all.push(c); } }
+        all.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
+        page.total = page.total.max(all.len() as u32);
+        page.comments = all;
+        page.more = body.get("more").and_then(Value::as_bool).unwrap_or(false);
+        Ok(page)
+    }
+    /// Latest comments for a song (网易云「最新评论」), plain official endpoint with cursor pagination.
+    pub async fn comments_new_official(&self, song_id: i64, limit: u32, offset: u32) -> Result<crate::CommentPage> {
+        let url = format!("https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?offset={offset}&limit={limit}&timestamp={}", super::now_ms());
+        let body = self.plain_json(&url).await?;
+        let code = code_of(&body);
+        if code != 200 { return Err(prov_err(format!("读取最新评论失败（code={code} {}）", msg_of(&body)))); }
+        let arr = body.get("comments").and_then(Value::as_array).cloned().unwrap_or_default();
+        let parse = |v: &Value| -> crate::Comment {
+            let uid = v.pointer("/user/userId").and_then(Value::as_i64).map(|x| x.to_string()).unwrap_or_default();
+            let be = v.get("beReplied").and_then(Value::as_array).and_then(|a| a.first());
+            crate::Comment { id: v.get("commentId").and_then(Value::as_i64).map(|x| x.to_string()).unwrap_or_default(), user: v.pointer("/user/nickname").and_then(Value::as_str).unwrap_or("").to_string(), avatar: v.pointer("/user/avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(), content: v.get("content").and_then(Value::as_str).unwrap_or("").to_string(), liked_count: v.get("likedCount").and_then(Value::as_u64).unwrap_or(0) as u32, time_ms: v.get("time").and_then(Value::as_i64).unwrap_or(0), replied_user: be.and_then(|b| b.pointer("/user/nickname")).and_then(Value::as_str).map(str::to_string), liked: v.get("liked").and_then(Value::as_bool).unwrap_or(false), replied_count: v.get("replyCount").and_then(Value::as_u64).unwrap_or(0) as u32, location: v.pointer("/ipLocation/location").and_then(Value::as_str).unwrap_or("").to_string(), be_replied: be.and_then(|b| b.get("beRepliedCommentId")).and_then(Value::as_i64).map(|x| x.to_string()).or_else(|| if uid.is_empty() { None } else { Some(uid) }) }
+        };
+        let comments: Vec<crate::Comment> = arr.iter().map(parse).collect();
+        let hot: Vec<crate::Comment> = body.get("hotComments").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(parse).collect();
+        let more = body.get("more").and_then(Value::as_bool).unwrap_or(false);
+        let total = body.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
+        Ok(crate::CommentPage { hot, comments, total, more, more_hot: false, cursor: String::new() })
+    }
+
 }
 
 #[cfg(test)]

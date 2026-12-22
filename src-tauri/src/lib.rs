@@ -30,6 +30,12 @@ fn app_info(app: tauri::AppHandle, state: St<'_>) -> serde_json::Value {
 }
 
 #[tauri::command]
+async fn pick_folder(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder()).await.map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.to_string()).unwrap_or_default())
+}
+#[tauri::command]
 fn save_prefs(state: St<'_>, prefs: serde_json::Value) -> Result<(), String> { state.save_config(prefs).map_err(err) }
 
 #[tauri::command]
@@ -53,6 +59,41 @@ fn lyrics_window_state() -> bool { extras::lyrics_window_open() }
 #[tauri::command]
 fn lyrics_window_drag(app: tauri::AppHandle) -> Result<(), String> {
     if let Some(w) = app.get_webview_window("lyrics") { w.start_dragging().map_err(err) } else { Ok(()) }
+}
+/// Tray / shortcut: flip the desktop-lyrics lock state and tell the lyrics window (it may be click-through, so it cannot handle clicks itself).
+#[tauri::command]
+fn lyrics_window_set_locked(app: tauri::AppHandle, locked: bool) -> Result<(), String> {
+    if let Some(w) = app.get_webview_window("lyrics") {
+        extras::set_lyrics_locked(locked);
+        w.set_ignore_cursor_events(locked).map_err(err)?;
+        w.set_always_on_top(true).ok();
+        let _ = w.set_focus();
+        let _ = w.emit("lyrics://locked-changed", locked);
+    }
+    let _ = app.emit("lyrics://locked-changed", locked);
+    Ok(())
+}
+#[tauri::command]
+fn lyrics_window_get_locked() -> bool { extras::lyrics_locked() }
+#[tauri::command]
+fn lyrics_window_save_state(app: tauri::AppHandle, state: serde_json::Value) -> Result<(), String> {
+    // Persist settings in config.json so a freshly opened lyrics window gets the user's chosen style.
+    if let Some(st) = app.try_state::<Arc<AppState>>() {
+        let mut cfg = st.config.lock().unwrap().clone();
+        if let Some(o) = cfg.as_object_mut() { o.insert("lyricsStyle".into(), state); }
+        st.save_config(cfg).map_err(err)?;
+    }
+    Ok(())
+}
+#[tauri::command]
+fn lyrics_window_read_state(app: tauri::AppHandle) -> serde_json::Value {
+    app.try_state::<Arc<AppState>>().and_then(|st| st.config.lock().unwrap().get("lyricsStyle").cloned()).unwrap_or(serde_json::json!({}))
+}
+#[tauri::command]
+fn lyrics_broadcast(app: tauri::AppHandle, payload: serde_json::Value) {
+    // Also forward to the lyrics window directly: BroadcastChannel can miss messages when the window was just created.
+    if let Some(w) = app.get_webview_window("lyrics") { let _ = w.emit("lyrics://state", payload.clone()); }
+    let _ = app.emit("lyrics://state", payload);
 }
 #[tauri::command]
 fn lyrics_window_set_passthrough(app: tauri::AppHandle, passthrough: bool) -> Result<(), String> {
@@ -132,10 +173,25 @@ fn audio_load(state: St<'_>, path: String, track_id: String, autoplay: bool, sta
     Ok(())
 }
 /// Cache layout: <data>/audio-cache/<safe_id>.<ext>. Returns the cached path and whether it already exists.
+fn audio_cache_dir(state: &AppState) -> std::path::PathBuf {
+    let cfg = state.config.lock().unwrap();
+    cfg.get("cacheDir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| state.data_dir.join("audio-cache"))
+}
+#[tauri::command]
+fn audio_cache_get_dir(state: St<'_>) -> String { audio_cache_dir(&state).to_string_lossy().to_string() }
+#[tauri::command]
+fn audio_cache_set_dir(state: St<'_>, dir: String) -> Result<String, String> {
+    let dir = dir.trim().to_string();
+    let mut cfg = state.config.lock().unwrap().clone();
+    if dir.is_empty() { if let Some(o) = cfg.as_object_mut() { o.remove("cacheDir"); } }
+    else { std::fs::create_dir_all(&dir).map_err(err)?; if let Some(o) = cfg.as_object_mut() { o.insert("cacheDir".into(), serde_json::Value::String(dir)); } }
+    state.save_config(cfg).map_err(err)?;
+    Ok(audio_cache_dir(&state).to_string_lossy().to_string())
+}
 fn audio_cache_path(state: &AppState, track_id: &str, ext: &str) -> std::path::PathBuf {
     let safe_id: String = track_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
     let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    state.data_dir.join("audio-cache").join(format!("{safe_id}.{}", if ext.is_empty() { "mp3".into() } else { ext }))
+    audio_cache_dir(state).join(format!("{safe_id}.{}", if ext.is_empty() { "mp3".into() } else { ext }))
 }
 #[tauri::command]
 fn audio_cache_get(state: St<'_>, track_id: String, ext: Option<String>) -> Option<String> {
@@ -144,14 +200,14 @@ fn audio_cache_get(state: St<'_>, track_id: String, ext: Option<String>) -> Opti
 }
 #[tauri::command]
 fn audio_cache_clear(state: St<'_>) -> Result<u64, String> {
-    let dir = state.data_dir.join("audio-cache");
+    let dir = audio_cache_dir(&state);
     let mut freed = 0u64;
     if let Ok(rd) = std::fs::read_dir(&dir) { for e in rd.flatten() { if let Ok(m) = e.metadata() { if m.is_file() { freed += m.len(); let _ = std::fs::remove_file(e.path()); } } } }
     Ok(freed)
 }
 #[tauri::command]
 async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>, ext: Option<String>) -> Result<String, String> {
-    let cache_dir = state.data_dir.join("audio-cache");
+    let cache_dir = audio_cache_dir(&state);
     std::fs::create_dir_all(&cache_dir).map_err(err)?;
     let ext = ext.unwrap_or_else(|| "mp3".into());
     let path = audio_cache_path(&state, &track_id, &ext);
@@ -175,7 +231,7 @@ async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: 
 /// Ensure an audio file is cached locally, downloading it only when missing. Returns its path.
 #[tauri::command]
 async fn audio_cache_ensure(state: St<'_>, url: String, track_id: String, ext: Option<String>) -> Result<String, String> {
-    let cache_dir = state.data_dir.join("audio-cache");
+    let cache_dir = audio_cache_dir(&state);
     std::fs::create_dir_all(&cache_dir).map_err(err)?;
     let path = audio_cache_path(&state, &track_id, ext.as_deref().unwrap_or("mp3"));
     if path.exists() && std::fs::metadata(&path).map(|m| m.len() > 1024).unwrap_or(false) { return Ok(path.to_string_lossy().to_string()); }
@@ -259,6 +315,8 @@ async fn ne_comments(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<
 #[tauri::command]
 async fn ne_comments_page(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<wplayer_netease::CommentPage, String> { state.netease.comments_page(id, limit.unwrap_or(30), offset.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
+async fn ne_comments_latest(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>, before_time: Option<i64>) -> Result<wplayer_netease::CommentPage, String> { state.netease.comments_sorted(id, limit.unwrap_or(20), offset.unwrap_or(0), before_time).await.map_err(err) }
+#[tauri::command]
 async fn ne_comment_like(state: St<'_>, song_id: i64, comment_id: String, like: bool) -> Result<(), String> { state.netease.like_comment(song_id, &comment_id, like).await.map_err(err) }
 #[tauri::command]
 async fn ne_intelligence(state: St<'_>, song_id: i64, playlist_id: Option<i64>) -> Result<Vec<MediaItem>, String> { state.netease.intelligence_list(song_id, playlist_id.unwrap_or(0)).await.map_err(err) }
@@ -266,26 +324,82 @@ async fn ne_intelligence(state: St<'_>, song_id: i64, playlist_id: Option<i64>) 
 async fn ne_user_detail(state: St<'_>, uid: i64) -> Result<serde_json::Value, String> { state.netease.user_detail(uid).await.map_err(err) }
 #[tauri::command]
 async fn ne_liked_songs(state: St<'_>, uid: i64) -> Result<Vec<MediaItem>, String> { state.netease.liked_songs(uid).await.map_err(err) }
+/// Directory where NetEase downloads (audio + sidecar .lrc) are written. Configurable via `downloadDir` in config.json.
+fn download_dir(state: &AppState) -> std::path::PathBuf {
+    let cfg = state.config.lock().unwrap();
+    cfg.get("downloadDir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| state.data_dir.join("downloads").join("netease"))
+}
+fn safe_file_stem(name: &str) -> String {
+    let safe: String = name.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
+    let safe = safe.trim().trim_end_matches('.').to_string();
+    if safe.is_empty() { "song".into() } else { safe }
+}
+fn write_lrc_sidecar(path: &std::path::Path, lyrics: &wplayer_core::Lyrics) {
+    if lyrics.lines.is_empty() { return; }
+    let lrc = lyrics.lines.iter().map(|line| { let total = line.start_ms; let m = total / 60000; let sec = (total % 60000) as f64 / 1000.0; format!("[{:02}:{:05.2}]{}\n", m, sec, line.text) }).collect::<String>();
+    let _ = std::fs::write(path.with_extension("lrc"), lrc);
+}
+static DOWNLOAD_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[tauri::command]
 async fn ne_download(state: St<'_>, song_id: i64, quality: Option<String>, name: Option<String>) -> Result<String, String> {
-    let dir = state.data_dir.join("downloads").join("netease");
+    let dir = download_dir(&state);
     std::fs::create_dir_all(&dir).map_err(err)?;
     let title = name.unwrap_or_else(|| format!("song-{song_id}"));
-    let safe: String = title.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
-    let safe = safe.trim().trim_end_matches('.').to_string();
-    let safe = if safe.is_empty() { format!("song-{song_id}") } else { safe };
-    let path = dir.join(format!("{safe}.mp3"));
+    let path = dir.join(format!("{}.mp3", safe_file_stem(&title)));
     let q = wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"));
     state.netease.download_song(song_id, q, &path).await.map_err(err)?;
-    // kaoyan-helper saves the synced lyric next to the audio file as .lrc
-    if let Ok(lyrics) = state.netease.lyric(song_id).await {
-        if !lyrics.lines.is_empty() {
-            let lrc = lyrics.lines.iter().map(|line| { let total = line.start_ms; let m = total / 60000; let sec = (total % 60000) as f64 / 1000.0; format!("[{:02}:{:05.2}]{}
-", m, sec, line.text) }).collect::<String>();
-            let _ = std::fs::write(path.with_extension("lrc"), lrc);
+    if let Ok(lyrics) = state.netease.lyric(song_id).await { write_lrc_sidecar(&path, &lyrics); }
+    Ok(path.to_string_lossy().to_string())
+}
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct NeDownloadItem { song_id: i64, name: Option<String> }
+#[tauri::command]
+async fn ne_download_batch(app: tauri::AppHandle, state: St<'_>, items: Vec<NeDownloadItem>, quality: Option<String>) -> Result<serde_json::Value, String> {
+    let dir = download_dir(&state);
+    std::fs::create_dir_all(&dir).map_err(err)?;
+    DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+    let q = wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"));
+    let total = items.len();
+    let mut ok = 0usize; let mut paths: Vec<String> = Vec::new(); let mut failed: Vec<serde_json::Value> = Vec::new(); let mut cancelled = false;
+    for (i, item) in items.iter().enumerate() {
+        if DOWNLOAD_CANCEL.load(std::sync::atomic::Ordering::SeqCst) { cancelled = true; break; }
+        let title = item.name.clone().unwrap_or_else(|| format!("song-{}", item.song_id));
+        let _ = app.emit("ne-download-progress", serde_json::json!({"done": i, "total": total, "name": title, "status": "downloading"}));
+        let path = dir.join(format!("{}.mp3", safe_file_stem(&title)));
+        match state.netease.download_song(item.song_id, q, &path).await {
+            Ok(_) => {
+                if let Ok(lyrics) = state.netease.lyric(item.song_id).await { write_lrc_sidecar(&path, &lyrics); }
+                ok += 1; paths.push(path.to_string_lossy().to_string());
+                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "ok"}));
+            }
+            Err(e) => {
+                failed.push(serde_json::json!({"songId": item.song_id, "name": title, "error": e.to_string()}));
+                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "failed", "error": e.to_string()}));
+            }
         }
     }
-    Ok(path.to_string_lossy().to_string())
+    Ok(serde_json::json!({"ok": ok, "failed": failed, "paths": paths, "cancelled": cancelled, "total": total}))
+}
+#[tauri::command]
+fn ne_download_cancel() { DOWNLOAD_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst); }
+#[tauri::command]
+fn ne_download_dir_get(state: St<'_>) -> String { download_dir(&state).to_string_lossy().to_string() }
+#[tauri::command]
+fn ne_download_dir_set(state: St<'_>, dir: String) -> Result<String, String> {
+    let dir = dir.trim().to_string();
+    let mut cfg = state.config.lock().unwrap().clone();
+    if dir.is_empty() { if let Some(o) = cfg.as_object_mut() { o.remove("downloadDir"); } }
+    else { let p = std::path::PathBuf::from(&dir); std::fs::create_dir_all(&p).map_err(err)?; if !p.is_dir() { return Err("该路径不是文件夹".into()); } if let Some(o) = cfg.as_object_mut() { o.insert("downloadDir".into(), serde_json::Value::String(dir)); } }
+    state.save_config(cfg).map_err(err)?;
+    Ok(download_dir(&state).to_string_lossy().to_string())
+}
+#[tauri::command]
+async fn ne_download_pick_dir(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder()).await.map_err(|e| e.to_string())?;
+    Ok(picked.map(|p| p.to_string()).unwrap_or_default())
 }
 
 #[tauri::command]
@@ -329,6 +443,13 @@ async fn bili_playurl(state: St<'_>, bvid: String, cid: i64, qn: Option<u32>, pr
     let info = if progressive.unwrap_or(false) { state.bilibili.playurl_progressive(&bvid, cid, qn.unwrap_or(64)).await.map_err(err)? } else { state.bilibili.playurl(&bvid, cid, qn.unwrap_or(80)).await.map_err(err)? };
     serde_json::to_value(info).map_err(err)
 }
+#[tauri::command]
+async fn bili_qualities_full(state: St<'_>, bvid: String, cid: i64, preferred: Option<u32>) -> Result<Vec<wplayer_bilibili::QualityOption>, String> { state.bilibili.qualities_full(&bvid, cid, preferred.unwrap_or(80)).await.map_err(err) }
+#[tauri::command]
+async fn bili_playurl_capped(state: St<'_>, bvid: String, cid: i64, qn: Option<u32>, cap: Option<u32>) -> Result<wplayer_bilibili::PlayInfo, String> { state.bilibili.playurl_capped(&bvid, cid, qn.unwrap_or(80), cap.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_rcmd(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.rcmd(limit.unwrap_or(24)).await.map_err(err) }
+
 #[tauri::command]
 async fn bili_qualities(state: St<'_>, bvid: String, cid: i64, preferred: Option<u32>) -> Result<Vec<wplayer_bilibili::QualityOption>, String> { state.bilibili.progressive_qualities(&bvid, cid, preferred.unwrap_or(64)).await.map_err(err) }
 #[tauri::command]
@@ -516,15 +637,15 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            ping, app_info, save_prefs, check_update,
+            ping, app_info, pick_folder, save_prefs, check_update,
             mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_audio_add, mpv_set_option, mpv_stop,
-            lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_passthrough, lyrics_window_debug, tray_set_title,
+            lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_locked, lyrics_window_get_locked, lyrics_window_save_state, lyrics_window_read_state, lyrics_broadcast, lyrics_window_set_passthrough, lyrics_window_debug, tray_set_title,
             eq_get, eq_set,
             library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
             playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
-            audio_load, audio_load_url, audio_cache_get, audio_cache_clear, audio_cache_ensure, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
-            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_page, ne_comment_like, ne_cloud_all, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download,
-            bili_popular, bili_ranking, bili_search, bili_search_filtered, bili_follow, bili_coin, bili_user_videos, bili_view, bili_playurl, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
+            audio_load, audio_load_url, audio_cache_get_dir, audio_cache_set_dir, audio_cache_get, audio_cache_clear, audio_cache_ensure, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
+            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_latest, ne_comments_page, ne_comment_like, ne_cloud_all, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download, ne_download_batch, ne_download_cancel, ne_download_dir_get, ne_download_dir_set, ne_download_pick_dir,
+            bili_popular, bili_ranking, bili_search, bili_search_filtered, bili_follow, bili_coin, bili_user_videos, bili_view, bili_playurl, bili_playurl_capped, bili_qualities_full, bili_rcmd, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
             bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folder_create, bili_favorite_folder_delete, bili_favorite_folder_items, bili_folder_has_archive, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_watch_later_toggle, bili_is_in_later, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
             proxy_url, fetch_cover, open_external
         ])

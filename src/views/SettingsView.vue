@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Settings, FolderPlus, Trash2, HardDrive, Palette, Info, Keyboard, Cloud, Tv, RefreshCw, CheckCircle2, Heart, Github, Scale, Volume2, Sun, Moon, Database, ShieldCheck, ExternalLink, Sparkles, ListMusic, X, DownloadCloud, LoaderCircle, Bell, MonitorUp, SlidersHorizontal, MessageSquareText, Rocket } from 'lucide-vue-next'
+import { Settings, FolderPlus, Trash2, HardDrive, Palette, Info, Keyboard, Cloud, Tv, RefreshCw, CheckCircle2, Heart, Github, Scale, Volume2, Sun, Moon, Database, ShieldCheck, ExternalLink, Sparkles, ListMusic, X, DownloadCloud, LoaderCircle, Bell, MonitorUp, SlidersHorizontal, MessageSquareText, Rocket, FolderOpen, Download, Music2, Type, Eraser, Save } from 'lucide-vue-next'
 import { api, isTauri } from '@/api'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
@@ -12,7 +12,21 @@ const nav = useNavStore()
 const emit = defineEmits<{ login: [provider: 'netease' | 'bilibili'] }>()
 const info = ref<{ version: string; dataDir: string; platform: string; arch: string } | null>(null)
 const manualPath = ref('')
-const activeSection = ref<'library' | 'accounts' | 'appearance' | 'shortcuts' | 'about'>('library')
+const downloadDir = ref('')
+const cacheDir = ref('')
+const dirMsg = ref('')
+const dlBusy = ref(false)
+const dlStyle = ref({ opacity: 1, scale: 1, translation: true, accent: '#3ef0c8', accentB: '#9d7bff', bg: 'transparent', bgColor: '#0a0e1e', showNext: true, stroke: true, bold: true })
+async function loadDirs() { if (!isTauri()) return; try { downloadDir.value = await api.neDownloadDirGet(); cacheDir.value = await api.audioCacheGetDir() } catch { /* ignore */ } }
+async function pickDownloadDir() { if (!isTauri()) return; try { const d = await api.neDownloadPickDir(); if (d) { downloadDir.value = await api.neDownloadDirSet(d); dirMsg.value = '下载目录已设置为 ' + downloadDir.value } } catch (e) { dirMsg.value = (e as Error).message || '设置下载目录失败' } }
+async function applyDownloadDir(dir: string) { if (dlBusy.value || !isTauri()) return; dlBusy.value = true; try { downloadDir.value = await api.neDownloadDirSet(dir.trim()); dirMsg.value = dir.trim() ? '下载目录已设置为 ' + downloadDir.value : '已恢复默认下载目录：' + downloadDir.value } catch (e) { dirMsg.value = (e as Error).message || '设置下载目录失败' } finally { dlBusy.value = false } }
+async function pickCacheDir() { if (!isTauri()) return; try { const d = await api.pickFolder(); if (d) { cacheDir.value = await api.audioCacheSetDir(d); dirMsg.value = '音频缓存目录已设置为 ' + cacheDir.value } } catch (e) { dirMsg.value = (e as Error).message || '设置缓存目录失败' } }
+async function applyCacheDir(dir: string) { if (dlBusy.value || !isTauri()) return; dlBusy.value = true; try { cacheDir.value = await api.audioCacheSetDir(dir.trim()); dirMsg.value = dir.trim() ? '音频缓存目录已设置为 ' + cacheDir.value : '已恢复默认缓存目录：' + cacheDir.value } catch (e) { dirMsg.value = (e as Error).message || '设置缓存目录失败' } finally { dlBusy.value = false } }
+async function resetCacheDir() { await applyCacheDir('') }
+function saveLyricsStyle() { try { localStorage.setItem('wplayer.desktopLyricsStyle', JSON.stringify(dlStyle.value)); if (isTauri()) void api.lyricsWindowSaveState({ ...dlStyle.value } as any).catch(() => {}); player.toast('桌面歌词样式已保存', 'success') } catch { /* ignore */ } }
+function resetLyricsStyle() { dlStyle.value = { opacity: 1, scale: 1, translation: true, accent: '#3ef0c8', accentB: '#9d7bff', bg: 'transparent', bgColor: '#0a0e1e', showNext: true, stroke: true, bold: true }; saveLyricsStyle() }
+
+const activeSection = ref<'library' | 'accounts' | 'appearance' | 'downloads' | 'shortcuts' | 'about'>('library')
 const qualities = [{ v: 'standard', l: '标准 128k' }, { v: 'higher', l: '较高 192k' }, { v: 'exhigh', l: '极高 320k' }, { v: 'lossless', l: '无损 SQ' }, { v: 'hires', l: 'Hi-Res' }]
 const quality = ref(localStorage.getItem('wplayer.neteaseQuality') || 'exhigh')
 const theme = computed(() => nav.theme)
@@ -21,7 +35,11 @@ const updateInfo = ref<any>(null)
 async function doCheckUpdate() { if (!isTauri()) { player.toast('检查更新仅在桌面端可用', 'info'); return } updateState.value = 'checking'; try { const info = await api.checkUpdate(); updateInfo.value = info; if (info.error) updateState.value = 'error'; else if (info.hasUpdate) updateState.value = 'available'; else updateState.value = 'latest' } catch (e) { updateState.value = 'error'; updateInfo.value = { error: (e as Error).message } } }
 function downloadUpdate() { const url = updateInfo.value?.assetUrl || updateInfo.value?.url; if (url) void api.openExternal(url).catch(() => {}) }
 
-onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } } })
+onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } }
+  void loadDirs()
+  try { const raw = localStorage.getItem('wplayer.desktopLyricsStyle'); if (raw) dlStyle.value = { ...dlStyle.value, ...JSON.parse(raw) } } catch { /* ignore */ }
+  try { if (isTauri()) { const saved = await api.lyricsWindowReadState(); if (saved && Object.keys(saved).length) dlStyle.value = { ...dlStyle.value, ...(saved as any) } } } catch { /* ignore */ }
+})
 async function persistFolders() { if (!isTauri()) return; try { const i = await api.appInfo(); await api.savePrefs({ ...i.prefs, folders: library.folders }) } catch { /* ignore */ } }
 async function addFolder() { const rep = await library.addFolders(); if (rep) player.toast(`扫描完成：新增 ${rep.audioAdded} 首音乐、${rep.videoAdded} 个视频`, 'success') }
 async function addManual() {
@@ -35,7 +53,7 @@ async function rescan() { const rep = await library.scan(); if (rep) player.toas
 function setQuality(q: string) { quality.value = q; localStorage.setItem('wplayer.neteaseQuality', q) }
 function open(url: string) { void api.openExternal(url).catch(() => {}) }
 const shortcuts = [
-  ['Ctrl K', '唤起指令中心 / 全局搜索'], ['Space', '播放 / 暂停'], ['F', '进入或退出沉浸播放页'], ['Esc', '关闭面板 / 退出播放页'], ['M', '静音 / 取消静音'], ['Alt + → / ←', '下一首 / 上一首'], ['Ctrl + → / ←', '快进 / 快退 10 秒'], ['Alt + ↑ / ↓', '音量增大 / 减小'], ['视频中 ← / →', '后退 / 前进 5 秒'], ['双击卡片', '立即播放'],
+  ['Ctrl K', '唤起指令中心 / 全局搜索'], ['Space', '播放 / 暂停'], ['F', '进入或退出沉浸播放页'], ['Esc', '关闭面板 / 退出播放页'], ['M', '静音 / 取消静音'], ['Alt + → / ←', '下一首 / 上一首'], ['Ctrl + → / ←', '快进 / 快退 10 秒'], ['Alt + ↑ / ↓', '音量增大 / 减小'], ['视频中 ← / →', '后退 / 前进 5 秒'], ['双击卡片', '立即播放'], ['Alt + Shift + L', '开关桌面歌词'], ['Alt + Shift + U', '解锁 / 锁定桌面歌词'],
 ]
 const cacheBusy = ref(false)
 const cacheMsg = ref('')
@@ -58,6 +76,7 @@ async function clearAudioCache() {
         <button :class="{ on: activeSection === 'accounts' }" @click="activeSection = 'accounts'"><Cloud :size="16" /> 账号与音源</button>
         <button :class="{ on: activeSection === 'appearance' }" @click="activeSection = 'appearance'"><Palette :size="16" /> 外观与主题</button>
         <button :class="{ on: activeSection === 'shortcuts' }" @click="activeSection = 'shortcuts'"><Keyboard :size="16" /> 快捷键</button>
+        <button :class="{ on: activeSection === 'downloads' }" @click="activeSection = 'downloads'"><Download :size="16" /> 下载与歌词</button>
         <button :class="{ on: activeSection === 'about' }" @click="activeSection = 'about'"><Info :size="16" /> 关于 WPlayer</button>
       </nav>
 
@@ -115,6 +134,42 @@ async function clearAudioCache() {
           <div class="setting-row"><Volume2 :size="17" /><div class="grow"><div class="acct-title">播放音量</div><div class="muted acct-desc">{{ Math.round(player.volume * 100) }}%</div></div><input type="range" min="0" max="1" step="0.01" :value="player.volume" @input="player.setVolume(Number(($event.target as HTMLInputElement).value))" /></div>
         </section>
 
+        <!-- Downloads & Desktop Lyrics -->
+        <section v-else-if="activeSection === 'downloads'" class="glass set-card fade-up">
+          <h2><Download :size="19" /> 下载与桌面歌词</h2>
+          <p class="muted">网易云歌曲（单曲与歌单批量）下载到下方目录，每个音频会同时保存同名 .lrc 歌词文件。</p>
+          <h3 class="sub-h">网易云下载目录</h3>
+          <div class="dir-box glass">
+            <FolderOpen :size="16" />
+            <input class="dir-input mono" :value="downloadDir" placeholder="默认：应用数据目录/downloads/netease" spellcheck="false" @change="applyDownloadDir(($event.target as HTMLInputElement).value)" />
+            <button class="btn sm primary" :disabled="dlBusy" @click="pickDownloadDir"><FolderOpen :size="13" /> 选择文件夹</button>
+            <button class="btn sm" :disabled="dlBusy" @click="applyDownloadDir(downloadDir)"><Save :size="13" /> 保存</button>
+            <button class="btn sm" :disabled="dlBusy" title="恢复默认下载目录" @click="applyDownloadDir('')"><Eraser :size="13" /> 默认</button>
+          </div>
+          <div class="muted small" style="margin:6px 4px 14px">可以直接粘贴任意文件夹路径（例如 D:\Music\WPlayer）后按回车或点「保存」；目录不存在时会自动创建。{{ dirMsg }}</div>
+          <h3 class="sub-h">音频播放缓存目录</h3>
+          <div class="dir-box glass">
+            <Database :size="16" />
+            <input class="dir-input mono" :value="cacheDir" placeholder="默认：应用数据目录/audio-cache" spellcheck="false" @change="applyCacheDir(($event.target as HTMLInputElement).value)" />
+            <button class="btn sm" :disabled="dlBusy" @click="pickCacheDir"><FolderOpen :size="13" /> 选择文件夹</button>
+            <button class="btn sm" :disabled="dlBusy" @click="resetCacheDir"><Eraser :size="13" /> 默认</button>
+            <button class="btn sm" :disabled="dlBusy" @click="applyCacheDir(cacheDir)"><Save :size="13" /> 保存</button>
+          </div>
+          <div class="muted small" style="margin:6px 4px 14px">在线歌曲首次播放时会缓存到该目录，之后拖动进度、重新播放都从本地读取。</div>
+          <h3 class="sub-h">桌面歌词样式</h3>
+          <div class="dl-style-box glass">
+            <div class="dl-style-row"><span>背景</span><div class="seg"><button :class="{ on: dlStyle.bg === 'transparent' }" @click="dlStyle.bg = 'transparent'">完全透明（默认）</button><button :class="{ on: dlStyle.bg === 'glass' }" @click="dlStyle.bg = 'glass'">毛玻璃卡片</button><button :class="{ on: dlStyle.bg === 'solid' }" @click="dlStyle.bg = 'solid'">纯色卡片</button></div></div>
+            <label v-if="dlStyle.bg === 'solid'" class="dl-style-row"><span>卡片颜色</span><input type="color" v-model="dlStyle.bgColor" /></label>
+            <label class="dl-style-row"><span>文字不透明度 <b>{{ Math.round(dlStyle.opacity * 100) }}%</b></span><input type="range" min="0.25" max="1" step="0.05" v-model.number="dlStyle.opacity" /></label>
+            <label class="dl-style-row"><span>字号缩放 <b>{{ Math.round(dlStyle.scale * 100) }}%</b></span><input type="range" min="0.6" max="1.8" step="0.05" v-model.number="dlStyle.scale" /></label>
+            <label class="dl-style-row"><span>主色（渐变尾色）</span><input type="color" v-model="dlStyle.accent" /></label>
+            <label class="dl-style-row"><span>辅色</span><input type="color" v-model="dlStyle.accentB" /></label>
+            <div class="dl-style-checks"><label><input type="checkbox" v-model="dlStyle.translation" /> 显示翻译</label><label><input type="checkbox" v-model="dlStyle.showNext" /> 显示下一句</label><label><input type="checkbox" v-model="dlStyle.stroke" /> 文字描边阴影</label><label><input type="checkbox" v-model="dlStyle.bold" /> 加粗歌词</label></div>
+            <div class="row gap-8 wrap" style="margin-top:8px"><button class="btn sm primary" @click="saveLyricsStyle"><Save :size="13" /> 保存并应用到桌面歌词</button><button class="btn sm" @click="resetLyricsStyle"><Eraser :size="13" /> 恢复默认</button><button class="btn sm" @click="player.toggleDesktopLyrics()"><MonitorUp :size="13" /> {{ player.lyricsWindowOpen ? '关闭桌面歌词' : '打开桌面歌词' }}</button></div>
+            <div class="muted small" style="margin-top:8px">桌面歌词窗口中也可双击歌词打开同样的设置面板；锁定后鼠标穿透，可通过托盘菜单「解锁 / 锁定桌面歌词」或快捷键 Alt+Shift+U 解锁，也可在设置页直接关闭后重新打开。</div>
+          </div>
+        </section>
+
         <!-- Shortcuts -->
         <section v-else-if="activeSection === 'shortcuts'" class="glass set-card fade-up">
           <h2><Keyboard :size="19" /> 键盘快捷键</h2>
@@ -150,7 +205,7 @@ async function clearAudioCache() {
           <p class="muted small">感谢 <a @click.prevent="open('https://github.com/SPlayer-Dev/ncm-api-rs')" href="#">ncm-api-rs</a>（WTFPL，网易云 Rust SDK）以及参考项目 <a @click.prevent="open('https://github.com/bggRGjQaUbCoE/PiliPlus')" href="#">PiliPlus</a>、<a @click.prevent="open('https://github.com/SPlayer-Dev/SPlayer')" href="#">SPlayer</a>、<a @click.prevent="open('https://github.com/qier222/YesPlayMusic')" href="#">YesPlayMusic</a>。WPlayer 未复制任何 GPL/AGPL 项目的源码或素材，仅借鉴其公开功能思路。网易云兜底传输逻辑整理自用户自有项目 kaoyan-helper-next。</p>
           <h3 class="sub-h">检查更新</h3>
           <div class="update-box glass">
-            <div class="grow"><div class="acct-title">当前版本 v{{ info?.version ?? '0.1.6' }}</div><div class="muted acct-desc"><template v-if="updateState === 'idle'">从 GitHub Releases 检查最新版本，下载安装包后手动安装（不强制自动替换文件）。</template><template v-else-if="updateState === 'checking'">正在检查更新…</template><template v-else-if="updateState === 'latest'">已是最新版本 v{{ updateInfo?.latest }}。</template><template v-else-if="updateState === 'available'">发现新版本 <b>v{{ updateInfo?.latest }}</b> · {{ updateInfo?.publishedAt ? new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN') : '' }}</template><template v-else>{{ updateInfo?.error || '检查更新失败' }}</template></div></div>
+            <div class="grow"><div class="acct-title">当前版本 v{{ info?.version ?? '0.1.7' }}</div><div class="muted acct-desc"><template v-if="updateState === 'idle'">从 GitHub Releases 检查最新版本，下载安装包后手动安装（不强制自动替换文件）。</template><template v-else-if="updateState === 'checking'">正在检查更新…</template><template v-else-if="updateState === 'latest'">已是最新版本 v{{ updateInfo?.latest }}。</template><template v-else-if="updateState === 'available'">发现新版本 <b>v{{ updateInfo?.latest }}</b> · {{ updateInfo?.publishedAt ? new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN') : '' }}</template><template v-else>{{ updateInfo?.error || '检查更新失败' }}</template></div></div>
             <button class="btn sm" :disabled="updateState === 'checking'" @click="doCheckUpdate"><LoaderCircle v-if="updateState === 'checking'" :size="14" class="spin" /><RefreshCw v-else :size="14" /> 检查更新</button>
             <button v-if="updateState === 'available'" class="btn sm primary" @click="downloadUpdate"><DownloadCloud :size="14" /> 获取新版</button>
           </div>
@@ -244,4 +299,19 @@ async function clearAudioCache() {
 .about-text a, .set-card p a { color: var(--accent-a); cursor: pointer; }
 @media (max-width: 1100px) { .settings-layout { grid-template-columns: 1fr; } .set-nav { flex-direction: row; flex-wrap: wrap; position: static; } .about-grid, .crates, .shortcut-grid { grid-template-columns: 1fr; } }
 .update-box { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 16px; margin-bottom: 6px; flex-wrap: wrap; }
+.dir-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-radius: 16px; margin-top: 8px; }
+.dir-box :deep(svg) { color: var(--accent-a); flex-shrink: 0; }
+.dir-input { flex: 1; min-width: 200px; height: 34px; padding: 0 12px; border-radius: 10px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--text-hi); font-size: 12px; outline: none; user-select: text; }
+.dir-input:focus { border-color: color-mix(in srgb, var(--accent-a) 55%, transparent); }
+.dl-style-box { display: flex; flex-direction: column; gap: 8px; padding: 14px 16px; border-radius: 18px; margin-top: 8px; }
+.dl-style-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; font-size: 12.5px; color: var(--text-mid); }
+.dl-style-row b { color: var(--accent-a); font-weight: 600; margin-left: 4px; }
+.dl-style-row input[type=range] { width: 180px; accent-color: var(--accent-a); }
+.dl-style-row input[type=color] { width: 40px; height: 24px; border: none; background: transparent; padding: 0; }
+.seg { display: flex; gap: 4px; flex-wrap: wrap; }
+.seg button { padding: 4px 10px; border-radius: 99px; font-size: 11.5px; color: var(--text-mid); background: var(--glass-1); border: 1px solid var(--glass-stroke); }
+.seg button.on { color: #06121a; background: linear-gradient(110deg, var(--accent-a), var(--accent-b)); font-weight: 700; border-color: transparent; }
+.dl-style-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12.5px; color: var(--text-mid); }
+.dl-style-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
+.dl-style-checks input { accent-color: var(--accent-a); }
 </style>

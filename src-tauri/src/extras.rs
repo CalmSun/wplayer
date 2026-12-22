@@ -20,10 +20,11 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
     let next = MenuItemBuilder::with_id("next", "下一首").build(app)?;
     let prev = MenuItemBuilder::with_id("prev", "上一首").build(app)?;
     let lyrics = MenuItemBuilder::with_id("desktop_lyrics", "桌面歌词 开 / 关").build(app)?;
+    let lyrics_lock = MenuItemBuilder::with_id("lyrics_lock", "解锁 / 锁定桌面歌词").build(app)?;
     let quit = MenuItemBuilder::with_id("quit", "退出 WPlayer").build(app)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
-    let menu = MenuBuilder::new(app).item(&show).item(&sep1).item(&play).item(&prev).item(&next).item(&sep2).item(&lyrics).item(&quit).build()?;
+    let menu = MenuBuilder::new(app).item(&show).item(&sep1).item(&play).item(&prev).item(&next).item(&sep2).item(&lyrics).item(&lyrics_lock).item(&quit).build()?;
     let icon = app.default_window_icon().cloned();
     let mut builder = TrayIconBuilder::with_id("wplayer-tray").tooltip("WPlayer · 极光声场").menu(&menu).show_menu_on_left_click(false)
         .on_menu_event(|app, event| {
@@ -33,6 +34,7 @@ pub fn setup_tray(app: &tauri::App) -> tauri::Result<()> {
                 "next" => emit_media_key(app, "next"),
                 "prev" => emit_media_key(app, "prev"),
                 "desktop_lyrics" => { let _ = app.emit("lyrics://toggle", ()); }
+                "lyrics_lock" => { let _ = app.emit("lyrics://lock-toggle", ()); }
                 "quit" => { app.exit(0); }
                 _ => {}
             }
@@ -57,12 +59,13 @@ fn toggle_main_window(app: &AppHandle) {
 pub fn setup_global_shortcuts(app: &tauri::App) {
     use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
     let handle = app.handle().clone();
-    let combos: [(&str, Modifiers, Code); 5] = [
+    let combos: [(&str, Modifiers, Code); 6] = [
         ("play_pause", Modifiers::ALT, Code::Space),
         ("next", Modifiers::ALT | Modifiers::SHIFT, Code::ArrowRight),
         ("prev", Modifiers::ALT | Modifiers::SHIFT, Code::ArrowLeft),
         ("stop", Modifiers::ALT | Modifiers::SHIFT, Code::Space),
         ("desktop_lyrics", Modifiers::ALT | Modifiers::SHIFT, Code::KeyL),
+        ("lyrics_lock", Modifiers::ALT | Modifiers::SHIFT, Code::KeyU),
     ];
     for (action, m, code) in combos {
         let sc = Shortcut::new(Some(m), code);
@@ -116,6 +119,9 @@ pub fn open_lyrics_window(app: &AppHandle) -> Result<(), String> {
 }
 pub fn close_lyrics_window(app: &AppHandle) { if let Some(win) = app.get_webview_window("lyrics") { let _ = win.close(); } LYRICS_OPEN.store(false, Ordering::SeqCst); }
 pub fn lyrics_window_open() -> bool { LYRICS_OPEN.load(Ordering::SeqCst) }
+static LYRICS_LOCKED: AtomicBool = AtomicBool::new(false);
+pub fn lyrics_locked() -> bool { LYRICS_LOCKED.load(Ordering::SeqCst) }
+pub fn set_lyrics_locked(v: bool) { LYRICS_LOCKED.store(v, Ordering::SeqCst); }
 
 /// Register the window-close behaviour: hide to tray instead of quitting unless explicitly exiting.
 pub static EXITING: AtomicBool = AtomicBool::new(false);

@@ -1,7 +1,7 @@
 {
   "name": "wplayer",
   "private": true,
-  "version": "0.1.6",
+  "version": "0.1.7",
   "type": "module",
   "description": "WPlayer — 极光声场：本地音乐、视频、网易云与哔哩哔哩的一体化 Rust 播放器",
   "license": "MIT OR Apache-2.0",

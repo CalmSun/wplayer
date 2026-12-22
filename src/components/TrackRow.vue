@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Play, Pause, ListPlus, Heart, MoreHorizontal, Music2, MonitorPlay, MessageSquareText } from 'lucide-vue-next'
+import { Play, Pause, ListPlus, Heart, MoreHorizontal, Music2, MonitorPlay, MessageSquareText, Download, LoaderCircle } from 'lucide-vue-next'
+import { ref } from 'vue'
 import type { MediaItem } from '@/api'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
@@ -18,6 +19,20 @@ function isLiked(): boolean {
 function fmt(ms: number) { const s = Math.floor((ms || 0) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
 function play() { if (active.value) void player.toggle(); else emit('play', props.item) }
 function openComments(e: Event) { e.stopPropagation(); const it = props.item; if (it.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(it.nativeId ?? it.id.replace('ne:', '')), title: it.title, subtitle: it.subtitle } })); else if (it.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: it.nativeId ?? it.id.replace('bili:', ''), title: it.title, subtitle: it.subtitle } })) }
+const downloading = ref(false)
+async function download(e: Event) {
+  e.stopPropagation()
+  const it = props.item
+  if (it.source !== 'netease' || downloading.value) return
+  const id = Number(it.nativeId ?? it.id.replace('ne:', ''))
+  if (!id) return
+  downloading.value = true
+  try {
+    const quality = localStorage.getItem('wplayer.neteaseQuality') || 'exhigh'
+    await api.neDownload(id, quality, it.subtitle + ' - ' + it.title)
+    player.toast('已下载（含歌词）：' + it.title, 'success')
+  } catch (err) { player.toast((err as Error).message || '下载失败', 'error') } finally { downloading.value = false }
+}
 async function like(e: Event) { e.stopPropagation(); if (props.item.source !== 'netease') return; if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可喜欢歌曲', 'info'); return } try { const id = Number(props.item.nativeId ?? props.item.id.replace('ne:', '')); await api.neLike(id, !isLiked()); await library.refreshLikes() } catch (err) { player.toast((err as Error).message, 'error') } }
 </script>
 
@@ -49,6 +64,7 @@ async function like(e: Event) { e.stopPropagation(); if (props.item.source !== '
     <div class="tactions">
       <button v-if="item.source === 'netease'" class="icon-btn sm" :class="{ liked: isLiked() }" title="喜欢" @click="like"><Heart :size="15"  :fill="isLiked() ? 'currentColor' : 'none'" /></button>
       <button v-if="item.source !== 'local'" class="icon-btn sm" title="查看评论" @click="openComments"><MessageSquareText :size="15" /></button>
+      <button v-if="item.source === 'netease'" class="icon-btn sm" title="下载这首歌（同时保存歌词）" :disabled="downloading" @click="download"><LoaderCircle v-if="downloading" :size="15" class="spin" /><Download v-else :size="15" /></button>
       <button class="icon-btn sm" title="加入播放队列" @click.stop="emit('add', item)"><ListPlus :size="16" /></button>
       <button class="icon-btn sm" title="从歌单移除" v-if="$attrs.onRemove" @click.stop="emit('remove')"><MoreHorizontal :size="16" /></button>
     </div>

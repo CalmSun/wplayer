@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
 import { Play, Pause, SkipBack, SkipForward, Shuffle, Repeat, Repeat1, Volume2, Volume1, VolumeX, ListMusic, Heart, Mic2, Maximize2, LoaderCircle, PictureInPicture2, AudioLines, Music2, MonitorPlay, MessageSquareText, SlidersHorizontal, MonitorUp, Settings2 } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
@@ -36,11 +36,27 @@ function ratioFromEvent(e: PointerEvent, el: HTMLElement | null): number {
   return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width))
 }
 function onSeekDown(e: PointerEvent) {
+  if (e.button !== 0) return
+  e.preventDefault()
   dragging.value = true
   dragRatio.value = ratioFromEvent(e, slider.value)
   const move = (ev: PointerEvent) => { dragRatio.value = ratioFromEvent(ev, slider.value) }
-  const up = (ev: PointerEvent) => { dragRatio.value = ratioFromEvent(ev, slider.value); dragging.value = false; window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); void player.seekRatio(dragRatio.value) }
-  window.addEventListener('pointermove', move); window.addEventListener('pointerup', up)
+  const finish = (ev: PointerEvent | null) => {
+    if (ev) dragRatio.value = ratioFromEvent(ev, slider.value)
+    dragging.value = false
+    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', finish); window.removeEventListener('pointercancel', cancel)
+    void player.seekRatio(dragRatio.value)
+  }
+  const cancel = () => { dragging.value = false; window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', finish); window.removeEventListener('pointercancel', cancel) }
+  window.addEventListener('pointermove', move); window.addEventListener('pointerup', finish); window.addEventListener('pointercancel', cancel)
+}
+function nudgeSeek(delta: number) { if (!player.current || player.isVideo) return; void player.seek(Math.max(0, Math.min(player.durationMs || 0, player.positionMs + delta))) }
+function onTimelineKey(e: KeyboardEvent) {
+  if (player.isVideo || !player.current) return
+  if (e.key === 'ArrowLeft') { e.preventDefault(); nudgeSeek(-5000) }
+  else if (e.key === 'ArrowRight') { e.preventDefault(); nudgeSeek(5000) }
+  else if (e.key === 'Home') { e.preventDefault(); void player.seek(0) }
+  else if (e.key === 'End') { e.preventDefault(); void player.seek(player.durationMs || 0) }
 }
 function onVolDown(e: PointerEvent) {
   const set = (ev: PointerEvent) => { void player.setVolume(ratioFromEvent(ev, volSlider.value)) }
@@ -103,7 +119,7 @@ onMounted(() => { /* state comes from store */ })
           <Repeat1 v-if="player.repeat === 'one'" :size="16" /><Repeat v-else :size="16" />
         </button>
       </div>
-      <div class="timeline">
+      <div v-if="!player.isVideo" class="timeline" role="slider" aria-label="播放进度" tabindex="0" :aria-valuemin="0" :aria-valuemax="Math.round(player.durationMs)" :aria-valuenow="Math.round(shownPos)" @keydown="onTimelineKey">
         <span class="time mono">{{ fmt(shownPos) }}</span>
         <div ref="slider" class="seek" :class="{ dragging }" @pointerdown="onSeekDown">
           <div class="seek-track">
@@ -121,7 +137,6 @@ onMounted(() => { /* state comes from store */ })
       <span v-if="player.current" class="fmt-badge mono">{{ player.engineState === 'playing' ? 'LIVE' : '' }}</span>
       <button v-if="player.current && (player.current.source === 'netease' || player.current.source === 'bilibili')" class="icon-btn" title="查看评论" @click="openComments()"><MessageSquareText :size="17" /></button>
       <button class="icon-btn" title="均衡器" :class="{ active: player.eqOpen }" @click="openEq()"><SlidersHorizontal :size="17" /></button>
-      <button v-if="player.current && !player.isVideo" class="icon-btn" title="桌面歌词" :class="{ active: player.lyricsWindowOpen }" @click="player.toggleDesktopLyrics()"><MonitorUp :size="17" /></button>
       <button class="icon-btn" title="频谱 / 歌词" :class="{ active: player.stage === 'now' }" @click="toggleStage()"><Mic2 :size="17" /></button>
       <button class="icon-btn" title="播放队列" :class="{ active: nav.queueOpen }" @click="nav.toggleQueue()"><ListMusic :size="17" /></button>
       <div class="vol">
@@ -146,8 +161,8 @@ onMounted(() => { /* state comes from store */ })
 .cover img, .cover-fallback { width: 58px; height: 58px; border-radius: 16px; object-fit: cover; border: 1px solid var(--glass-stroke-strong); box-shadow: var(--shadow-soft); }
 .cover-fallback { display: grid; place-items: center; background: linear-gradient(140deg, color-mix(in srgb, var(--accent-a) 34%, #0c1124), color-mix(in srgb, var(--accent-b) 34%, #0c1124)); color: #fff; }
 .cover-glow { position: absolute; inset: 6px; border-radius: 16px; z-index: -1; background: linear-gradient(140deg, var(--accent-a), var(--accent-b)); filter: blur(16px); opacity: 0.55; }
-.cover.spinning img { animation: floaty 6s ease-in-out infinite; }
-@keyframes floaty { 50% { transform: translateY(-2px); } }
+.cover.spinning img { animation: coverBreath 7s ease-in-out infinite; }
+@keyframes coverBreath { 0%, 100% { transform: translateY(0) scale(1); } 50% { transform: translateY(-1.5px) scale(1.02); } }
 .cover-fade-enter-active, .cover-fade-leave-active { transition: opacity 0.25s, transform 0.25s; }
 .cover-fade-enter-from, .cover-fade-leave-to { opacity: 0; transform: scale(0.94); }
 .meta { min-width: 0; flex: 1; }
@@ -186,6 +201,10 @@ onMounted(() => { /* state comes from store */ })
 :root[data-theme='light'] .vol-track::before { background: rgba(20,30,80,0.12); }
 .vol-fill { position: relative; height: 4px; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); }
 .vol-thumb { position: absolute; top: 50%; width: 10px; height: 10px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 1px 4px rgba(0,0,0,0.4); pointer-events: none; }
+.playerbar.compact { grid-template-columns: minmax(220px, 1fr) auto; }
+.playerbar.compact .pb-right { display: none; }
+.playerbar.compact .pb-center { flex-direction: row; gap: 8px; }
+.playerbar.compact .controls { gap: 2px; }
 @media (max-width: 1280px) { .playerbar { grid-template-columns: minmax(200px, 0.9fr) minmax(320px, 1.4fr) auto; } .expand { display: none; } .fmt-badge { display: none; } }
 @media (max-width: 1080px) { .vol-track { width: 50px; } .playerbar > :deep(.icon-btn[title='频谱 / 歌词']) { display: none; } }
 </style>

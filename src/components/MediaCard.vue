@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { ref, watch } from 'vue'
 import { Play, ListPlus, Heart, Music2, MonitorPlay, Clock3, MessageSquareText } from 'lucide-vue-next'
 import type { MediaItem } from '@/api'
 import { usePlayerStore } from '@/stores/player'
@@ -11,6 +11,7 @@ const emit = defineEmits<{ play: [item: MediaItem]; add: [item: MediaItem] }>()
 const player = usePlayerStore()
 const library = useLibraryStore()
 const imgFailed = ref(false)
+watch(() => props.item.coverUrl, () => { imgFailed.value = false })
 const isActive = () => player.current?.id === props.item.id
 const isPlaying = () => isActive() && player.playing
 function isLiked(): boolean {
@@ -81,6 +82,13 @@ async function like(e: Event) {
 .play-orb { position: absolute; right: 12px; bottom: 12px; width: 46px; height: 46px; border-radius: 50%; display: grid; place-items: center; color: #050a14; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); box-shadow: 0 10px 26px -6px color-mix(in srgb, var(--accent-b) 80%, transparent); transform: translateY(10px) scale(0.8); opacity: 0; transition: all 0.35s var(--ease-spring); }
 .card:hover .play-orb, .card.active .play-orb { opacity: 1; transform: none; }
 .card.compact .play-orb { width: 38px; height: 38px; right: 10px; bottom: 10px; }
+.card.compact .art { aspect-ratio: 16 / 9; border-radius: 12px; }
+.card.compact .art img { object-fit: cover; }
+.card.compact .compact-title { font-size: 13.5px; line-height: 1.42; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; white-space: normal; overflow: hidden; }
+.card.compact .compact-meta { padding: 8px 2px 0; }
+.card.compact .art-actions { bottom: 8px; left: 8px; gap: 5px; }
+.card.compact .mini-orb { width: 26px; height: 26px; }
+.card.compact:hover .art img { transform: scale(1.04); }
 .play-orb:hover { filter: brightness(1.1); transform: scale(1.06) !important; }
 .play-orb.show { opacity: 1; transform: none; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); }
 .eq { display: inline-flex; align-items: flex-end; gap: 2px; height: 14px; }

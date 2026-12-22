@@ -202,7 +202,10 @@ impl Worker {
             Command::Seek(ms) => {
                 if let Some(p) = &self.player {
                     let target = Duration::from_millis(ms);
-                    if p.try_seek(target).is_ok() { self.shared.status.lock().unwrap().position_ms = ms; }
+                    match p.try_seek(target) {
+                        Ok(()) => { self.pending_seek_ms = None; self.shared.status.lock().unwrap().position_ms = ms; }
+                        Err(e) => { eprintln!("[wplayer-audio] seek to {ms} ms failed: {e}"); self.pending_seek_ms = Some(ms); }
+                    }
                 } else { self.pending_seek_ms = Some(ms); }
             }
             Command::Load(req) => self.load(req)?,
@@ -216,9 +219,13 @@ impl Worker {
         *self.shared.status.lock().unwrap() = AudioStatus { state: AudioState::Loading, position_ms: 0, duration_ms: req.duration_ms, volume: self.volume, track_id: Some(req.track_id.clone()) };
         self.capture.clear();
         let file = File::open(&req.path).map_err(|e| format!("无法打开文件 {}: {e}", req.path))?;
+        let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
         let hint = std::path::Path::new(&req.path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
         let hint = match hint.as_deref() { Some("m4a") => "mp4", Some("aif") => "aiff", Some(h) => h, None => "mp3" };
-        let decoded = Decoder::builder().with_data(BufReader::new(file)).with_hint(hint).build().map_err(|e| format!("无法解码 {}: {e}", req.path))?;
+        // rodio 0.23 only seeks reliably when the decoder knows the byte length (MP3/VBR need it for duration and random access).
+        let builder = Decoder::builder().with_data(BufReader::new(file)).with_hint(hint);
+        let builder = if byte_len > 0 { builder.with_byte_len(byte_len).with_seekable(true) } else { builder };
+        let decoded = builder.build().map_err(|e| format!("无法解码 {}: {e}", req.path))?;
         let duration_ms = match decoded.total_duration() { Some(d) => d.as_millis() as u64, None => req.duration_ms };
         self.duration_ms = duration_ms;
         let sr = decoded.sample_rate().get();

@@ -13,7 +13,6 @@ import NowPlaying from '@/views/NowPlaying.vue'
 import VideoStage from '@/views/VideoStage.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import QueuePanel from '@/components/QueuePanel.vue'
-import MiniLyricBar from '@/components/MiniLyricBar.vue'
 import LoginModal from '@/components/LoginModal.vue'
 import EqualizerPanel from '@/components/EqualizerPanel.vue'
 import CommentsDrawer from '@/components/CommentsDrawer.vue'
@@ -22,7 +21,7 @@ const player = usePlayerStore()
 const library = useLibraryStore()
 const nav = useNavStore()
 const route = useRoute()
-const comments = ref<{ target: string; provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string }>({ target: '', provider: 'netease', id: 0, title: '' })
+const comments = ref<{ target: string; provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string; mode?: 'hot' | 'time' }>({ target: '', provider: 'netease', id: 0, title: '' })
 function openComments(payload: typeof comments.value) { comments.value = payload; nav.commentsOpen = true; nav.bumpOverlay() }
 function closeComments() { comments.value = { target: '', provider: 'netease', id: 0, title: '' }; nav.commentsOpen = false; nav.bumpOverlay() }
 function openLogin(provider: 'netease' | 'bilibili') { nav.openLogin(provider) }
@@ -118,11 +117,10 @@ watchEffect(() => {
       </Transition>
     </div>
 
-    <MiniLyricBar v-if="player.stage !== 'now' && player.current && !player.isVideo" />
     <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
     <CommandPalette />
     <EqualizerPanel />
-    <CommentsDrawer v-if="comments.target" :provider="comments.provider" :id="comments.id" :aid="comments.aid" :bvid="comments.bvid" :title="comments.title" :subtitle="comments.subtitle" @close="closeComments" />
+    <CommentsDrawer v-if="comments.target" :key="comments.provider + ':' + comments.id + ':' + (comments.mode || 'hot')" :provider="comments.provider" :id="comments.id" :aid="comments.aid" :bvid="comments.bvid" :title="comments.title" :subtitle="comments.subtitle" :initial-mode="comments.mode" @close="closeComments" />
     <LoginModal v-if="nav.loginOpen" :initial-provider="nav.loginProvider" @close="nav.closeLogin()" />
     <ToastHost />
   </div>

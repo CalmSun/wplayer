@@ -403,7 +403,15 @@ impl NeteaseClient {
     /// Curated hot comments for a song id. Falls back gracefully when the endpoint is unavailable.
     pub async fn hot_comments(&self, song_id: i64) -> Vec<Comment> { self.comments_page(song_id, 20, 0).await.map(|p| p.hot).unwrap_or_default() }
     /// Paginated comments with hot list + total. Tries the weapi JSON endpoint first, then falls back to the legacy encrypted path.
+    /// Latest comments (sortType=2 semantics, merged hot + newest first).
+    pub async fn comments_sorted(&self, song_id: i64, limit: u32, offset: u32, before_time: Option<i64>) -> Result<CommentPage> {
+        if self.has_session() { return self.comments_sorted_official(song_id, limit, offset, before_time).await; }
+        let page = self.comments_page(song_id, limit, offset).await?;
+        let mut all: Vec<Comment> = Vec::new(); for c in page.hot.iter().chain(page.comments.iter()) { if !all.iter().any(|x| x.id == c.id) { all.push(c.clone()); } } all.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
+        Ok(CommentPage { hot: vec![], comments: all, total: page.total, more: page.more, more_hot: false, cursor: String::new() })
+    }
     pub async fn comments_page(&self, song_id: i64, limit: u32, offset: u32) -> Result<CommentPage> {
+        if self.has_session() { if let Ok(page) = self.comments_new_official(song_id, limit, offset).await { return Ok(page); } }
         let mut last_err = String::new();
         for path in ["/v1/resource/comments/R_SO_4_{id}", "/v1/resource/comments/R_SO_4_{id}?offset={offset}&limit={limit}"] {
             let data = serde_json::json!({"rid": song_id.to_string(), "limit": limit, "offset": offset, "beforeTime": 0, "beforeTimeStr": ""});
@@ -561,12 +569,18 @@ fn extract_songs(body: &Value) -> Vec<MediaItem> {
 }
 
 fn playlist_to_info(v: &Value) -> PlaylistInfo {
+    // Recommendation endpoints return `picUrl` (personalized / recommend_resource) while playlist APIs use `coverImgUrl`; older payloads use `coverUrl`.
+    let cover = ["coverImgUrl", "picUrl", "coverUrl", "cover"].iter().find_map(|k| v.get(*k).and_then(Value::as_str)).filter(|u| !u.is_empty());
+    let creator = v.get("creator").and_then(|c| c.get("nickname")).and_then(Value::as_str).filter(|n| !n.is_empty()).or_else(|| v.get("nickname").and_then(Value::as_str)).unwrap_or("网易云音乐").to_string();
+    let track_count = v.get("trackCount").or_else(|| v.get("track_count")).and_then(Value::as_u64).unwrap_or(0) as u32;
+    let play_count = v.get("playCount").or_else(|| v.get("playcount")).or_else(|| v.get("play_count")).and_then(Value::as_u64).unwrap_or(0);
     PlaylistInfo { id: v.get("id").and_then(Value::as_i64).unwrap_or(0), name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-        cover_url: upgrade_cover(v.get("coverImgUrl").and_then(Value::as_str).unwrap_or("")).unwrap_or_default(), description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
-        track_count: v.get("trackCount").and_then(Value::as_u64).unwrap_or(0) as u32, play_count: v.get("playCount").and_then(Value::as_u64).unwrap_or(0),
-        creator: v.get("creator").and_then(|c| c.get("nickname")).and_then(Value::as_str).unwrap_or("网易云音乐").to_string(), special_type: v.get("specialType").and_then(Value::as_i64).unwrap_or(0),
+        cover_url: cover.and_then(upgrade_cover).unwrap_or_default(), description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
+        track_count, play_count, creator, special_type: v.get("specialType").and_then(Value::as_i64).unwrap_or(0),
         update_frequency: v.get("updateFrequency").and_then(Value::as_str).unwrap_or("").to_string() }
 }
+
+
 
 fn parse_url_response(body: &Value, item: MediaItem, quality: Quality) -> Option<ResolvedAudio> {
     let d = body.get("data").and_then(Value::as_array)?.first()?;

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Search, Play, Pause, ListPlus, Heart, LoaderCircle, Flame, TrendingUp, Sparkles, Radio, RefreshCw, Cloud, LogIn, ChevronLeft, Disc3, ArrowUpRight, MessageCircle, Clock3, Music2, ListMusic, LogOut } from 'lucide-vue-next'
-import { api, isTauri, type MediaItem, type PlaylistInfo, type NeComment } from '@/api'
+import { Search, Play, Pause, ListPlus, Heart, LoaderCircle, Flame, TrendingUp, Sparkles, Radio, RefreshCw, Cloud, LogIn, ChevronLeft, Disc3, ArrowUpRight, MessageCircle, Clock3, Music2, ListMusic, LogOut, Download, X, CheckCircle2, ChevronDown, Settings2 } from 'lucide-vue-next'
+import { api, isTauri, listen, type MediaItem, type PlaylistInfo } from '@/api'
 import { useNeteaseStore } from '@/stores/netease'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
@@ -19,10 +19,6 @@ const keyword = ref('')
 const results = ref<MediaItem[]>([])
 const searching = ref(false)
 const searchError = ref('')
-const commentsFor = ref<MediaItem | null>(null)
-const comments = ref<NeComment[]>([])
-const commentsLoading = ref(false)
-const commentsOpen = ref(false)
 const quality = ref(localStorage.getItem('wplayer.neteaseQuality') || 'exhigh')
 const qualities = [{ v: 'standard', l: '标准 128k' }, { v: 'higher', l: '较高 192k' }, { v: 'exhigh', l: '极高 320k' }, { v: 'lossless', l: '无损 SQ' }, { v: 'hires', l: 'Hi-Res' }]
 const myPlaylists = ref<PlaylistInfo[]>([])
@@ -35,9 +31,21 @@ const cloudError = ref('')
 const intelligenceLoading = ref(false)
 const downloadBusy = ref('')
 const downloadMsg = ref('')
+const downloadDir = ref('')
+const batchBusy = ref(false)
+const batchState = ref<{ done: number; total: number; ok: number; failed: number; current: string; cancelled?: boolean } | null>(null)
+const visibleCount = ref(30)
+const pageSize = ref(50)
+const visibleTracks = computed(() => ne.activeTracks.slice(0, pageSize.value))
+const visibleLiked = computed(() => likedSongs.value.slice(0, visibleCount.value))
+const visibleRecommended = computed(() => recommendedSongs.value.slice(0, Math.max(12, visibleCount.value)))
+function showMorePlaylist() { pageSize.value = Math.min(ne.activeTracks.length, pageSize.value + 50) }
+function showMoreLiked() { visibleCount.value = Math.min(likedSongs.value.length, visibleCount.value + 50) }
+const searchLimit = ref(40)
+const searchingMore = ref(false)
+const downloadingIds = ref<number[]>([])
 
 function fmtCount(n: number) { return n >= 1e8 ? (n / 1e8).toFixed(1) + '亿' : n >= 1e4 ? (n / 1e4).toFixed(1) + '万' : String(n) }
-function fmtTime(ms: number) { const d = new Date(ms); return d.toLocaleDateString('zh-CN', { year: 'numeric', month: 'short', day: 'numeric' }) }
 
 async function doSearch() {
   const kw = keyword.value.trim(); if (!kw) return
@@ -50,12 +58,19 @@ function playAll() { const list = ne.activeTracks; if (list.length) void player.
 function shufflePlay() { const list = ne.activeTracks; if (!list.length) return; void player.playQueue(list, Math.floor(Math.random() * list.length)); player.shuffle = true }
 function playItem(item: MediaItem) { void player.playItem(item) }
 function addItem(item: MediaItem) { player.enqueue([item], true) }
-async function openComments(item: MediaItem) {
-  commentsFor.value = item; commentsOpen.value = true; commentsLoading.value = true; comments.value = []
-  try { comments.value = await api.neComments(Number(item.nativeId ?? item.id.replace('ne:', '')), 40, 0) } catch (e) { player.toast((e as Error).message, 'error') } finally { commentsLoading.value = false }
+function openComments(item: MediaItem, mode: 'hot' | 'time' = 'hot') {
+  if (item.source !== 'netease') return
+  window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(item.nativeId ?? item.id.replace('ne:', '')), title: item.title, subtitle: item.subtitle, mode } }))
+}
+function openLatestComments() {
+  const c = player.current
+  const item = (c && c.source === 'netease' && c) || ne.activeTracks[0] || likedSongs.value[0] || recommendedSongs.value[0]
+  if (!item) { player.toast('当前没有可查看评论的歌曲', 'info'); return }
+  openComments(item, 'time')
 }
 async function loadMine() {
   if (!library.neteaseAccount) return
+  visibleCount.value = 30
   loadingMine.value = true
   try { myPlaylists.value = await api.neUserPlaylists(library.neteaseAccount.uid) } catch { /* ignore */ }
   loadingMine.value = false
@@ -106,13 +121,47 @@ async function startIntelligence() {
     }
   } catch (e) { player.toast((e as Error).message || '心动模式开启失败', 'error') } finally { intelligenceLoading.value = false }
 }
+function songIdOf(item: MediaItem): number { return Number(item.nativeId ?? item.id.replace('ne:', '')) }
+async function batchDownload(items: MediaItem[], label: string) {
+  if (batchBusy.value) { player.toast('已有下载任务在进行中', 'info'); return }
+  if (!isTauri()) return
+  const list = items.filter((t) => t.source === 'netease' && songIdOf(t) > 0)
+  if (!list.length) { player.toast('没有可下载的网易云歌曲', 'info'); return }
+  const unique = Array.from(new Map(list.map((t) => [songIdOf(t), t])).values())
+  batchBusy.value = true; batchState.value = { done: 0, total: unique.length, ok: 0, failed: 0, current: '准备下载…' }
+  player.toast('开始批量下载「' + label + '」共 ' + unique.length + ' 首（同时保存歌词）', 'info')
+  try {
+    const res = await api.neDownloadBatch(unique.map((t) => ({ songId: songIdOf(t), name: t.subtitle + ' - ' + t.title })), quality.value)
+    batchState.value = { done: unique.length, total: unique.length, ok: res.ok, failed: res.failed.length, current: '', cancelled: res.cancelled }
+    if (res.failed.length) {
+      const first = res.failed[0]
+      player.toast('下载完成 ' + res.ok + ' 首，失败 ' + res.failed.length + ' 首（' + first.name + '：' + String(first.error).slice(0, 60) + '）', 'error')
+    } else player.toast('「' + label + '」已下载 ' + res.ok + ' 首歌曲，歌词已同时保存', 'success')
+    downloadMsg.value = '下载目录：' + (downloadDir.value || (await api.neDownloadDirGet().catch(() => '')))
+  } catch (e) { player.toast((e as Error).message || '批量下载失败', 'error') } finally { batchBusy.value = false }
+}
+function cancelBatch() { void api.neDownloadCancel().catch(() => {}); player.toast('将在当前歌曲结束后停止批量下载', 'info') }
+async function loadMoreSearch() {
+  const kw = keyword.value.trim(); if (!kw || searchingMore.value) return
+  searchingMore.value = true
+  try { const more = await api.neSearch(kw, 30, results.value.length); results.value = [...results.value, ...more.filter((m) => !results.value.some((x) => x.id === m.id))]; searchLimit.value = results.value.length } catch (e) { player.toast((e as Error).message, 'error') } finally { searchingMore.value = false }
+}
+function openDownloadDirSettings() { player.toast('可在「设置 → 下载与歌词」中自定义下载目录', 'info') }
 async function downloadSong(item: MediaItem) {
   const id = Number(item.nativeId ?? item.id.replace('ne:', ''))
   if (!id || downloadBusy.value) return
   downloadBusy.value = String(id); downloadMsg.value = ''
-  try { const path = await api.neDownload(id, quality.value, item.title + ' - ' + item.subtitle); downloadMsg.value = '已下载到：' + path; player.toast('下载完成（已同时保存歌词）：' + item.title, 'success') } catch (e) { player.toast((e as Error).message || '下载失败', 'error') } finally { downloadBusy.value = '' }
+  try { const path = await api.neDownload(id, quality.value, item.subtitle + ' - ' + item.title); downloadMsg.value = '已下载到：' + path; player.toast('下载完成（已同时保存歌词）：' + item.title, 'success') } catch (e) { player.toast((e as Error).message || '下载失败', 'error') } finally { downloadBusy.value = '' }
 }
-onMounted(async () => { await ne.init(); if (account.value) { void loadMine(); void loadLiked() } })
+watch(() => ne.activePlaylist?.id, () => { visibleCount.value = 30; pageSize.value = 50 })
+watch(visibleCount, (v, old) => { if (old && v < old && pageSize.value > v) pageSize.value = v })
+onMounted(async () => {
+  await ne.init(); if (account.value) { void loadMine(); void loadLiked() }
+  if (isTauri()) {
+    api.neDownloadDirGet().then((d) => { downloadDir.value = d }).catch(() => {})
+    try { await listen<any>('ne-download-progress', (p) => { if (!batchState.value) batchState.value = { done: 0, total: p.total || 0, ok: 0, failed: 0, current: '' }; batchState.value.done = p.done ?? batchState.value.done; batchState.value.total = p.total ?? batchState.value.total; if (p.status === 'ok') batchState.value.ok += 1; if (p.status === 'failed') batchState.value.failed += 1; batchState.value.current = p.name || batchState.value.current }) } catch { /* ignore */ }
+  }
+})
 watch(account, async (a, prev) => { if (a && !prev) { await loadMine(); void loadLiked(); if (tab.value === 'cloud') void loadCloud(true) } })
 async function handleGlobalHeartbeat() { await ensureMyPlaylists(); if (library.neteaseAccount) { await startIntelligence() } else { player.toast('请先登录网易云音乐后再开启心动模式', 'info') } }
 onMounted(() => window.addEventListener('wplayer:open-heartbeat', handleGlobalHeartbeat as EventListener))
@@ -128,7 +177,7 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
         <p class="muted desc">发现好音乐 · 逐字歌词 · 320k / 无损 / Hi-Res · 由 Rust 原生适配 ncm-api-rs</p>
       </div>
       <div class="row gap-8">
-        <button v-if="account && player.current?.source === 'netease'" class="btn sm" :disabled="!!downloadBusy" title="下载当前播放歌曲到下载目录（同时保存歌词）" @click="downloadSong(player.current!)"><LoaderCircle v-if="!!downloadBusy" :size="13" class="spin" /><Cloud v-else :size="13" /> 下载当前歌曲</button>
+        <button v-if="account" class="btn sm" title="查看当前歌曲的最新评论" @click="openLatestComments"><Clock3 :size="13" /> 最新评论</button>
         <div v-if="account" class="account-chip"><img v-if="account.avatarUrl" :src="account.avatarUrl" alt="" referrerpolicy="no-referrer" /><span>{{ account.nickname }}</span><button title="退出登录" @click="loginOut"><LogOut :size="13" /></button></div>
         <button v-else class="btn primary" @click="nav.openLogin('netease')"><LogIn :size="15" /> 扫码 / 手机登录</button>
       </div>
@@ -152,6 +201,10 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
       <div class="quality"><span class="muted">音质</span><select v-model="quality" @change="setQuality(quality)"><option v-for="q in qualities" :key="q.v" :value="q.v">{{ q.l }}</option></select></div>
     </div>
 
+    <div v-if="batchState" class="batch-bar glass">
+      <div class="batch-line"><LoaderCircle v-if="batchBusy" :size="15" class="spin" /><CheckCircle2 v-else :size="15" /><span class="batch-text"><template v-if="batchBusy">正在下载 {{ batchState.done }} / {{ batchState.total }}：{{ batchState.current }}</template><template v-else>下载结束：成功 {{ batchState.ok }} 首<template v-if="batchState.failed">，失败 {{ batchState.failed }} 首</template><template v-if="batchState.cancelled">（已取消剩余任务）</template></template></span><div class="grow"></div><span v-if="downloadDir" class="muted batch-dir ellipsis" :title="downloadDir">保存至 {{ downloadDir }}</span><button v-if="batchBusy" class="btn sm" @click="cancelBatch">停止</button><button v-else class="icon-btn" title="关闭" @click="batchState = null"><X :size="14" /></button></div>
+      <div class="batch-track"><div class="batch-fill" :style="{ width: (batchState.total ? Math.round(batchState.done / batchState.total * 100) : 0) + '%' }"></div></div>
+    </div>
     <div v-if="!isTauri()" class="empty"><div class="empty-icon"><Cloud :size="28" /></div><h3>请通过桌面端打开</h3><p>网易云音乐声源由 Rust 后端直接请求官方接口，需要在 WPlayer 桌面应用中使用。</p></div>
     <div v-else-if="ne.loading && !ne.recommended.length && !ne.toplists.length" class="loading-row"><LoaderCircle :size="24" class="spin" /><span>正在连接网易云音乐…</span></div>
 
@@ -203,9 +256,11 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
               <div class="pl-creator"><span class="mono">{{ ne.activePlaylist.creator }}</span><span class="sep">·</span><span>{{ ne.activePlaylist.trackCount }} 首</span><span class="sep">·</span><span>播放 {{ fmtCount(ne.activePlaylist.playCount) }}</span></div>
               <p v-if="ne.activePlaylist.description" class="pl-desc muted">{{ ne.activePlaylist.description }}</p>
               <div class="row gap-8">
-                <button class="btn primary" @click="playAll"><Play :size="16" fill="currentColor" /> 播放全部</button>
+                                <button class="btn primary" @click="playAll"><Play :size="16" fill="currentColor" /> 播放全部 {{ ne.activeTracks.length }} 首</button>
                 <button class="btn" @click="shufflePlay"><ListMusic :size="15" /> 随机播放</button>
                 <button class="btn" @click="player.enqueue(ne.activeTracks)">加入播放队列</button>
+                <button class="btn" :disabled="batchBusy || ne.tracksLoading" title="下载歌单内全部歌曲，同时保存歌词" @click="batchDownload(ne.activeTracks, ne.activePlaylist.name)"><LoaderCircle v-if="batchBusy" :size="14" class="spin" /><Download v-else :size="15" /> {{ batchBusy ? '批量下载中…' : '批量下载（含歌词）' }}</button>
+                <button class="btn" title="查看这首歌的最新评论" @click="openLatestComments"><Clock3 :size="15" /> 最新评论</button>
                 <button class="btn" :disabled="intelligenceLoading" @click="startIntelligence"><LoaderCircle v-if="intelligenceLoading" :size="14" class="spin" /><Sparkles v-else :size="15" /> 心动模式</button>
                 <button class="btn ghost" @click="api.openExternal('https://music.163.com/#/playlist?id=' + ne.activePlaylist.id).catch(() => {})">网页查看 ↗</button>
               </div>
@@ -213,7 +268,8 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
           </div>
           <div class="glass list-card" style="margin-top:16px">
             <div v-if="ne.tracksLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在载入曲目…</span></div>
-            <TrackRow v-for="(t, i) in ne.activeTracks" v-else :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+            <TrackRow v-for="(t, i) in visibleTracks" v-else :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+            <div v-if="!ne.tracksLoading && ne.activeTracks.length > visibleTracks.length" class="load-more-row"><span class="muted">已显示 {{ visibleTracks.length }} / {{ ne.activeTracks.length }} 首</span><button class="btn sm" @click="showMorePlaylist"><ChevronDown :size="14" /> 加载更多 50 首</button></div>
           </div>
         </template>
         <div v-else class="empty"><div class="empty-icon"><Disc3 :size="28" /></div><h3>还没有选择歌单</h3><p>从「为你推荐」或「官方榜单」里挑一张开始吧。</p></div>
@@ -225,8 +281,9 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
         <div v-if="searching" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在搜索…</span></div>
         <div v-else-if="searchError" class="empty"><div class="empty-icon"><Search :size="28" /></div><h3>没有找到结果</h3><p>{{ searchError }}</p></div>
         <div v-else class="glass list-card">
-          <div class="list-bar-inline"><button class="btn primary sm" @click="results.length && player.playQueue(results, 0)"><Play :size="14" fill="currentColor" /> 播放全部 {{ results.length }} 首</button><button class="btn sm" @click="player.enqueue(results)"><ListPlus :size="14" /> 加入队列</button></div>
+          <div class="list-bar-inline"><button class="btn primary sm" @click="results.length && player.playQueue(results, 0)"><Play :size="14" fill="currentColor" /> 播放全部 {{ results.length }} 首</button><button class="btn sm" @click="player.enqueue(results)"><ListPlus :size="14" /> 加入队列</button><button class="btn sm" :disabled="batchBusy" @click="batchDownload(results, keyword)"><Download :size="14" /> 批量下载</button></div>
           <TrackRow v-for="(t, i) in results" :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+          <div class="load-more-row"><span class="muted">已显示 {{ results.length }} 首</span><button class="btn sm" :disabled="searchingMore" @click="loadMoreSearch"><LoaderCircle v-if="searchingMore" :size="14" class="spin" /><ChevronDown v-else :size="14" /> 加载更多结果</button></div>
         </div>
       </template>
 
@@ -240,9 +297,11 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
           <div class="row gap-8" style="margin-bottom:12px">
             <button class="btn primary sm" @click="player.playQueue(cloudSongs.map(c => c.item), 0)"><Play :size="14" fill="currentColor" /> 播放全部 {{ cloudSongs.length }} 首</button>
             <button class="btn sm" @click="player.enqueue(cloudSongs.map(c => c.item))"><ListPlus :size="14" /> 加入队列</button>
+            <button class="btn sm" :disabled="batchBusy" @click="batchDownload(cloudSongs.map(c => c.item), '音乐云盘')"><Download :size="14" /> 批量下载</button>
           </div>
           <div class="glass list-card">
-            <TrackRow v-for="(c, i) in cloudSongs" :key="c.songId + '-' + i" :item="c.item" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+            <TrackRow v-for="(c, i) in cloudSongs.slice(0, visibleCount)" :key="c.songId + '-' + i" :item="c.item" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+            <div v-if="cloudSongs.length > visibleCount" class="load-more-row"><span class="muted">已显示 {{ Math.min(visibleCount, cloudSongs.length) }} / {{ cloudSongs.length }} 首</span><button class="btn sm" @click="visibleCount = Math.min(cloudSongs.length, visibleCount + 50)"><ChevronDown :size="14" /> 加载更多 50 首</button></div>
           </div>
         </template>
         <div v-else class="empty small"><div class="empty-icon"><Cloud :size="28" /></div><p>云盘中还没有歌曲，上传到网易云音乐云盘后点「刷新」即可看到。</p><button class="btn sm" @click="loadCloud(true)"><RefreshCw :size="14" /> 刷新</button></div>
@@ -258,12 +317,12 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
           </div>
           <div v-if="downloadMsg" class="muted small" style="margin:8px 4px">{{ downloadMsg }}</div>
           <section v-if="recommendedSongs.length" class="block">
-            <div class="section-head"><div><div class="eyebrow">DAILY MIX</div><h2><Sparkles :size="19" /> 每日推荐歌曲</h2></div><button class="btn sm primary" @click="player.playQueue(recommendedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部</button></div>
-            <div class="glass list-card"><TrackRow v-for="(t, i) in recommendedSongs.slice(0, 12)" :key="t.id" :item="t" :index="i" show-cover @play="playItem" @add="addItem" /></div>
+            <div class="section-head"><div><div class="eyebrow">DAILY MIX</div><h2><Sparkles :size="19" /> 每日推荐歌曲</h2></div><div class="row gap-8"><button class="btn sm primary" @click="player.playQueue(recommendedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部</button><button class="btn sm" :disabled="batchBusy" @click="batchDownload(recommendedSongs, '每日推荐')"><Download :size="13" /> 批量下载</button></div></div>
+            <div class="glass list-card"><TrackRow v-for="(t, i) in visibleRecommended" :key="t.id" :item="t" :index="i" show-cover @play="playItem" @add="addItem" /><div v-if="recommendedSongs.length > visibleRecommended.length" class="load-more-row"><button class="btn sm" @click="visibleCount += 50"><ChevronDown :size="14" /> 显示更多</button></div></div>
           </section>
           <section v-if="likedSongs.length" class="block">
-            <div class="section-head"><div><div class="eyebrow">LIKED SONGS</div><h2><Heart :size="19" /> 我喜欢的音乐</h2></div><button class="btn sm primary" @click="player.playQueue(likedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部 {{ likedSongs.length }} 首</button></div>
-            <div class="glass list-card"><TrackRow v-for="(t, i) in likedSongs.slice(0, 30)" :key="t.id + i" :item="t" :index="i" show-cover @play="playItem" @add="addItem" /></div>
+            <div class="section-head"><div><div class="eyebrow">LIKED SONGS</div><h2><Heart :size="19" /> 我喜欢的音乐</h2></div><div class="row gap-8"><button class="btn sm primary" @click="player.playQueue(likedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部 {{ likedSongs.length }} 首</button><button class="btn sm" :disabled="batchBusy" @click="batchDownload(likedSongs, '我喜欢的音乐')"><Download :size="13" /> 批量下载</button></div></div>
+            <div class="glass list-card"><TrackRow v-for="(t, i) in visibleLiked" :key="t.id + i" :item="t" :index="i" show-cover @play="playItem" @add="addItem" /><div v-if="likedSongs.length > visibleLiked.length" class="load-more-row"><span class="muted">已显示 {{ visibleLiked.length }} / {{ likedSongs.length }} 首</span><button class="btn sm" @click="showMoreLiked"><ChevronDown :size="14" /> 加载更多 50 首</button></div></div>
           </section>
           <section class="block">
             <div class="section-head"><div><div class="eyebrow">MY PLAYLISTS</div><h2><ListMusic :size="19" /> 我的歌单</h2></div><span class="muted sub">{{ myPlaylists.length }} 个</span></div>
@@ -277,24 +336,6 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
       </template>
     </template>
 
-    <!-- Comments drawer -->
-    <Teleport to="body">
-      <Transition name="drawer">
-        <div v-if="commentsOpen" class="cm-backdrop" @pointerdown.self="commentsOpen = false">
-          <aside class="cm-drawer glass-strong">
-            <div class="cm-head"><div class="grow" style="min-width:0"><div class="eyebrow">COMMENTS</div><h3 class="ellipsis">{{ commentsFor?.title }}</h3><div class="muted ellipsis">{{ commentsFor?.subtitle }}</div></div><button class="icon-btn" @click="commentsOpen = false">✕</button></div>
-            <div class="cm-body">
-              <div v-if="commentsLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在加载评论…</span></div>
-              <div v-else-if="comments.length === 0" class="empty small"><MessageCircle :size="26" /><p>暂时没有拿到评论，可能需要在网易云客户端内查看。</p></div>
-              <div v-for="c in comments" :key="c.id" class="cm-item">
-                <img v-if="c.avatar" :src="c.avatar" alt="" referrerpolicy="no-referrer" loading="lazy" /><div v-else class="cm-ava"><MessageCircle :size="15" /></div>
-                <div class="grow" style="min-width:0"><div class="cm-user"><span>{{ c.user }}</span><span v-if="c.repliedUser" class="muted"> 回复 {{ c.repliedUser }}</span><span class="muted cm-time">{{ fmtTime(c.timeMs) }}</span></div><div class="cm-text">{{ c.content }}</div><div class="cm-likes muted"><Heart :size="12" /> {{ c.likedCount }}</div></div>
-              </div>
-            </div>
-          </aside>
-        </div>
-      </Transition>
-    </Teleport>
   </div>
 </template>
 
@@ -387,4 +428,17 @@ onBeforeUnmount(() => window.removeEventListener('wplayer:open-heartbeat', handl
 .drawer-enter-from, .drawer-leave-to { opacity: 0; }
 .drawer-enter-from .cm-drawer, .drawer-leave-to .cm-drawer { transform: translateX(60px); }
 @media (max-width: 1200px) { .chart-strip { grid-template-columns: repeat(2, 1fr); } }
+.load-more-row { display: flex; align-items: center; justify-content: center; gap: 12px; padding: 14px 10px; font-size: 12px; }
+.batch-bar { position: sticky; top: 0; z-index: 20; padding: 10px 14px; border-radius: 16px; margin-bottom: 12px; }
+.batch-line { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--text-hi); }
+.batch-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.batch-dir { max-width: 260px; font-size: 11px; }
+.batch-track { height: 4px; border-radius: 99px; background: var(--glass-2); margin-top: 8px; overflow: hidden; }
+.batch-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, #ff4d6d, #ffb36b); transition: width 0.3s ease; }
+.art-shade { display: none; }
+.ne-view .card-grid { grid-template-columns: repeat(auto-fill, minmax(176px, 1fr)); gap: 22px 18px; }
+.ne-view .list-card { overflow: visible; }
+.ne-view .list-card .trow { content-visibility: auto; contain-intrinsic-size: auto 60px; }
+.list-card { max-height: none; }
+.playlist-bulk { display: flex; flex-wrap: wrap; gap: 8px; }
 </style>

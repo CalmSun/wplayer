@@ -11,8 +11,6 @@ const nav = useNavStore()
 const player = usePlayerStore()
 const library = useLibraryStore()
 const maximized = ref(false)
-const taskbarLyric = computed(() => { const l = player.activeLyric; if (l) return l.text; if (player.lyrics?.synced && player.lyrics.lines.length) return player.lyrics.lines[0].text; return '' })
-const showLyricTicker = computed(() => !!player.current && !player.isVideo && !!player.lyrics?.synced && player.lyrics.lines.length > 0)
 let win: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>> | null = null
 let unlisten: (() => void) | null = null
 
@@ -55,7 +53,6 @@ onBeforeUnmount(() => unlisten?.())
         <span class="dot" :class="{ live: player.playing }"></span>
         <span v-if="player.current" class="now ellipsis">{{ player.playing ? '正在播放' : '已暂停' }} · {{ player.current.title }}</span>
         <span v-else class="now">静候第一首歌</span>
-        <span v-if="showLyricTicker" class="lyric-ticker ellipsis" :title="'当前歌词'"><span class="lt-dot"></span>{{ taskbarLyric }}</span>
       </div>
       <div class="tb-accounts">
         <button class="acct" :class="{ on: !!library.neteaseAccount }" title="网易云音乐账号" @click="library.neteaseAccount ? nav.go('netease') : emit('login', 'netease')">

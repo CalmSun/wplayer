@@ -74,7 +74,7 @@ async function pollNetease() {
     else if (r.loggedIn || (r.code === 803 && r.account)) {
       qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
       await library.refreshNeteaseAccount()
-      player.toast(`已登录网易云音乐 · \${r.account?.nickname ?? ''}`, 'success')
+      player.toast(`已登录网易云音乐 · ${r.account?.nickname ?? ''}`, 'success')
       window.setTimeout(() => emit('close'), 700)
     } else if (r.code !== 0) { statusText.value = r.message || '等待扫码…' }
   } catch (e) {
@@ -93,7 +93,7 @@ async function pollBili() {
     else if (r.code === 0 || r.loggedIn) {
       qrState.value = 'success'; statusText.value = '登录成功，欢迎回来'; stopPoll()
       await library.refreshBiliNav()
-      player.toast(`已登录哔哩哔哩 · \${library.biliNav?.uname ?? ''}`, 'success')
+      player.toast(`已登录哔哩哔哩 · ${library.biliNav?.uname ?? ''}`, 'success')
       window.setTimeout(() => emit('close'), 700)
     } else { statusText.value = r.message || '等待扫码…' }
   } catch (e) {
@@ -108,7 +108,7 @@ async function phoneLogin() {
     const acc = await api.neLoginPhone(phone.value.trim(), password.value)
     qrState.value = 'success'; statusText.value = '登录成功'
     await library.refreshNeteaseAccount()
-    player.toast(`已登录网易云音乐 · \${acc.nickname}`, 'success')
+    player.toast(`已登录网易云音乐 · ${acc.nickname}`, 'success')
     window.setTimeout(() => emit('close'), 600)
   } catch (e) { errorMsg.value = (e as Error).message || '登录失败' } finally { busy.value = false }
 }

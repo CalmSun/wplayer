@@ -257,7 +257,7 @@ onMounted(() => { void load() })
 .subtab:hover { color: var(--text-hi); background: var(--glass-1); }
 .subtab.on { color: #fff; background: linear-gradient(110deg, #00a1d6, #fb7299); box-shadow: 0 8px 22px -8px rgba(0,161,214,0.55); }
 .loading-row { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 48px; color: var(--text-low); font-size: 13px; }
-.video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 20px 18px; }
+.video-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 22px 18px; }
 .orange { color: #ff9a5c; }
 .rank-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 12px; }
 .rank-item { display: flex; gap: 14px; padding: 10px; border-radius: 20px; cursor: pointer; transition: transform var(--dur-fast), background var(--dur-fast); align-items: center; }

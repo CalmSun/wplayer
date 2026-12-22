@@ -7,7 +7,7 @@ import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 
-const props = defineProps<{ provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string }>()
+const props = defineProps<{ provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string; initialMode?: 'hot' | 'time' }>()
 const emit = defineEmits<{ close: [] }>()
 const player = usePlayerStore()
 const nav = useNavStore()
@@ -21,7 +21,7 @@ const list = ref<any[]>([])
 const total = ref(0)
 const more = ref(false)
 const cursor = ref('0')
-const mode = ref<'hot' | 'time'>('hot')
+const mode = ref<'hot' | 'time'>(props.initialMode === 'time' ? 'time' : 'hot')
 const likedLocal = ref<Record<string, boolean>>({})
 const pendingLikes = ref<Record<string, boolean>>({})
 const repliesOpen = ref<Record<string, boolean>>({})
@@ -49,8 +49,9 @@ async function load(reset = true) {
   try {
     if (props.provider === 'netease') {
       const offset = reset ? 0 : list.value.length
-      const p = await api.neCommentsPage(props.id, 20, offset)
-      if (reset) { hot.value = p.hot ?? []; total.value = p.total ?? 0 }
+      // 「热门评论」走热门列表；「最新评论」走 sortType=2 语义（合并热门与普通评论后按时间倒序），由 kaoyan-helper 同款逻辑实现。
+      const p = mode.value === 'time' ? await api.neCommentsLatest(props.id, 20, offset, reset ? 0 : Date.now()) : await api.neCommentsPage(props.id, 20, offset)
+      if (reset) { hot.value = mode.value === 'time' ? [] : (p.hot ?? []); total.value = p.total ?? 0 }
       list.value = reset ? [...(p.comments ?? [])] : [...list.value, ...(p.comments ?? [])]
       more.value = list.value.length < (p.total ?? 0) && (p.comments?.length ?? 0) >= 20
     } else {
@@ -110,7 +111,7 @@ async function sendReply() {
   try { await api.biliCommentAction('add', resolvedAid.value || props.aid || 0, Number(replyTarget.value), replyText.value.trim()); player.toast('回复已发送', 'success'); replyText.value = ''; replies.value = { ...replies.value, [replyTarget.value]: [] }; const c = [...hot.value, ...list.value].find((x) => String(x.id) === replyTarget.value); if (c) await toggleReplies(c) } catch (e) { player.toast((e as Error).message, 'error') } finally { sending.value = false }
 }
 function openUser(mid?: number, name?: string) { player.toast('用户：' + (name ?? ''), 'info') }
-watch(() => [props.id, props.provider, props.bvid], () => { resolvedAid.value = 0; void load(true) })
+watch(() => [props.id, props.provider, props.bvid, props.initialMode], () => { resolvedAid.value = 0; mode.value = props.initialMode === 'time' ? 'time' : 'hot'; void load(true) })
 onMounted(() => { nav.bumpOverlay(); void load(true) })
 onBeforeUnmount(() => { nav.bumpOverlay() })
 </script>
@@ -130,11 +131,8 @@ onBeforeUnmount(() => { nav.bumpOverlay() })
             <button class="icon-btn" title="关闭" @click="emit('close')"><X :size="18" /></button>
           </header>
           <div class="cmb-tabs">
-            <button v-if="provider === 'netease'" class="cmb-tab" :class="{ on: mode === 'hot' }" @click="load(true)"><Flame :size="14" /> 热门评论</button>
-            <template v-else>
-              <button class="cmb-tab" :class="{ on: mode === 'hot' }" @click="switchMode('hot')"><Flame :size="14" /> 最热</button>
-              <button class="cmb-tab" :class="{ on: mode === 'time' }" @click="switchMode('time')"><Clock3 :size="14" /> 最新</button>
-            </template>
+            <button class="cmb-tab" :class="{ on: mode === 'hot' }" @click="switchMode('hot')"><Flame :size="14" /> {{ provider === 'netease' ? '热门评论' : '最热' }}</button>
+            <button class="cmb-tab" :class="{ on: mode === 'time' }" @click="switchMode('time')"><Clock3 :size="14" /> {{ provider === 'netease' ? '最新评论' : '最新' }}</button>
             <div class="grow"></div>
             <span class="muted small">{{ provider === 'netease' ? '数据来自网易云音乐公开评论接口' : '数据来自哔哩哔哩评论区' }}</span>
           </div>

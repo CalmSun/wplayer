@@ -2,6 +2,7 @@
 //! Smart order: plain official API first (works with the stored MUSIC_U session), then eapi, then weapi.
 
 use serde_json::Value;
+use std::path::{Path, PathBuf};
 use wplayer_core::{MediaItem, Result, WPlayerError};
 use crate::{transport, Account, CloudSong, NeteaseClient, Quality};
 use crate::{net_err, prov_err, song_to_item, upgrade_cover};
@@ -196,7 +197,8 @@ impl NeteaseClient {
         first.and_then(|x| x.get("url")).and_then(Value::as_str).filter(|u| !u.is_empty()).map(str::to_string)
     }
 
-    /// Download one song to `dest`: kaoyan-helper flow (download url v1 -> player url v1 -> song_url).
+    /// Download one song. `dest` is a path without the audio extension: the actual codec is detected
+    /// from the downloaded bytes, so a FLAC stream is never saved as a misleading `.mp3` file.
     pub async fn download_song_official(&self, id: i64, quality: Quality, dest: &std::path::Path) -> Result<String> {
         let q = quality.as_str();
         let mut url: Option<String> = None;
@@ -215,52 +217,117 @@ impl NeteaseClient {
         if !resp.status().is_success() { return Err(WPlayerError::Network(format!("下载失败 HTTP {}", resp.status()))); }
         let bytes = resp.bytes().await.map_err(net_err)?;
         if bytes.len() < 4096 { return Err(WPlayerError::Unavailable("下载内容为空或不可用（可能需要 VIP 或版权受限）".into())); }
-        if let Some(parent) = dest.parent() { let _ = std::fs::create_dir_all(parent); }
-        std::fs::write(dest, &bytes).map_err(|e| WPlayerError::Io(e))?;
+        let ext = audio_extension_from_bytes(&bytes);
+        // Download to an isolated staging directory first. The host decides how to commit it, so two
+        // downloads with the same title never race on one `.part` file or overwrite each other's audio.
+        // `dest` already lives inside the caller's unique per-operation folder; keep the file there
+        // instead of flattening it into the staging root, or concurrent operations would collide and
+        // the host would look in the wrong folder.
+        if let Some(staging_root) = self.download_staging() {
+            let tmp = staged_audio_path(dest, ext);
+            if let Some(parent) = tmp.parent() { std::fs::create_dir_all(parent).map_err(|e| WPlayerError::Io(e))?; }
+            std::fs::write(&tmp, &bytes).map_err(|e| WPlayerError::Io(e))?;
+            return Ok(url);
+        }
+        // Direct SDK callers without a host-provided staging directory keep the safe sibling-temp path.
+        let final_path = with_audio_extension(dest, ext);
+        if let Some(parent) = final_path.parent() { let _ = std::fs::create_dir_all(parent); }
+        let tmp = with_audio_extension(&final_path, "part");
+        std::fs::write(&tmp, &bytes).map_err(|e| WPlayerError::Io(e))?;
+        std::fs::rename(&tmp, &final_path).map_err(|e| WPlayerError::Io(e))?;
         Ok(url)
     }
 
-    /// Comments sorted by time (网易云「最新评论」): the plain endpoint accepts `beforeTime` (ms timestamp) for cursor pagination and returns newest-first comments when `sortType=2` is combined with a fresh `beforeTime` on the first page.
-    pub async fn comments_sorted_official(&self, song_id: i64, limit: u32, offset: u32, before_time: Option<i64>) -> Result<crate::CommentPage> {
-        let bt = before_time.unwrap_or(0);
-        let url = format!("https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?offset={offset}&limit={limit}&beforeTime={bt}&sortType=2&timestamp={}", super::now_ms());
+    /// Latest comments (网易云「最新评论」). The public endpoint with `sortType=2` returns the
+    /// ordinary comment stream newest-first. Keep server-pinned hot comments separate from the
+    /// offset-paginated regular list: merging them into page 1 makes the list length diverge from
+    /// the server page size and every following offset skips regular comments.
+    pub async fn comments_sorted_official(&self, song_id: i64, limit: u32, offset: u32) -> Result<crate::CommentPage> {
+        let url = format!("https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?offset={offset}&limit={limit}&beforeTime=0&sortType=2&timestamp={}", super::now_ms());
         let body = self.plain_json(&url).await?;
         let code = code_of(&body);
         if code != 200 { return Err(prov_err(format!("读取最新评论失败（code={code} {}）", msg_of(&body)))); }
-        let mut page = super::parse_comment_page(&body);
-        // Merge hot comments into the regular list like kaoyan-helper sortType=2, de-duplicated and sorted by time descending.
-        let mut all: Vec<crate::Comment> = Vec::new();
-        for c in page.hot.drain(..).chain(page.comments.drain(..)) { if !all.iter().any(|x| x.id == c.id) { all.push(c); } }
-        all.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
-        page.total = page.total.max(all.len() as u32);
-        page.comments = all;
-        page.more = body.get("more").and_then(Value::as_bool).unwrap_or(false);
-        Ok(page)
+        Ok(super::parse_comment_page(&body))
     }
-    /// Latest comments for a song (网易云「最新评论」), plain official endpoint with cursor pagination.
+    /// Regular comments for the hot/all view. The same normalized parser is used with or without
+    /// an account cookie; fields are optional because the public endpoint omits some SDK fields.
     pub async fn comments_new_official(&self, song_id: i64, limit: u32, offset: u32) -> Result<crate::CommentPage> {
         let url = format!("https://music.163.com/api/v1/resource/comments/R_SO_4_{song_id}?offset={offset}&limit={limit}&timestamp={}", super::now_ms());
         let body = self.plain_json(&url).await?;
         let code = code_of(&body);
-        if code != 200 { return Err(prov_err(format!("读取最新评论失败（code={code} {}）", msg_of(&body)))); }
-        let arr = body.get("comments").and_then(Value::as_array).cloned().unwrap_or_default();
-        let parse = |v: &Value| -> crate::Comment {
-            let uid = v.pointer("/user/userId").and_then(Value::as_i64).map(|x| x.to_string()).unwrap_or_default();
-            let be = v.get("beReplied").and_then(Value::as_array).and_then(|a| a.first());
-            crate::Comment { id: v.get("commentId").and_then(Value::as_i64).map(|x| x.to_string()).unwrap_or_default(), user: v.pointer("/user/nickname").and_then(Value::as_str).unwrap_or("").to_string(), avatar: v.pointer("/user/avatarUrl").and_then(Value::as_str).unwrap_or("").to_string(), content: v.get("content").and_then(Value::as_str).unwrap_or("").to_string(), liked_count: v.get("likedCount").and_then(Value::as_u64).unwrap_or(0) as u32, time_ms: v.get("time").and_then(Value::as_i64).unwrap_or(0), replied_user: be.and_then(|b| b.pointer("/user/nickname")).and_then(Value::as_str).map(str::to_string), liked: v.get("liked").and_then(Value::as_bool).unwrap_or(false), replied_count: v.get("replyCount").and_then(Value::as_u64).unwrap_or(0) as u32, location: v.pointer("/ipLocation/location").and_then(Value::as_str).unwrap_or("").to_string(), be_replied: be.and_then(|b| b.get("beRepliedCommentId")).and_then(Value::as_i64).map(|x| x.to_string()).or_else(|| if uid.is_empty() { None } else { Some(uid) }) }
-        };
-        let comments: Vec<crate::Comment> = arr.iter().map(parse).collect();
-        let hot: Vec<crate::Comment> = body.get("hotComments").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(parse).collect();
-        let more = body.get("more").and_then(Value::as_bool).unwrap_or(false);
-        let total = body.get("total").and_then(Value::as_u64).unwrap_or(0) as u32;
-        Ok(crate::CommentPage { hot, comments, total, more, more_hot: false, cursor: String::new() })
+        if code != 200 { return Err(prov_err(format!("读取评论失败（code={code} {}）", msg_of(&body)))); }
+        Ok(super::parse_comment_page(&body))
     }
 
+}
+
+/// Append a suffix without treating dots inside the song title as an existing extension
+/// (`Mr. Brightside` must stay `Mr. Brightside.flac`, not become `Mr.flac`).
+pub fn with_audio_extension(stem: &Path, ext: &str) -> PathBuf {
+    let mut name = stem.as_os_str().to_os_string();
+    name.push("."); name.push(ext);
+    PathBuf::from(name)
+}
+
+/// Final on-disk path for downloaded bytes. With a host-provided staging root, `dest` is already a
+/// unique per-operation stem such as `<staging>/ne-123-.../audio`; the real container extension is
+/// appended in place so the host can find exactly one completed file in its operation folder.
+pub fn staged_audio_path(dest: &Path, ext: &str) -> PathBuf {
+    with_audio_extension(dest, ext)
+}
+
+/// Detect the container from its magic bytes. NetEase may serve lossless FLAC even when an mp3
+/// encoding was requested; naming the result after the real container keeps players and OS shells working.
+pub fn audio_extension_from_bytes(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"fLaC") { "flac" }
+    else if bytes.starts_with(b"OggS") { "ogg" }
+    else if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" { "wav" }
+    else if bytes.len() >= 8 && &bytes[4..8] == b"ftyp" { "m4a" }
+    else { "mp3" }
 }
 
 #[cfg(test)]
 mod official_tests {
     use super::*;
+    #[test]
+    fn appending_extension_preserves_dots_in_titles() {
+        let stem = Path::new(r"C:\music\Mr. Brightside (Live) v2.0");
+        let flac = with_audio_extension(stem, "flac");
+        assert_eq!(flac.file_name().and_then(|n| n.to_str()), Some("Mr. Brightside (Live) v2.0.flac"));
+        assert_eq!(flac.with_extension("lrc").file_name().and_then(|n| n.to_str()), Some("Mr. Brightside (Live) v2.0.lrc"));
+        assert_eq!(with_audio_extension(&flac, "part").file_name().and_then(|n| n.to_str()), Some("Mr. Brightside (Live) v2.0.flac.part"));
+    }
+    #[test]
+    fn staged_downloads_stay_inside_their_own_operation_folder() {
+        let root = std::env::temp_dir().join(format!("wplayer-staged-path-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let a = root.join("ne-123-1000-1"); let b = root.join("ne-123-1000-2");
+        std::fs::create_dir_all(&a).unwrap(); std::fs::create_dir_all(&b).unwrap();
+        let first = staged_audio_path(&a.join("audio"), "flac");
+        let second = staged_audio_path(&b.join("audio"), "mp3");
+        assert_eq!(first, a.join("audio.flac"));
+        assert_eq!(second, b.join("audio.mp3"));
+        assert_ne!(first.parent(), second.parent());
+        assert!(first.starts_with(&a) && second.starts_with(&b));
+        std::fs::write(&first, b"first track").unwrap();
+        std::fs::write(&second, b"second track").unwrap();
+        assert_eq!(std::fs::read(&first).unwrap(), b"first track");
+        assert_eq!(std::fs::read(&second).unwrap(), b"second track");
+        // The staging root itself must stay free of flattened audio files.
+        let root_entries: Vec<_> = std::fs::read_dir(&root).unwrap().flatten().filter(|e| e.path().is_file()).collect();
+        assert!(root_entries.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn audio_extension_follows_actual_container_not_requested_suffix() {
+        assert_eq!(audio_extension_from_bytes(b"fLaC\0\0\0"), "flac");
+        assert_eq!(audio_extension_from_bytes(b"OggS\0\0\0"), "ogg");
+        assert_eq!(audio_extension_from_bytes(b"RIFF\0\0\0\0WAVEfmt "), "wav");
+        assert_eq!(audio_extension_from_bytes(b"\0\0\0\x20ftypM4A "), "m4a");
+        assert_eq!(audio_extension_from_bytes(b"ID3\x04\0\0\0"), "mp3");
+        assert_eq!(audio_extension_from_bytes(b"\xff\xfb\x90\x64"), "mp3");
+        assert_eq!(audio_extension_from_bytes(b""), "mp3");
+    }
     #[test]
     fn cloud_song_uses_simple_song_metadata() {
         let c = NeteaseClient::new(None);

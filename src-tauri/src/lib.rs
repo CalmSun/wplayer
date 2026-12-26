@@ -1,11 +1,13 @@
 //! WPlayer desktop host: wires the Rust providers to the Vue UI over Tauri IPC.
 
+mod downloads;
 mod extras;
 mod mpv;
 mod state;
 
 use state::AppState;
 use std::sync::Arc;
+use std::time::Instant;
 use tauri::{Emitter, Manager, State};
 use wplayer_core::MediaItem;
 
@@ -77,17 +79,27 @@ fn lyrics_window_set_locked(app: tauri::AppHandle, locked: bool) -> Result<(), S
 fn lyrics_window_get_locked() -> bool { extras::lyrics_locked() }
 #[tauri::command]
 fn lyrics_window_save_state(app: tauri::AppHandle, state: serde_json::Value) -> Result<(), String> {
-    // Persist settings in config.json so a freshly opened lyrics window gets the user's chosen style.
-    if let Some(st) = app.try_state::<Arc<AppState>>() {
+        // Merge patches: the style panel and the window-position listener save independently.
+        if let Some(st) = app.try_state::<Arc<AppState>>() {
         let mut cfg = st.config.lock().unwrap().clone();
-        if let Some(o) = cfg.as_object_mut() { o.insert("lyricsStyle".into(), state); }
+        if let (Some(o), Some(patch)) = (cfg.as_object_mut(), state.as_object()) {
+            if patch.contains_key("windowPosition") { o.insert("lyricsWindowPosition".into(), patch["windowPosition"].clone()); }
+            let style_patch = patch.iter().filter(|(k, _)| k.as_str() != "windowPosition").map(|(k, v)| (k.clone(), v.clone())).collect::<serde_json::Map<String, serde_json::Value>>();
+            if !style_patch.is_empty() {
+                if !o.get("lyricsStyle").map(|v| v.is_object()).unwrap_or(false) { o.insert("lyricsStyle".into(), serde_json::json!({})); }
+                if let Some(s) = o.get_mut("lyricsStyle").and_then(|v| v.as_object_mut()) { for (k, v) in style_patch { s.insert(k, v); } }
+            }
+        }
         st.save_config(cfg).map_err(err)?;
+        }
+        Ok(())
     }
-    Ok(())
-}
 #[tauri::command]
 fn lyrics_window_read_state(app: tauri::AppHandle) -> serde_json::Value {
-    app.try_state::<Arc<AppState>>().and_then(|st| st.config.lock().unwrap().get("lyricsStyle").cloned()).unwrap_or(serde_json::json!({}))
+    let cfg = app.try_state::<Arc<AppState>>().map(|st| st.config.lock().unwrap().clone()).unwrap_or_else(|| serde_json::json!({}));
+    let mut state = cfg.get("lyricsStyle").cloned().unwrap_or_else(|| serde_json::json!({}));
+    if let (Some(o), Some(pos)) = (state.as_object_mut(), cfg.get("lyricsWindowPosition")) { o.insert("windowPosition".into(), pos.clone()); }
+    state
 }
 #[tauri::command]
 fn lyrics_broadcast(app: tauri::AppHandle, payload: serde_json::Value) {
@@ -120,6 +132,16 @@ fn eq_set(gains: Vec<f32>, preamp: f32, enabled: bool) -> serde_json::Value { wp
 // ── Local library ───────────────────────────────────────────────────────
 #[tauri::command]
 async fn library_tracks(state: St<'_>) -> Result<Vec<wplayer_library::Track>, String> { state.library.tracks().map_err(err) }
+/// Read embedded lyrics for a library track by its opaque library id. The path is resolved
+/// inside the host from the scanned library, never taken from renderer-provided paths.
+#[tauri::command]
+async fn library_embedded_lyrics(state: St<'_>, id: String) -> Result<Option<wplayer_core::Lyrics>, String> {
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || -> Result<Option<wplayer_core::Lyrics>, String> {
+        let Some(track) = lib.track(&id).map_err(err)? else { return Ok(None); };
+        Ok(wplayer_library::read_embedded_lyrics(std::path::Path::new(&track.file_path)))
+    }).await.map_err(err)?
+}
 #[tauri::command]
 async fn library_videos(state: St<'_>) -> Result<Vec<wplayer_library::VideoItem>, String> { state.library.videos().map_err(err) }
 #[tauri::command]
@@ -142,34 +164,51 @@ async fn library_mark_played(state: St<'_>, id: String, kind: String) -> Result<
     if kind == "video" { state.library.mark_video_played(&id).map_err(err) } else { state.library.mark_track_played(&id).map_err(err) }
 }
 #[tauri::command]
-async fn library_set_video_duration(state: St<'_>, id: String, duration_ms: u64) -> Result<(), String> { state.library.update_video_duration(&id, duration_ms).map_err(err) }
+async fn library_set_video_duration(state: St<'_>, id: String, duration_ms: u64) -> Result<(), String> {
+    // Keep SQLite I/O off the UI thread; the history journal also locks this connection briefly.
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || lib.update_video_duration(&id, duration_ms)).await.map_err(err)?.map_err(err)
+}
 
 // ── User playlists (SQLite) ─────────────────────────────────────────────
+// Each command offloads its blocking SQLite work from the UI event loop. The library's
+// connection mutex plus explicit transactions keep concurrent requests consistent.
+async fn playlist_db<T, F>(state: &AppState, work: F) -> Result<T, String>
+where T: Send + 'static, F: FnOnce(&wplayer_library::Library) -> wplayer_core::Result<T> + Send + 'static {
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || work(&lib)).await.map_err(err)?.map_err(err)
+}
 #[tauri::command]
-async fn playlists(state: St<'_>) -> Result<Vec<wplayer_library::Playlist>, String> { state.library.playlists().map_err(err) }
+async fn playlists(state: St<'_>) -> Result<Vec<wplayer_library::Playlist>, String> { playlist_db(&state, |lib| lib.playlists()).await }
 #[tauri::command]
 async fn playlist_create(state: St<'_>, name: String) -> Result<wplayer_library::Playlist, String> {
     let id = format!("pl:{:x}", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-    state.library.create_playlist(&id, &name).map_err(err)
+    playlist_db(&state, move |lib| lib.create_playlist(&id, &name)).await
 }
 #[tauri::command]
-async fn playlist_delete(state: St<'_>, id: String) -> Result<(), String> { state.library.delete_playlist(&id).map_err(err) }
+async fn playlist_delete(state: St<'_>, id: String) -> Result<(), String> { playlist_db(&state, move |lib| lib.delete_playlist(&id)).await }
 #[tauri::command]
-async fn playlist_items(state: St<'_>, id: String) -> Result<Vec<wplayer_library::PlayEntry>, String> { state.library.playlist_items(&id).map_err(err) }
+async fn playlist_items(state: St<'_>, id: String) -> Result<Vec<wplayer_library::PlayEntry>, String> { playlist_db(&state, move |lib| lib.playlist_items(&id)).await }
+#[tauri::command]
+async fn playlist_reorder(state: St<'_>, id: String, from: i64, to: i64) -> Result<(), String> { playlist_db(&state, move |lib| lib.reorder_playlist_item(&id, from, to)).await }
+#[tauri::command]
+async fn playlist_rename(state: St<'_>, id: String, name: String) -> Result<(), String> { playlist_db(&state, move |lib| lib.rename_playlist(&id, &name)).await }
 #[tauri::command]
 async fn playlist_add(state: St<'_>, id: String, item: MediaItem) -> Result<(), String> {
     let json = serde_json::to_string(&item).map_err(err)?;
-    state.library.add_playlist_item(&id, &item.id, &item.title, &json).map_err(err)
+    playlist_db(&state, move |lib| lib.add_playlist_item(&id, &item.id, &item.title, &json)).await
 }
 #[tauri::command]
-async fn playlist_remove(state: St<'_>, id: String, position: i64) -> Result<(), String> { state.library.remove_playlist_item(&id, position).map_err(err) }
-
+async fn playlist_remove(state: St<'_>, id: String, position: i64) -> Result<(), String> { playlist_db(&state, move |lib| lib.remove_playlist_item(&id, position)).await }
 // ── Rust audio engine ───────────────────────────────────────────────────
 #[tauri::command]
 fn audio_load(state: St<'_>, path: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>) -> Result<(), String> {
+    // Loading is synchronous here, but reserving a generation also cancels an in-flight online load.
+    let generation = state.audio.next_generation();
+    reset_audio_session(&state);
     let mut req = wplayer_audio::AudioLoadRequest::new(path, track_id).autoplay(autoplay).start_ms(start_ms);
     if let Some(d) = duration_ms { req = req.duration_ms(d); }
-    state.audio.load(req);
+    state.audio.load_if_current(req, generation);
     Ok(())
 }
 /// Cache layout: <data>/audio-cache/<safe_id>.<ext>. Returns the cached path and whether it already exists.
@@ -188,15 +227,59 @@ fn audio_cache_set_dir(state: St<'_>, dir: String) -> Result<String, String> {
     state.save_config(cfg).map_err(err)?;
     Ok(audio_cache_dir(&state).to_string_lossy().to_string())
 }
-fn audio_cache_path(state: &AppState, track_id: &str, ext: &str) -> std::path::PathBuf {
-    let safe_id: String = track_id.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+/// FNV-1a digest used only to shorten a cache scope suffix to a fixed, filename-safe length.
+fn cache_scope_suffix(cache_key: &str) -> String {
+    match cache_key.split_once('@') {
+        None => String::new(),
+        Some((_, scope)) if scope.is_empty() => String::new(),
+        Some((_, scope)) => {
+            let mut hash: u64 = 0xcbf29ce484222325;
+            for b in scope.bytes() { hash ^= u64::from(b); hash = hash.wrapping_mul(0x100000001b3); }
+            format!("_{:016x}", hash)
+        }
+    }
+}
+
+fn audio_cache_path(state: &AppState, cache_key: &str, ext: &str) -> std::path::PathBuf {
+    // Keep the human-readable track id, and append a digest only when a quality/account scope is present,
+    // so the same song cached anonymously at 128 kbps cannot shadow a later lossless or signed-in stream.
+    audio_cache_dir(state).join(cache_file_name(cache_key, ext))
+}
+
+/// Filename inside the cache directory for a track or scoped cache key and container extension.
+fn cache_file_name(cache_key: &str, ext: &str) -> String {
+    let base = cache_key.split_once('@').map(|(id, _)| id).unwrap_or(cache_key);
+    // Non-ASCII ids would collapse to a run of underscores; keep a short stable digest of the raw id so two
+    // different tracks can never share the same cache file.
+    let ascii_only = base.is_ascii() && !base.chars().any(|c| c.is_ascii_control() || c == '/' || c == '\\');
+    let id_part = if ascii_only {
+        base.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect::<String>()
+    } else {
+        let mut h: u64 = 0xcbf29ce484222325;
+        for b in base.bytes() { h ^= u64::from(b); h = h.wrapping_mul(0x100000001b3); }
+        format!("id_{:016x}", h)
+    };
+    let suffix = cache_scope_suffix(cache_key);
     let ext: String = ext.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-    audio_cache_dir(state).join(format!("{safe_id}.{}", if ext.is_empty() { "mp3".into() } else { ext }))
+    format!("{id_part}{suffix}.{}", if ext.is_empty() { "mp3".into() } else { ext })
 }
 #[tauri::command]
-fn audio_cache_get(state: St<'_>, track_id: String, ext: Option<String>) -> Option<String> {
-    let path = audio_cache_path(&state, &track_id, ext.as_deref().unwrap_or("mp3"));
-    if path.exists() && std::fs::metadata(&path).map(|m| m.len() > 1024).unwrap_or(false) { Some(path.to_string_lossy().to_string()) } else { None }
+/// Return a cached audio file only when it is a real, decodable-sized file. When the caller does not
+/// pin a single extension, prefer any already-cached container for this track (new downloads use the
+/// detected container suffix so FLAC/OGG/M4A streams are labelled honestly for the decoder hint).
+fn audio_cache_get(state: St<'_>, track_id: String, ext: Option<String>, cache_key: Option<String>) -> Option<String> {
+    let key = cache_key.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).unwrap_or_else(|| track_id.clone());
+    let big = |p: &std::path::Path| p.exists() && std::fs::metadata(p).map(|m| m.len() > 1024).unwrap_or(false);
+    if let Some(ext) = ext.as_deref().map(str::trim).filter(|e| !e.is_empty()) {
+        let path = audio_cache_path(&state, &key, ext);
+        return if big(&path) { Some(path.to_string_lossy().to_string()) } else { None };
+    }
+    // Legacy .mp3 entries remain readable; other known container suffixes are accepted too.
+    for candidate in ["mp3", "flac", "ogg", "wav", "m4a"] {
+        let path = audio_cache_path(&state, &key, candidate);
+        if big(&path) { return Some(path.to_string_lossy().to_string()); }
+    }
+    None
 }
 #[tauri::command]
 fn audio_cache_clear(state: St<'_>) -> Result<u64, String> {
@@ -206,45 +289,167 @@ fn audio_cache_clear(state: St<'_>) -> Result<u64, String> {
     Ok(freed)
 }
 #[tauri::command]
-async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>, ext: Option<String>) -> Result<String, String> {
+async fn audio_load_url(state: St<'_>, url: String, track_id: String, autoplay: bool, start_ms: u64, duration_ms: Option<u64>, ext: Option<String>, cache_key: Option<String>) -> Result<String, String> {
+    // Reserve this load before awaiting the network: a later next/stop must win over this response.
+    let generation = state.audio.next_generation();
     let cache_dir = audio_cache_dir(&state);
     std::fs::create_dir_all(&cache_dir).map_err(err)?;
-    let ext = ext.unwrap_or_else(|| "mp3".into());
-    let path = audio_cache_path(&state, &track_id, &ext);
-    let cached = path.exists() && std::fs::metadata(&path).map(|m| m.len() > 1024).unwrap_or(false);
-    if !cached {
-        let mut req = state.http.get(&url).header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36").header("Referer", "https://music.163.com/");
-        if url.contains("bilibili") || url.contains("bilivideo") || url.contains("hdslb") { req = req.header("Referer", "https://www.bilibili.com/"); }
-        let resp = req.send().await.map_err(err)?;
-        if !resp.status().is_success() { return Err(format!("音频流请求失败: HTTP {}", resp.status())); }
-        let bytes = resp.bytes().await.map_err(err)?;
-        if bytes.len() < 1024 { return Err("音频流为空或不可用".into()); }
-        let tmp = path.with_extension("part");
-        std::fs::write(&tmp, &bytes).map_err(err)?;
-        std::fs::rename(&tmp, &path).map_err(err)?;
-    }
+    // The requested suffix is only a hint; the stored name follows the actual container bytes.
+    let _requested_ext = ext;
+    // Reuse any already-cached real container for this cache identity so a replay never re-downloads.
+    let scope_key = cache_key.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).unwrap_or_else(|| track_id.clone());
+    let existing = audio_cache_get(state.clone(), track_id.clone(), None, cache_key.clone());
+    let path = match existing {
+        Some(found) => std::path::PathBuf::from(found),
+        None => {
+            let mut req = state.http.get(&url).header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36").header("Referer", "https://music.163.com/");
+            if url.contains("bilibili") || url.contains("bilivideo") || url.contains("hdslb") { req = req.header("Referer", "https://www.bilibili.com/"); }
+            let resp = req.send().await.map_err(err)?;
+            if !resp.status().is_success() { return Err(format!("音频流请求失败: HTTP {}", resp.status())); }
+            let bytes = resp.bytes().await.map_err(err)?;
+            if bytes.len() < 1024 { return Err("音频流为空或不可用".into()); }
+            // Name the file after the container the server actually delivered (NetEase may send FLAC/Ogg/M4A
+            // even when an MP3 suffix was requested), so rodio's decoder hint and later lookups stay honest.
+            let detected = wplayer_netease::official::audio_extension_from_bytes(&bytes);
+            let path = audio_cache_path(&state, &scope_key, detected);
+            let tmp = path.with_extension("part");
+            std::fs::write(&tmp, &bytes).map_err(err)?;
+            std::fs::rename(&tmp, &path).map_err(err)?;
+            path
+        }
+    };
+    // Do not clear a newer playback session if this stale request lost the generation race.
+    if state.audio.generation() != generation { return Err("播放请求已被更新的操作取代".into()); }
+    reset_audio_session(&state);
     let mut req = wplayer_audio::AudioLoadRequest::new(path.to_string_lossy().to_string(), track_id).autoplay(autoplay).start_ms(start_ms);
     if let Some(d) = duration_ms { req = req.duration_ms(d); }
-    state.audio.load(req);
+    state.audio.load_if_current(req, generation);
     Ok(path.to_string_lossy().to_string())
 }
 /// Ensure an audio file is cached locally, downloading it only when missing. Returns its path.
 #[tauri::command]
-async fn audio_cache_ensure(state: St<'_>, url: String, track_id: String, ext: Option<String>) -> Result<String, String> {
+async fn audio_cache_ensure(state: St<'_>, url: String, track_id: String, ext: Option<String>, cache_key: Option<String>) -> Result<String, String> {
     let cache_dir = audio_cache_dir(&state);
     std::fs::create_dir_all(&cache_dir).map_err(err)?;
-    let path = audio_cache_path(&state, &track_id, ext.as_deref().unwrap_or("mp3"));
-    if path.exists() && std::fs::metadata(&path).map(|m| m.len() > 1024).unwrap_or(false) { return Ok(path.to_string_lossy().to_string()); }
+    // Reuse whatever container was cached for this track; the requested suffix is only a hint.
+    let _requested_ext = ext;
+    let scope_key = cache_key.as_deref().map(str::trim).filter(|k| !k.is_empty()).map(str::to_string).unwrap_or_else(|| track_id.clone());
+    if let Some(found) = audio_cache_get(state.clone(), track_id.clone(), None, cache_key.clone()) { return Ok(found); }
     let mut req = state.http.get(&url).header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36").header("Referer", "https://music.163.com/");
     if url.contains("bilibili") || url.contains("bilivideo") || url.contains("hdslb") { req = req.header("Referer", "https://www.bilibili.com/"); }
     let resp = req.send().await.map_err(err)?;
     if !resp.status().is_success() { return Err(format!("音频流请求失败: HTTP {}", resp.status())); }
     let bytes = resp.bytes().await.map_err(err)?;
     if bytes.len() < 1024 { return Err("音频流为空或不可用".into()); }
+    let detected = wplayer_netease::official::audio_extension_from_bytes(&bytes);
+    let path = audio_cache_path(&state, &scope_key, detected);
     let tmp = path.with_extension("part");
     std::fs::write(&tmp, &bytes).map_err(err)?;
     std::fs::rename(&tmp, &path).map_err(err)?;
     Ok(path.to_string_lossy().to_string())
+}
+/// Record which playable item an engine's status belongs to. Called by the player after it has
+/// actually handed that item to an engine; unloaded queues or merely opened metadata never arrive here.
+/// Polled on the host from real audio-worker snapshots. Metadata notes alone never count a play;
+/// the meter must accumulate playing ticks for this exact track id. Persistence is checkpointed
+/// after qualification and again when the track reaches its end, so pausing/restarting a session
+/// keeps one qualified entry without inflating the counter.
+fn record_audio_progress(st: &AppState, status: &wplayer_core::AudioStatus) {
+    let Some(track_id) = status.track_id.as_deref() else { return; };
+    // Every recorder mutation uses this same shared mutex (load reset, metadata note, writer).
+    let mut rec = match st.listening_shared.try_lock() { Ok(guard) => guard, Err(_) => return };
+    let Some(item) = rec.items.get("audio").cloned().filter(|it| it.id == track_id && it.kind == wplayer_core::MediaKind::Audio) else { return; };
+    if rec.current.as_deref() != Some(track_id) {
+        rec.current = Some(track_id.to_string());
+        rec.meter.begin(Some(track_id.to_string()), status.duration_ms.max(item.duration_ms));
+        rec.last_persist = None;
+    }
+    let playing = matches!(status.state, wplayer_core::AudioState::Playing);
+    let ended = matches!(status.state, wplayer_core::AudioState::Ended);
+    // A new load of the same id (replay, previous/next, restart) starts a new session; the engine
+    // status resets to Loading/position 0 when that happens. Never carry qualification across it.
+    let newly_qualified = rec.meter.observe(Instant::now(), status.position_ms, status.duration_ms.max(item.duration_ms), playing);
+    let qualified = rec.meter.is_qualified();
+    let should_persist = newly_qualified || (qualified && ended && rec.last_persist.is_none());
+    if !should_persist { return; }
+    // Qualification and the end-of-file update both happen inside one engine load. A later load
+    // resets the meter through reset_audio_session before the new file can report progress.
+    rec.last_persist = Some(Instant::now());
+    let position = rec.meter.qualified_position(status.position_ms).unwrap_or(status.position_ms);
+    let epoch = rec.audio_epoch;
+    drop(rec);
+    let lib = st.library.clone();
+    let at = wplayer_library::unix_ms_now();
+    let handle = st.app_handle.clone();
+    let listening = st.listening_shared.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        // The same recorder mutex is taken by reset_audio_session before a new load/stop. Holding
+        // it across the quick SQLite transaction makes the epoch check + write atomic with that reset.
+        let rec = match listening.lock() { Ok(g) => g, Err(_) => return };
+        if rec.audio_epoch != epoch { return; }
+        if lib.record_listening(&item, position, at, true).is_ok() { let _ = handle.emit("wplayer:history-changed", ()); }
+    });
+}
+#[tauri::command]
+fn history_note_playback(state: St<'_>, item: MediaItem) {
+    let engine = if item.source == wplayer_core::Source::Local && item.kind == wplayer_core::MediaKind::Video { "video" } else { "audio" };
+    let mut rec = state.listening_shared.lock().unwrap();
+    // Small bounded map: drop metadata for previous sessions when it grows.
+    if rec.items.len() > 128 { rec.items.clear(); }
+    if engine == "video" { rec.video_recorded = false; rec.video_load_seq = mpv::current_load_seq(); rec.video_meter.begin(Some(item.id.clone()), item.duration_ms); }
+    if engine == "audio" { rec.audio_epoch = rec.audio_epoch.wrapping_add(1); rec.meter.begin(None, 0); rec.current = None; rec.last_persist = None; }
+    rec.items.insert(engine.to_string(), item);
+}
+#[tauri::command]
+async fn listening_history(state: St<'_>, limit: Option<u32>) -> Result<Vec<wplayer_library::ListeningEntry>, String> {
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || lib.listening_history(limit.unwrap_or(200))).await.map_err(err)?.map_err(err)
+}
+#[tauri::command]
+async fn listening_clear(state: St<'_>) -> Result<u32, String> {
+    let lib = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || lib.clear_listening_history()).await.map_err(err)?.map_err(err)
+}
+/// Observe native local-video progress from the UI's mpv polling. Frame dimensions, duration,
+/// position, pause and end are read from the engine here, never trusted from renderer payload.
+/// The video meter must accumulate real playing wall time before writing one entry per load.
+#[tauri::command]
+async fn history_note_video(state: St<'_>, id: String, load_seq: u64) -> Result<bool, String> {
+    let item = state.listening_shared.lock().unwrap().items.get("video").cloned();
+    let Some(item) = item.filter(|it| it.id == id && it.source == wplayer_core::Source::Local && it.kind == wplayer_core::MediaKind::Video) else { return Ok(false); };
+    if load_seq == 0 || mpv::current_load_seq() != load_seq { return Ok(false); }
+    // Sample the real native state. An unavailable/failed/stalled or zero-frame open never counts.
+    let snapshot = match tauri::async_runtime::spawn_blocking(mpv::current_state).await { Ok(s) => s, Err(_) => return Ok(false) };
+    if !snapshot.active || snapshot.load_seq != load_seq || snapshot.video_w == 0 || snapshot.video_h == 0 { return Ok(false); }
+    if snapshot.position_ms == 0 || snapshot.duration_ms == 0 { return Ok(false); }
+    let playing = !snapshot.paused && !snapshot.ended;
+    let pos = snapshot.position_ms.min(snapshot.duration_ms);
+    let mut snapshot_item = item; snapshot_item.duration_ms = snapshot.duration_ms;
+    let lib = state.library.clone();
+    let listening = state.listening_shared.clone();
+    let written = tauri::async_runtime::spawn_blocking(move || -> Result<i64, String> {
+        let mut rec = listening.lock().unwrap();
+        if rec.video_recorded || rec.video_load_seq != load_seq || mpv::current_load_seq() != load_seq { return Ok(0); }
+        // Quick threshold check avoids spawning one SQLite write per 200ms poll after the file is seen.
+        // A real end of file also counts once; otherwise require accumulated playing time (or
+        // native position progress at/above the qualification policy for short clips).
+        let _ = rec.video_meter.observe(Instant::now(), pos, snapshot.duration_ms, playing);
+        let elapsed = rec.video_meter.is_qualified();
+        if !elapsed && !(snapshot.ended && pos > 0) { return Ok(0); }
+        let at = wplayer_library::unix_ms_now();
+        let id = lib.record_listening(&snapshot_item, pos, at, true).map_err(|e| e.to_string())?;
+        rec.video_recorded = true;
+        Ok(id)
+    }).await.map_err(err)?.map_err(err)?;
+    if written > 0 { let _ = state.app_handle.emit("wplayer:history-changed", ()); }
+    Ok(written > 0)
+}
+/// A real engine load always opens a fresh listening session, including replaying the same id.
+fn reset_audio_session(st: &AppState) {
+    let mut rec = st.listening_shared.lock().unwrap();
+    rec.audio_epoch = rec.audio_epoch.wrapping_add(1);
+    rec.meter.begin(None, 0);
+    rec.current = None; rec.last_persist = None;
 }
 #[tauri::command]
 fn audio_play(state: St<'_>) { state.audio.play(); }
@@ -253,7 +458,7 @@ fn audio_pause(state: St<'_>) { state.audio.pause(); }
 #[tauri::command]
 fn audio_toggle(state: St<'_>) { state.audio.toggle(); }
 #[tauri::command]
-fn audio_stop(state: St<'_>) { state.audio.stop(); }
+fn audio_stop(state: St<'_>) { reset_audio_session(&state); state.audio.stop_and_invalidate(); }
 #[tauri::command]
 fn audio_seek(state: St<'_>, ms: u64) { state.audio.seek(ms); }
 #[tauri::command]
@@ -270,6 +475,8 @@ async fn ne_search(state: St<'_>, keywords: String, limit: Option<u32>, offset: 
 }
 #[tauri::command]
 async fn ne_hot_search(state: St<'_>) -> Result<Vec<String>, String> { state.netease.hot_search().await.map_err(err) }
+#[tauri::command]
+async fn ne_similar_songs(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<Vec<MediaItem>, String> { state.netease.similar_songs(id, limit.unwrap_or(10), offset.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
 async fn ne_song_url(state: St<'_>, id: i64, quality: Option<String>) -> Result<wplayer_core::ResolvedAudio, String> {
     state.netease.song_url(id, wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"))).await.map_err(err)
@@ -315,7 +522,7 @@ async fn ne_comments(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<
 #[tauri::command]
 async fn ne_comments_page(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<wplayer_netease::CommentPage, String> { state.netease.comments_page(id, limit.unwrap_or(30), offset.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
-async fn ne_comments_latest(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>, before_time: Option<i64>) -> Result<wplayer_netease::CommentPage, String> { state.netease.comments_sorted(id, limit.unwrap_or(20), offset.unwrap_or(0), before_time).await.map_err(err) }
+async fn ne_comments_latest(state: St<'_>, id: i64, limit: Option<u32>, offset: Option<u32>) -> Result<wplayer_netease::CommentPage, String> { state.netease.comments_sorted(id, limit.unwrap_or(20), offset.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
 async fn ne_comment_like(state: St<'_>, song_id: i64, comment_id: String, like: bool) -> Result<(), String> { state.netease.like_comment(song_id, &comment_id, like).await.map_err(err) }
 #[tauri::command]
@@ -324,66 +531,122 @@ async fn ne_intelligence(state: St<'_>, song_id: i64, playlist_id: Option<i64>) 
 async fn ne_user_detail(state: St<'_>, uid: i64) -> Result<serde_json::Value, String> { state.netease.user_detail(uid).await.map_err(err) }
 #[tauri::command]
 async fn ne_liked_songs(state: St<'_>, uid: i64) -> Result<Vec<MediaItem>, String> { state.netease.liked_songs(uid).await.map_err(err) }
-/// Directory where NetEase downloads (audio + sidecar .lrc) are written. Configurable via `downloadDir` in config.json.
 fn download_dir(state: &AppState) -> std::path::PathBuf {
     let cfg = state.config.lock().unwrap();
     cfg.get("downloadDir").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()).map(std::path::PathBuf::from).unwrap_or_else(|| state.data_dir.join("downloads").join("netease"))
 }
-fn safe_file_stem(name: &str) -> String {
-    let safe: String = name.chars().map(|c| if r#"/\:*?"<>|"#.contains(c) { '_' } else { c }).collect();
-    let safe = safe.trim().trim_end_matches('.').to_string();
-    if safe.is_empty() { "song".into() } else { safe }
+/// Download into an isolated host directory, then publish atomically under a fresh name. The
+/// destination is read from config; all blocking filesystem operations run off the async loop.
+async fn fetch_to_staging(netease: &wplayer_netease::NeteaseClient, staging_root: &std::path::Path, song_id: i64, quality: wplayer_netease::Quality) -> Result<std::path::PathBuf, String> {
+    let stage = downloads::new_stage_dir(staging_root, song_id);
+    // Covers failures inside the downloader and cancellation while the request is in flight.
+    let mut cleanup = StageCleanup::for_stage(&stage);
+    let stem = stage.join("audio");
+    netease.download_song(song_id, quality, &stem).await.map_err(err)?;
+    // Resolve the completed audio from this operation's own staging folder (the downloader
+    // appends the real container extension to the reserved stem); never guess a global path.
+    let staged = downloads::staged_files(&stage);
+    if staged.len() != 1 { return Err(if staged.is_empty() { "下载完成但未找到有效的暂存音频".to_string() } else { "下载暂存目录存在多个音频，无法确认目标文件".to_string() }); }
+    let path = staged.into_iter().next().unwrap();
+    cleanup.disarm();
+    Ok(path)
 }
-fn write_lrc_sidecar(path: &std::path::Path, lyrics: &wplayer_core::Lyrics) {
-    if lyrics.lines.is_empty() { return; }
-    let lrc = lyrics.lines.iter().map(|line| { let total = line.start_ms; let m = total / 60000; let sec = (total % 60000) as f64 / 1000.0; format!("[{:02}:{:05.2}]{}\n", m, sec, line.text) }).collect::<String>();
-    let _ = std::fs::write(path.with_extension("lrc"), lrc);
+/// Clean an unpublished staging folder on every early exit (failure or cancellation). Once audio
+/// is published, cleanup is best-effort and the user-visible result never depends on it.
+struct StageCleanup { dir: Option<std::path::PathBuf> }
+impl StageCleanup {
+    fn for_stage(stage: &std::path::Path) -> Self { Self { dir: Some(stage.to_path_buf()) } }
+    fn new(staged: &std::path::Path) -> Self { Self { dir: staged.parent().map(|p| p.to_path_buf()) } }
+    fn disarm(&mut self) { self.dir = None; }
 }
-static DOWNLOAD_CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
+impl Drop for StageCleanup {
+    fn drop(&mut self) { if let Some(dir) = self.dir.take() { let _ = std::fs::remove_dir_all(dir); } }
+}
 #[tauri::command]
-async fn ne_download(state: St<'_>, song_id: i64, quality: Option<String>, name: Option<String>) -> Result<String, String> {
-    let dir = download_dir(&state);
-    std::fs::create_dir_all(&dir).map_err(err)?;
+async fn ne_download(state: St<'_>, song_id: i64, quality: Option<String>, name: Option<String>) -> Result<downloads::SavedDownload, String> {
+    if song_id <= 0 { return Err("无效的歌曲 ID".into()); }
+    let _permit = state.downloads.try_acquire()?;
+    let staging = state.netease.download_staging().ok_or_else(|| "下载暂存目录不可用".to_string())?;
     let title = name.unwrap_or_else(|| format!("song-{song_id}"));
-    let path = dir.join(format!("{}.mp3", safe_file_stem(&title)));
     let q = wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"));
-    state.netease.download_song(song_id, q, &path).await.map_err(err)?;
-    if let Ok(lyrics) = state.netease.lyric(song_id).await { write_lrc_sidecar(&path, &lyrics); }
-    Ok(path.to_string_lossy().to_string())
+    let staged = fetch_to_staging(&state.netease, &staging, song_id, q).await?;
+    let mut cleanup = StageCleanup::new(&staged);
+    let ext = staged.extension().and_then(|x| x.to_str()).unwrap_or("mp3").to_string();
+    let lyrics = state.netease.lyric(song_id).await.map_err(err);
+    let dir = download_dir(&state);
+    let result = tauri::async_runtime::spawn_blocking(move || downloads::publish_staged(&staged, &dir, &title, &ext, lyrics)).await.map_err(err)??;
+    cleanup.disarm();
+    Ok(result)
 }
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct NeDownloadItem { song_id: i64, name: Option<String> }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadRequest { items: Vec<NeDownloadItem>, quality: Option<String>, run_id: Option<u64> }
 #[tauri::command]
-async fn ne_download_batch(app: tauri::AppHandle, state: St<'_>, items: Vec<NeDownloadItem>, quality: Option<String>) -> Result<serde_json::Value, String> {
-    let dir = download_dir(&state);
-    std::fs::create_dir_all(&dir).map_err(err)?;
-    DOWNLOAD_CANCEL.store(false, std::sync::atomic::Ordering::SeqCst);
+async fn ne_download_batch(app: tauri::AppHandle, state: St<'_>, request: DownloadRequest) -> Result<serde_json::Value, String> {
+    let DownloadRequest { items, quality, run_id } = request;
+    if items.is_empty() { return Ok(serde_json::json!({"ok": 0, "failed": [], "paths": [], "cancelled": false, "total": 0, "processed": 0, "lyricsSaved": 0, "lyricsNone": 0, "lyricsFailed": 0, "lyricsWarnings": []})); }
+    let staging = state.netease.download_staging().ok_or_else(|| "下载暂存目录不可用".to_string())?;
+    // The permit is owned and can be held across awaits. Keep the std mutex guard local to this
+    // setup scope so the async command remains Send; it is never held during network or file I/O.
+    let permit = state.downloads.try_acquire()?;
+    let cancel_id = state.downloads.begin_batch_id();
+    // If the command future is dropped (e.g. window teardown), clear only this batch's token.
+    let _finish = downloads::BatchFinish { coordinator: state.downloads.clone(), id: cancel_id, _permit: permit };
     let q = wplayer_netease::Quality::from_str_loose(quality.as_deref().unwrap_or("exhigh"));
     let total = items.len();
     let mut ok = 0usize; let mut paths: Vec<String> = Vec::new(); let mut failed: Vec<serde_json::Value> = Vec::new(); let mut cancelled = false;
+    let mut lyrics_saved = 0usize; let mut lyrics_none = 0usize; let mut lyrics_failed = 0usize; let mut lyrics_warnings: Vec<serde_json::Value> = Vec::new();
     for (i, item) in items.iter().enumerate() {
-        if DOWNLOAD_CANCEL.load(std::sync::atomic::Ordering::SeqCst) { cancelled = true; break; }
+        if state.downloads.batch_cancelled(cancel_id) { cancelled = true; break; }
         let title = item.name.clone().unwrap_or_else(|| format!("song-{}", item.song_id));
-        let _ = app.emit("ne-download-progress", serde_json::json!({"done": i, "total": total, "name": title, "status": "downloading"}));
-        let path = dir.join(format!("{}.mp3", safe_file_stem(&title)));
-        match state.netease.download_song(item.song_id, q, &path).await {
-            Ok(_) => {
-                if let Ok(lyrics) = state.netease.lyric(item.song_id).await { write_lrc_sidecar(&path, &lyrics); }
-                ok += 1; paths.push(path.to_string_lossy().to_string());
-                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "ok"}));
+        let _ = app.emit("ne-download-progress", serde_json::json!({"done": i, "total": total, "name": title, "status": "downloading", "runId": run_id}));
+        let staged = match fetch_to_staging(&state.netease, &staging, item.song_id, q).await {
+            Ok(path) => path,
+            Err(e) => {
+                failed.push(serde_json::json!({"songId": item.song_id, "name": title, "error": e}));
+                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "failed", "runId": run_id}));
+                continue;
+            }
+        };
+        let mut cleanup = StageCleanup::new(&staged);
+        let ext = staged.extension().and_then(|x| x.to_str()).unwrap_or("mp3").to_string();
+        let lyrics = state.netease.lyric(item.song_id).await.map_err(err);
+        let dir = download_dir(&state);
+        let publish_title = title.clone();
+        let outcome = tauri::async_runtime::spawn_blocking(move || downloads::publish_staged(&staged, &dir, &publish_title, &ext, lyrics)).await.map_err(err);
+        match outcome {
+            Ok(Ok(saved)) => {
+                cleanup.disarm();
+                ok += 1; paths.push(saved.path.clone());
+                match saved.lyrics_status {
+                    "saved" => lyrics_saved += 1,
+                    "none" => lyrics_none += 1,
+                    _ => {
+                        lyrics_failed += 1;
+                        let warning = saved.lyrics_warning.clone().unwrap_or_else(|| "歌词保存失败".into());
+                        lyrics_warnings.push(serde_json::json!({"name": title, "error": warning}));
+                    }
+                }
+                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "ok", "lyricsStatus": saved.lyrics_status, "lyricsWarning": saved.lyrics_warning, "runId": run_id}));
+            }
+            Ok(Err(e)) => {
+                drop(cleanup);
+                failed.push(serde_json::json!({"songId": item.song_id, "name": title, "error": e}));
+                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "failed", "runId": run_id}));
             }
             Err(e) => {
-                failed.push(serde_json::json!({"songId": item.song_id, "name": title, "error": e.to_string()}));
-                let _ = app.emit("ne-download-progress", serde_json::json!({"done": i + 1, "total": total, "name": title, "status": "failed", "error": e.to_string()}));
+                drop(cleanup);
+                return Err(e.to_string());
             }
         }
     }
-    Ok(serde_json::json!({"ok": ok, "failed": failed, "paths": paths, "cancelled": cancelled, "total": total}))
+    Ok(serde_json::json!({"ok": ok, "failed": failed, "paths": paths, "cancelled": cancelled, "total": total, "processed": ok + failed.len(), "lyricsSaved": lyrics_saved, "lyricsNone": lyrics_none, "lyricsFailed": lyrics_failed, "lyricsWarnings": lyrics_warnings}))
 }
 #[tauri::command]
-fn ne_download_cancel() { DOWNLOAD_CANCEL.store(true, std::sync::atomic::Ordering::SeqCst); }
+fn ne_download_cancel(state: St<'_>) { state.downloads.cancel_batch(); }
 #[tauri::command]
 fn ne_download_dir_get(state: St<'_>) -> String { download_dir(&state).to_string_lossy().to_string() }
 #[tauri::command]
@@ -425,9 +688,15 @@ async fn ne_user_playlists(state: St<'_>, uid: i64, limit: Option<u32>, offset: 
 #[tauri::command]
 async fn bili_popular(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.popular(limit.unwrap_or(24)).await.map_err(err) }
 #[tauri::command]
+async fn bili_popular_page(state: St<'_>, page: Option<u32>, limit: Option<u32>) -> Result<wplayer_bilibili::PopularPage, String> { state.bilibili.popular_page(page.unwrap_or(1), limit.unwrap_or(24)).await.map_err(err) }
+#[tauri::command]
 async fn bili_ranking(state: St<'_>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.ranking(limit.unwrap_or(24)).await.map_err(err) }
 #[tauri::command]
+async fn bili_ranking_for(state: St<'_>, rid: Option<i64>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.ranking_for(rid.unwrap_or(0), limit.unwrap_or(24)).await.map_err(err) }
+#[tauri::command]
 async fn bili_search_filtered(state: St<'_>, keyword: String, limit: Option<u32>, page: Option<u32>, order: Option<String>, duration: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.search_filtered(&keyword, limit.unwrap_or(24), page.unwrap_or(1), order.as_deref(), duration).await.map_err(err) }
+#[tauri::command]
+async fn bili_search_page(state: St<'_>, keyword: String, limit: Option<u32>, page: Option<u32>, order: Option<String>, duration: Option<u32>) -> Result<wplayer_bilibili::SearchPage, String> { state.bilibili.search_page(&keyword, limit.unwrap_or(24), page.unwrap_or(1), order.as_deref(), duration).await.map_err(err) }
 #[tauri::command]
 async fn bili_follow(state: St<'_>, mid: i64, follow: bool) -> Result<(), String> { state.bilibili.follow_user(mid, follow).await.map_err(err) }
 #[tauri::command]
@@ -435,7 +704,19 @@ async fn bili_coin(state: St<'_>, aid: i64, multiply: Option<u32>, also_like: Op
 #[tauri::command]
 async fn bili_user_videos(state: St<'_>, mid: i64, page: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.user_videos(mid, page.unwrap_or(1)).await.map_err(err) }
 #[tauri::command]
+async fn bili_user_videos_page(state: St<'_>, mid: i64, page: Option<u32>) -> Result<wplayer_bilibili::UserVideosPage, String> { state.bilibili.user_videos_page(mid, page.unwrap_or(1)).await.map_err(err) }
+#[tauri::command]
 async fn bili_search(state: St<'_>, keyword: String, limit: Option<u32>, page: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.search(&keyword, limit.unwrap_or(24), page.unwrap_or(1)).await.map_err(err) }
+#[tauri::command]
+async fn bili_bangumi_timeline(state: St<'_>) -> Result<Vec<wplayer_bilibili::BangumiDay>, String> { state.bilibili.bangumi_timeline().await.map_err(err) }
+#[tauri::command]
+async fn bili_bangumi_index(state: St<'_>, season_type: u32, page: u32, pagesize: u32, order: u32) -> Result<wplayer_bilibili::BangumiIndexPage, String> { state.bilibili.bangumi_index(season_type, page, pagesize, order).await.map_err(err) }
+#[tauri::command]
+async fn bili_bangumi_detail(state: St<'_>, season_id: i64) -> Result<wplayer_bilibili::BangumiDetail, String> { state.bilibili.bangumi_detail(season_id).await.map_err(err) }
+#[tauri::command]
+async fn bili_bangumi_playurl(state: St<'_>, ep_id: i64, qn: Option<u32>, cap: Option<u32>) -> Result<wplayer_bilibili::PlayInfo, String> { state.bilibili.bangumi_playurl(ep_id, qn.unwrap_or(80), cap.unwrap_or(0)).await.map_err(err) }
+#[tauri::command]
+async fn bili_bangumi_qualities(state: St<'_>, ep_id: i64, preferred: Option<u32>) -> Result<Vec<wplayer_bilibili::QualityOption>, String> { state.bilibili.bangumi_qualities(ep_id, preferred.unwrap_or(80)).await.map_err(err) }
 #[tauri::command]
 async fn bili_view(state: St<'_>, bvid: String) -> Result<wplayer_bilibili::VideoDetail, String> { state.bilibili.view(&bvid).await.map_err(err) }
 #[tauri::command]
@@ -456,6 +737,8 @@ async fn bili_qualities(state: St<'_>, bvid: String, cid: i64, preferred: Option
 async fn bili_danmaku(state: St<'_>, cid: i64, duration_ms: Option<u64>) -> Result<Vec<wplayer_bilibili::Danmaku>, String> { state.bilibili.danmaku(cid, duration_ms.unwrap_or(0)).await.map_err(err) }
 #[tauri::command]
 async fn bili_subtitles(state: St<'_>, bvid: String, cid: i64, aid: i64) -> Result<Vec<wplayer_bilibili::SubtitleInfo>, String> { state.bilibili.subtitle_list(&bvid, cid, aid).await.map_err(err) }
+#[tauri::command]
+async fn bili_view_points(state: St<'_>, bvid: String, cid: i64, aid: i64) -> Result<Vec<wplayer_bilibili::ViewPoint>, String> { state.bilibili.player_view_points(&bvid, cid, aid).await.map_err(err) }
 #[tauri::command]
 async fn bili_subtitle(state: St<'_>, url: String) -> Result<wplayer_core::Lyrics, String> { state.bilibili.subtitle(&url).await.map_err(err) }
 #[tauri::command]
@@ -495,6 +778,8 @@ async fn bili_favorite_folder_delete(state: St<'_>, folder_id: i64) -> Result<()
 #[tauri::command]
 async fn bili_favorite_folder_items(state: St<'_>, folder_id: i64, page: Option<u32>, limit: Option<u32>) -> Result<Vec<MediaItem>, String> { state.bilibili.folder_items(folder_id, page.unwrap_or(1), limit.unwrap_or(24)).await.map_err(err) }
 #[tauri::command]
+async fn bili_favorite_folder_items_page(state: St<'_>, folder_id: i64, page: Option<u32>, limit: Option<u32>) -> Result<wplayer_bilibili::FavoriteItemsPage, String> { state.bilibili.folder_items_page(folder_id, page.unwrap_or(1), limit.unwrap_or(20)).await.map_err(err) }
+#[tauri::command]
 async fn bili_folder_has_archive(state: St<'_>, mid: i64, folder_id: i64, aid: i64) -> Result<bool, String> { state.bilibili.folder_has_archive(mid, folder_id, aid).await.map_err(err) }
 #[tauri::command]
 async fn bili_favorite_deal(state: St<'_>, rid: i64, add: bool, folder_ids: Vec<i64>) -> Result<(), String> { state.bilibili.favorite_deal(rid, add, &folder_ids).await.map_err(err) }
@@ -522,7 +807,13 @@ async fn bili_video_shot(state: St<'_>, url: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-async fn proxy_url(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> { Ok(state.proxy.register_with(&url, referer.as_deref().unwrap_or("https://www.bilibili.com/"), "")) }
+async fn proxy_url(state: St<'_>, url: String, referer: Option<String>, backups: Option<Vec<String>>) -> Result<String, String> {
+    let referer = referer.as_deref().unwrap_or("https://www.bilibili.com/");
+    Ok(match backups {
+        Some(mirrors) if !mirrors.is_empty() => state.proxy.register_failover(&url, &mirrors, referer, ""),
+        _ => state.proxy.register_with(&url, referer, ""),
+    })
+}
 
 #[tauri::command]
 async fn fetch_cover(state: St<'_>, url: String, referer: Option<String>) -> Result<String, String> {
@@ -563,13 +854,13 @@ async fn mpv_set_rate(rate: f64) -> Result<(), String> { tauri::async_runtime::s
 async fn mpv_set_sub_visibility(on: bool) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_flag("sub-visibility", on)).await.map_err(|e| e.to_string())? }
 #[tauri::command]
 async fn mpv_load_danmaku(state: St<'_>, ass: String) -> Result<(), String> {
-    // Danmaku are converted to an ASS subtitle script so libass (inside mpv's GPU renderer) draws them above the native video surface.
     let dir = state.data_dir.join("danmaku-cache");
-    std::fs::create_dir_all(&dir).map_err(err)?;
-    let path = dir.join("live.ass");
-    std::fs::write(&path, ass.as_bytes()).map_err(err)?;
-    let p = path.to_string_lossy().to_string();
-    tauri::async_runtime::spawn_blocking(move || mpv::command(&["sub-add", &p, "select"])).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || mpv::load_danmaku(&dir, &ass)).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn mpv_snapshot(state: St<'_>) -> Result<String, String> {
+    let dir = state.data_dir.join("snapshots");
+    tauri::async_runtime::spawn_blocking(move || mpv::snapshot_data_url(&dir)).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn mpv_add_subtitle(path: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::command(&["sub-add", &path, "select"])).await.map_err(|e| e.to_string())? }
@@ -578,7 +869,38 @@ async fn mpv_audio_add(url: String) -> Result<(), String> { tauri::async_runtime
 #[tauri::command]
 async fn mpv_set_option(name: String, value: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_string(&name, &value)).await.map_err(|e| e.to_string())? }
 #[tauri::command]
-async fn mpv_stop() { let _ = tauri::async_runtime::spawn_blocking(mpv::stop).await; }
+async fn mpv_set_hwdec(mode: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_hwdec_mode(&mode)).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_get_hwdec() -> String { mpv::get_string_prop("hwdec") }
+#[tauri::command]
+async fn mpv_set_video_sync(mode: String) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_video_sync(&mode)).await.map_err(|e| e.to_string())? }
+#[tauri::command]
+async fn mpv_get_video_sync() -> String { mpv::get_string_prop("video-sync") }
+#[tauri::command]
+async fn mpv_diag() -> mpv::MpvDiag { tauri::async_runtime::spawn_blocking(mpv::diag_snapshot).await.unwrap_or_else(|_| mpv::MpvDiag { lines: vec![], hwdec: String::new(), video_sync: String::new(), hwdec_current: String::new(), vo: String::new(), display_sync: false, video_w: 0, video_h: 0, fps: 0.0, decoder_drops: 0, vo_drops: 0, active: false }) }
+#[tauri::command]
+async fn mpv_stop() { let _ = tauri::async_runtime::spawn_blocking(|| { let _ = mpv::idle(); mpv::stop(); }).await; }
+/// Build the main window programmatically so a portable/QA profile can keep its WebView2 data
+/// (localStorage, GPU shader cache, cookies for tauri://localhost) inside its own directory.
+/// Without this, every WPLAYER_DATA_DIR run shared %LOCALAPPDATA%\app.wplayer.desktop\EBWebView,
+/// leaking UI preferences between test profiles and the real user profile. The normal profile still
+/// uses app_local_data_dir (Tauri's default), so existing users keep their storage untouched.
+fn create_main_window(app: &tauri::App, isolated_data_dir: Option<std::path::PathBuf>) -> Result<tauri::WebviewWindow, String> {
+    #[cfg(debug_assertions)]
+    let url = tauri::WebviewUrl::External("http://localhost:1420/index.html".parse().unwrap());
+    #[cfg(not(debug_assertions))]
+    let url = tauri::WebviewUrl::App("index.html".into());
+    let mut builder = tauri::WebviewWindowBuilder::new(app, "main", url)
+        .title("WPlayer").inner_size(1480.0, 920.0).min_inner_size(1120.0, 700.0).center()
+        .decorations(false).transparent(false).shadow(true).resizable(true).visible(true);
+    if let Some(dir) = isolated_data_dir {
+        let _ = std::fs::create_dir_all(&dir);
+        builder = builder.data_directory(dir);
+    }
+    builder.build().map_err(|e| e.to_string())
+}
+
+
 fn main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> { app.get_webview_window("main") }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -588,9 +910,19 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .setup(|app| {
-            let data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("wplayer"));
+            let default_data_dir = app.path().app_data_dir().unwrap_or_else(|_| std::env::temp_dir().join("wplayer"));
+            // Optional explicit profile directory for isolated portable/QA runs; never changes the default.
+            // Only an absolute path is accepted, and the UI is told about it via app_info.dataDir.
+            let explicit_profile = std::env::var_os("WPLAYER_DATA_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute());
+            let isolated_webview_dir = explicit_profile.as_ref().map(|d| d.join("webview2"));
+            let data_dir = explicit_profile.unwrap_or(default_data_dir);
             let _ = std::fs::create_dir_all(&data_dir);
-            let (state, _) = AppState::init(&data_dir);
+            // Config no longer lists the main window: it is built here for every platform so Windows can
+            // pass an isolated WebView2 data directory for explicit profiles while normal runs use Tauri's default.
+            if app.get_webview_window("main").is_none() {
+                if let Err(e) = create_main_window(app, isolated_webview_dir) { eprintln!("[wplayer] main window creation failed: {e}"); }
+            }
+            let (state, _) = AppState::init(&data_dir, app.handle().clone());
             app.manage(Arc::new(state));
             // Tray + global media shortcuts (non-fatal on failure).
             if let Err(e) = extras::setup_tray(app) { eprintln!("[wplayer] tray unavailable: {e}"); }
@@ -618,6 +950,7 @@ pub fn run() {
                     ticker.tick().await;
                     let Some(st) = handle.try_state::<Arc<AppState>>() else { continue; };
                     let status = st.audio.status();
+                    record_audio_progress(&st, &status);
                     let s_json = serde_json::to_string(&status).unwrap_or_default();
                     if s_json != last_state {
                         let _ = handle.emit("audio://status", &status);
@@ -638,17 +971,42 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             ping, app_info, pick_folder, save_prefs, check_update,
-            mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_audio_add, mpv_set_option, mpv_stop,
+            mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_snapshot, mpv_audio_add, mpv_set_option, mpv_set_hwdec, mpv_get_hwdec, mpv_set_video_sync, mpv_get_video_sync, mpv_diag, mpv_stop,
             lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_locked, lyrics_window_get_locked, lyrics_window_save_state, lyrics_window_read_state, lyrics_broadcast, lyrics_window_set_passthrough, lyrics_window_debug, tray_set_title,
             eq_get, eq_set,
-            library_tracks, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration,
-            playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove,
+            library_tracks, library_embedded_lyrics, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration, history_note_playback, history_note_video, listening_history, listening_clear,
+            playlists, playlist_create, playlist_delete, playlist_items, playlist_add, playlist_remove, playlist_reorder, playlist_rename,
             audio_load, audio_load_url, audio_cache_get_dir, audio_cache_set_dir, audio_cache_get, audio_cache_clear, audio_cache_ensure, audio_play, audio_pause, audio_toggle, audio_stop, audio_seek, audio_set_volume, audio_status, audio_spectrum,
-            ne_search, ne_hot_search, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_latest, ne_comments_page, ne_comment_like, ne_cloud_all, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download, ne_download_batch, ne_download_cancel, ne_download_dir_get, ne_download_dir_set, ne_download_pick_dir,
-            bili_popular, bili_ranking, bili_search, bili_search_filtered, bili_follow, bili_coin, bili_user_videos, bili_view, bili_playurl, bili_playurl_capped, bili_qualities_full, bili_rcmd, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
-            bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folder_create, bili_favorite_folder_delete, bili_favorite_folder_items, bili_folder_has_archive, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_watch_later_toggle, bili_is_in_later, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
+            ne_search, ne_hot_search, ne_similar_songs, ne_song_url, ne_lyric, ne_toplist, ne_playlist, ne_recommended, ne_recommend_songs, ne_account, ne_qr_key, ne_qr_check, ne_login_phone, ne_import_cookie, ne_logout, ne_like, ne_likelist, ne_comments, ne_comments_latest, ne_comments_page, ne_comment_like, ne_cloud_all, ne_cloud_drive, ne_user_playlists, ne_intelligence, ne_user_detail, ne_liked_songs, ne_download, ne_download_batch, ne_download_cancel, ne_download_dir_get, ne_download_dir_set, ne_download_pick_dir,
+            bili_popular, bili_popular_page, bili_ranking, bili_ranking_for, bili_search, bili_search_filtered, bili_search_page, bili_follow, bili_coin, bili_user_videos, bili_user_videos_page, bili_view, bili_playurl, bili_bangumi_timeline, bili_bangumi_index, bili_bangumi_detail, bili_bangumi_playurl, bili_bangumi_qualities, bili_playurl_capped, bili_qualities_full, bili_rcmd, bili_qualities, bili_danmaku, bili_subtitles, bili_subtitle, bili_view_points, bili_nav, bili_qr_generate, bili_qr_poll, bili_logout,
+            bili_related, bili_comments, bili_replies, bili_comment_action, bili_archive_favorite, bili_archive_like, bili_archive_like_set, bili_favorite_folder_create, bili_favorite_folder_delete, bili_favorite_folder_items, bili_favorite_folder_items_page, bili_folder_has_archive, bili_favorite_folders, bili_favorite_deal, bili_following, bili_history, bili_watch_later_toggle, bili_is_in_later, bili_later, bili_related_tags, bili_dynamic, bili_video_shot,
             proxy_url, fetch_cover, open_external
         ])
         .run(tauri::generate_context!())
         .expect("error while running WPlayer");
+}
+
+#[cfg(test)]
+mod audio_cache_tests {
+    use super::*;
+    #[test]
+    fn cache_scope_separates_quality_and_account() {
+        let anonymous_exhigh = cache_file_name("ne:5247627@exhigh@u0", "mp3");
+        let anonymous_lossless = cache_file_name("ne:5247627@lossless@u0", "mp3");
+        let member_lossless = cache_file_name("ne:5247627@lossless@u42", "mp3");
+        assert!(anonymous_exhigh.starts_with("ne_5247627_"));
+        assert!(anonymous_exhigh.ends_with(".mp3"));
+        assert_eq!(cache_file_name("ne:5247627", "mp3"), "ne_5247627.mp3");
+        let cjk_a = cache_file_name("本地:歌曲一", "flac");
+        let cjk_b = cache_file_name("本地:歌曲二", "flac");
+        assert_ne!(cjk_a, cjk_b, "non-ASCII ids must not collapse to the same underscore filename");
+        assert!(cjk_a.starts_with("id_") && cjk_a.ends_with(".flac"));
+        assert_ne!(anonymous_lossless, anonymous_exhigh);
+        assert_ne!(member_lossless, anonymous_lossless);
+        assert!(anonymous_lossless.starts_with("ne_5247627_"));
+        assert_eq!(cache_file_name("ne:5247627@exhigh@u0", "flac"), anonymous_exhigh.replace(".mp3", ".flac"));
+        assert_eq!(cache_file_name("ne:5247627", "mp3"), "ne_5247627.mp3");
+        assert_eq!(cache_file_name("ne:5247627", ""), "ne_5247627.mp3");
+        assert_eq!(cache_file_name("ne:5247627", "f/l\\ac"), "ne_5247627.flac");
+    }
 }

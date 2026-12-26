@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, onBeforeUnmount, ref } from 'vue'
-import { Minus, Square, X, Search, Sun, Moon, PanelLeft, Maximize2, Minimize2, ListMusic, Settings, Cloud, Sparkles, MonitorUp, SlidersHorizontal } from 'lucide-vue-next'
+import { Minus, Square, Copy, X, Search, Sun, Moon, PanelLeft, Maximize2, Minimize2, ListMusic, Settings, Cloud, Sparkles, MonitorUp, SlidersHorizontal } from 'lucide-vue-next'
 import { isTauri } from '@/api'
 import { useNavStore } from '@/stores/nav'
 import { usePlayerStore } from '@/stores/player'
@@ -51,7 +51,7 @@ onBeforeUnmount(() => unlisten?.())
     <div class="tb-right">
       <div class="tb-status">
         <span class="dot" :class="{ live: player.playing }"></span>
-        <span v-if="player.current" class="now ellipsis">{{ player.playing ? '正在播放' : '已暂停' }} · {{ player.current.title }}</span>
+        <span v-if="player.current" class="now ellipsis">{{ player.playing ? '正在播放' : (player.engineState === 'ended' ? '已结束' : '已暂停') }} · {{ player.current.title }}</span>
         <span v-else class="now">静候第一首歌</span>
       </div>
       <div class="tb-accounts">
@@ -76,7 +76,7 @@ onBeforeUnmount(() => unlisten?.())
       <div class="win-controls">
         <button class="win-btn" title="沉浸模式 F" @click="toggleFull"><Minimize2 v-if="nav.isFullscreen" :size="14" /><Maximize2 v-else :size="14" /></button>
         <button v-if="isTauri()" class="win-btn" title="最小化" @click="minimize()"><Minus :size="15" /></button>
-        <button v-if="isTauri()" class="win-btn" title="最大化" @click="toggleMax()"><Square :size="12" /></button>
+        <button v-if="isTauri()" class="win-btn" :title="maximized ? '还原' : '最大化'" @click="toggleMax()"><Copy v-if="maximized" :size="14" /><Square v-else :size="12" /></button>
         <button v-if="isTauri()" class="win-btn close" title="关闭" @click="close()"><X :size="15" /></button>
       </div>
     </div>

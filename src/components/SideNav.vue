@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import { useRoute } from 'vue-router'
-import { Home, Library, Cloud, Tv, ListMusic, Settings, Search, Heart, Disc3, Sparkles, Radio } from 'lucide-vue-next'
+import { Home, Library, Cloud, Tv, Clapperboard, ListMusic, Settings, Search, Heart, Disc3, Sparkles, Radio } from 'lucide-vue-next'
 import { useNavStore, type ViewName } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
@@ -21,6 +21,7 @@ const sources = computed<Item[]>(() => [
   { view: 'local', label: '本地曲库', icon: Library, badge: library.tracks.length + library.videos.length || undefined, accent: 'teal' },
   { view: 'netease', label: '网易云音乐', icon: Cloud, badge: library.neteaseAccount ? undefined : '未登录', accent: 'rose' },
   { view: 'bilibili', label: '哔哩哔哩', icon: Tv, badge: undefined, accent: 'cyan' },
+  { view: 'bangumi', label: '番剧时间表', icon: Clapperboard, badge: undefined, accent: 'rose' },
 ])
 const mine = computed<Item[]>(() => [
   { view: 'playlists', label: '我的歌单', icon: ListMusic, badge: library.playlists.length || undefined },

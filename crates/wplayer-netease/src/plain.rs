@@ -41,10 +41,16 @@ impl NeteaseClient {
         Ok(body.get("playlist").and_then(Value::as_array).cloned().unwrap_or_default().iter().map(playlist_to_info).collect())
     }
 
-    /// Chart list through the plain official endpoint.
+    /// Chart list through the plain official endpoint. `/toplist/detail` also carries each
+    /// chart's update frequency and up to three leading track previews when the service supplies them.
     pub async fn toplist_plain(&self) -> Result<Vec<PlaylistInfo>> {
-        let body = self.plain_json("https://music.163.com/api/toplist").await?;
-        let list = body.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
+        let body = self.plain_json("https://music.163.com/api/toplist/detail").await?;
+        let mut list = body.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
+        if list.is_empty() {
+            // Keep the lighter endpoint as a fallback for deployments where detail is unavailable.
+            let fallback = self.plain_json("https://music.163.com/api/toplist").await?;
+            list = fallback.get("list").and_then(Value::as_array).cloned().unwrap_or_default();
+        }
         if list.is_empty() { return Err(prov_err("榜单接口返回为空")); }
         Ok(list.iter().map(playlist_to_info).collect())
     }
@@ -67,6 +73,18 @@ impl NeteaseClient {
         let url = format!("https://music.163.com/api/song/lyric?id={id}&lv=1&kv=1&tv=-1&rv=1");
         let body = self.plain_json(&url).await?;
         Ok(parse_lyric_body(&body))
+    }
+
+    /// Similar tracks to a seed song, normalized through the existing song shape adapter.
+    /// Return only rows actually supplied; never infer a complete result set from the requested limit.
+    pub async fn similar_songs(&self, song_id: i64, limit: u32, offset: u32) -> Result<Vec<MediaItem>> {
+        if song_id <= 0 { return Err(WPlayerError::InvalidInput("无效的歌曲 ID".into())); }
+        let url = format!("https://music.163.com/api/v1/discovery/simiSong?songid={song_id}&m=0&limit={}&offset={}&timestamp={}", limit.clamp(1, 30), offset, super::now_ms());
+        let body = self.plain_json(&url).await?;
+        let code = body.get("code").and_then(Value::as_i64).unwrap_or(200);
+        if code != 200 { return Err(prov_err(format!("相似歌曲暂时不可用（code={code}）"))); }
+        let songs = body.get("songs").and_then(Value::as_array).cloned().unwrap_or_default();
+        Ok(songs.iter().filter_map(song_to_item).collect())
     }
 
     /// Resolve a playable URL through the official outer redirect. Works anonymously for

@@ -39,12 +39,20 @@ impl Quality {
 #[serde(rename_all = "camelCase")]
 pub struct Account { pub uid: i64, pub nickname: String, pub avatar_url: String, pub vip_type: i32 }
 
+/// A chart's leading track preview supplied by the official toplist endpoint.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ChartPreview { pub name: String, pub artist: String }
+
 /// A NetEase playlist / chart card.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlaylistInfo {
     pub id: i64, pub name: String, pub cover_url: String, pub description: String, #[serde(default)] pub special_type: i64,
     pub track_count: u32, pub play_count: u64, pub creator: String, pub update_frequency: String,
+    /// `specialType=0` describes ordinary lists, including ones owned by the account. Ownership must be derived from creator/subscriber, not that type alone.
+    #[serde(default)] pub owner_id: i64, #[serde(default)] pub subscribed: Option<bool>,
+    /// Up to three leading tracks when the official chart payload includes them; empty for charts without preview data.
+    #[serde(default)] pub top_tracks: Vec<ChartPreview>,
 }
 impl PlaylistInfo {
     pub fn to_media_item(&self) -> MediaItem {
@@ -78,12 +86,19 @@ pub struct QrStatus { pub code: i32, pub message: String, pub logged_in: bool, p
 pub struct NeteaseClient {
     inner: Arc<Mutex<NeteaseInner>>,
 }
-struct NeteaseInner { client: ApiClient, cookie: Option<String>, cookie_path: Option<String>, http: reqwest::Client }
+struct NeteaseInner { client: ApiClient, cookie: Option<String>, cookie_path: Option<String>, http: reqwest::Client, staging_dir: Option<std::path::PathBuf> }
 
 impl NeteaseClient {
     pub fn new(cookie: Option<String>) -> Self {
-        Self { inner: Arc::new(Mutex::new(NeteaseInner { client: create_client(cookie.clone()), cookie, cookie_path: None, http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().expect("http client") })) }
+        Self { inner: Arc::new(Mutex::new(NeteaseInner { client: create_client(cookie.clone()), cookie, cookie_path: None, http: reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().expect("http client"), staging_dir: None })) }
     }
+    /// Route newly downloaded bytes to an isolated staging directory owned by the caller. This does
+    /// not affect playback URLs, lyrics, login, or any existing downloaded file.
+    pub fn with_download_staging(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.inner.lock().unwrap().staging_dir = Some(dir.into());
+        self
+    }
+    pub fn download_staging(&self) -> Option<std::path::PathBuf> { self.inner.lock().unwrap().staging_dir.clone() }
     /// Create a client that persists refreshed cookies to a file (one "k=v; ..." string).
     pub fn with_cookie_store(cookie: Option<String>, path: impl Into<String>) -> Self {
         let c = Self::new(cookie);
@@ -330,7 +345,13 @@ impl NeteaseClient {
         let q = Query::new().param("timestamp", &now_ms().to_string());
         let list = match self.client().toplist(&q).await { Ok(resp) => resp.body.get("list").and_then(Value::as_array).cloned().unwrap_or_default(), Err(_) => vec![] };
         if list.is_empty() { return self.toplist_plain().await; }
-        Ok(list.iter().map(playlist_to_info).collect())
+        let mut charts: Vec<PlaylistInfo> = list.iter().map(playlist_to_info).collect();
+        // The SDK toplist omits top-track previews. Enrich from the plain official detail as a best-effort step;
+        // a failure here must never remove the charts the SDK already returned.
+        if charts.iter().any(|c| c.top_tracks.is_empty()) {
+            if let Ok(rich) = self.toplist_plain().await { merge_chart_metadata(&mut charts, rich); }
+        }
+        Ok(charts)
     }
     /// Recommended playlists for the current (or anonymous) session.
     pub async fn recommended_playlists(&self) -> Result<Vec<PlaylistInfo>> {
@@ -356,10 +377,17 @@ impl NeteaseClient {
     pub async fn song_url(&self, id: i64, quality: Quality) -> Result<ResolvedAudio> {
         // Plain official endpoints first: eapi/weapi are frequently risk-controlled for anonymous callers.
         let item = match self.song_detail_plain(&[id]).await { Ok(v) if !v.is_empty() => v.into_iter().next().unwrap(), _ => self.song_detail(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))? };
-        if let Ok(a) = self.song_url_plain(id, &item, quality).await { return Ok(a); }
         let data_v1 = serde_json::json!({"ids": format!("[{id}]"), "level": quality.as_str(), "encodeType": "flac"});
-        // 1) SDK eapi v1
         let q = Query::new().param("id", &id.to_string()).param("level", quality.as_str());
+        // The outer redirect only ever serves a 128 kbps MP3, whatever level was requested. For a signed-in
+        // listener who asked for a higher tier, try the encrypted v1 endpoints first so their preference is
+        // honoured; only accept a full, unrestricted stream and otherwise fall back to the outer URL below.
+        if prefers_entitled_url(self.cookie().as_deref(), quality) {
+            if let Ok(resp) = self.client().song_url_v1(&q).await { if let Some(a) = parse_url_response(&resp.body, item.clone(), quality) { if is_full_stream(&a) { return Ok(a); } } }
+            if let Ok(body) = self.fallback("/song/enhance/player/url/v1", data_v1.clone(), false).await { if let Some(a) = parse_url_response(&body, item.clone(), quality) { if is_full_stream(&a) { return Ok(a); } } }
+        }
+        if let Ok(a) = self.song_url_plain(id, &item, quality).await { return Ok(a); }
+        // 1) SDK eapi v1
         if let Ok(resp) = self.client().song_url_v1(&q).await { if let Some(a) = parse_url_response(&resp.body, item.clone(), quality) { return Ok(a); } }
         // 2) kaoyan-derived weapi v1 (eapi may be risk-controlled)
         if let Ok(body) = self.fallback("/song/enhance/player/url/v1", data_v1, false).await { if let Some(a) = parse_url_response(&body, item.clone(), quality) { return Ok(a); } }
@@ -376,7 +404,21 @@ impl NeteaseClient {
     /// Fetch and parse LRC + translation + romanisation + YRC word timings.
     pub async fn lyric(&self, id: i64) -> Result<Lyrics> {
         let q = Query::new().param("id", &id.to_string()).param("timestamp", &now_ms().to_string());
-        if let Ok(resp) = self.client().lyric(&q).await { let parsed = parse_lyric_body(&resp.body); if parsed.synced || !parsed.lines.is_empty() { return Ok(parsed); } }
+        // The new SDK endpoint returns the word-timed YRC track. The older /api/song/lyric
+        // endpoint mostly returns line-level LRC only; ask for the richer response first and
+        // keep whichever response actually contains word timings or the best line-level data.
+        let mut best: Option<Lyrics> = None;
+        if let Ok(resp) = self.client().lyric_new(&q).await {
+            let parsed = parse_lyric_body(&resp.body);
+            if parsed.lines.iter().any(|l| !l.words.is_empty()) { return Ok(parsed); }
+            if parsed.synced || !parsed.lines.is_empty() { best = Some(parsed); }
+        }
+        if let Ok(resp) = self.client().lyric(&q).await {
+            let parsed = parse_lyric_body(&resp.body);
+            if parsed.lines.iter().any(|l| !l.words.is_empty()) { return Ok(parsed); }
+            if best.is_none() && (parsed.synced || !parsed.lines.is_empty()) { best = Some(parsed); }
+        }
+        if let Some(b) = best { return Ok(b); }
         // Plain official fallback (no eapi/weapi needed).
         self.lyric_plain(id).await
     }
@@ -402,16 +444,18 @@ impl NeteaseClient {
     }
     /// Curated hot comments for a song id. Falls back gracefully when the endpoint is unavailable.
     pub async fn hot_comments(&self, song_id: i64) -> Vec<Comment> { self.comments_page(song_id, 20, 0).await.map(|p| p.hot).unwrap_or_default() }
-    /// Paginated comments with hot list + total. Tries the weapi JSON endpoint first, then falls back to the legacy encrypted path.
-    /// Latest comments (sortType=2 semantics, merged hot + newest first).
-    pub async fn comments_sorted(&self, song_id: i64, limit: u32, offset: u32, before_time: Option<i64>) -> Result<CommentPage> {
-        if self.has_session() { return self.comments_sorted_official(song_id, limit, offset, before_time).await; }
-        let page = self.comments_page(song_id, limit, offset).await?;
-        let mut all: Vec<Comment> = Vec::new(); for c in page.hot.iter().chain(page.comments.iter()) { if !all.iter().any(|x| x.id == c.id) { all.push(c.clone()); } } all.sort_by(|a, b| b.time_ms.cmp(&a.time_ms));
-        Ok(CommentPage { hot: vec![], comments: all, total: page.total, more: page.more, more_hot: false, cursor: String::new() })
+    /// Latest comments: ordinary rows from the time-sorted stream, newest first. Server-pinned
+    /// hot comments are returned separately in `hot` (first page only) and are never merged into
+    /// the offset-paginated list, otherwise page 1 appears larger than the server page and the
+    /// next offset skips ordinary comments. Both public and authenticated requests use the plain
+    /// official endpoint, which works with or without a session cookie.
+    pub async fn comments_sorted(&self, song_id: i64, limit: u32, offset: u32) -> Result<CommentPage> {
+        self.comments_sorted_official(song_id, limit, offset).await
     }
+    /// Paginated comments with the pinned hot list plus ordinary rows. Tries the normalized plain
+    /// endpoint first, then falls back to the SDK transport when that endpoint is unavailable.
     pub async fn comments_page(&self, song_id: i64, limit: u32, offset: u32) -> Result<CommentPage> {
-        if self.has_session() { if let Ok(page) = self.comments_new_official(song_id, limit, offset).await { return Ok(page); } }
+        if let Ok(page) = self.comments_new_official(song_id, limit, offset).await { return Ok(page); }
         let mut last_err = String::new();
         for path in ["/v1/resource/comments/R_SO_4_{id}", "/v1/resource/comments/R_SO_4_{id}?offset={offset}&limit={limit}"] {
             let data = serde_json::json!({"rid": song_id.to_string(), "limit": limit, "offset": offset, "beforeTime": 0, "beforeTimeStr": ""});
@@ -476,7 +520,8 @@ impl NeteaseClient {
         for chunk in ids.chunks(200) { if let Ok(mut v) = self.song_detail_plain(chunk).await { out.append(&mut v); } }
         Ok(out)
     }
-    /// Download a song to `dest` through the plain official URL. Returns the final URL used.
+    /// Download a song using `dest` as a stem; the real container extension is chosen from the bytes.
+    /// Returns the final URL used. Kept on the old path only for the plain fallback below.
     pub async fn download_song(&self, id: i64, quality: Quality, dest: &std::path::Path) -> Result<String> {
         return self.download_song_official(id, quality, dest).await;
         #[allow(unreachable_code)] let item = self.song_detail_plain(&[id]).await?.into_iter().next().ok_or_else(|| WPlayerError::Unavailable(format!("song {id} not found")))?;
@@ -486,8 +531,9 @@ impl NeteaseClient {
         if !resp.status().is_success() { return Err(WPlayerError::Network(format!("下载失败 HTTP {}", resp.status()))); }
         let bytes = resp.bytes().await.map_err(net_err)?;
         if bytes.len() < 4096 { return Err(WPlayerError::Unavailable("下载内容为空或不可用".into())); }
-        if let Some(parent) = dest.parent() { let _ = std::fs::create_dir_all(parent); }
-        std::fs::write(dest, &bytes).map_err(|e| WPlayerError::Io(e))?;
+        let final_path = crate::official::with_audio_extension(dest, crate::official::audio_extension_from_bytes(&bytes));
+        if let Some(parent) = final_path.parent() { let _ = std::fs::create_dir_all(parent); }
+        std::fs::write(&final_path, &bytes).map_err(|e| WPlayerError::Io(e))?;
         Ok(resolved.url)
     }
     /// Songs stored in the user's NetEase cloud drive.
@@ -520,8 +566,12 @@ fn comment_from_value(c: &Value) -> Comment {
         time_ms: c.get("time").and_then(Value::as_i64).unwrap_or(0),
         replied_user: c.pointer("/beReplied/0/user/nickname").and_then(Value::as_str).map(str::to_string),
         liked: c.get("liked").and_then(Value::as_bool).unwrap_or(false),
-        replied_count: c.get("repliedCount").and_then(Value::as_u64).unwrap_or(0) as u32,
-        location: c.pointer("/user/location").and_then(Value::as_str).unwrap_or("").to_string(),
+        // Different NetEase endpoints name the total differently; absent values stay zero.
+        replied_count: c.get("repliedCount").or_else(|| c.get("replyCount")).and_then(Value::as_u64).unwrap_or(0) as u32,
+        location: c.pointer("/ipLocation/location").and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| c.pointer("/user/location").and_then(Value::as_str))
+            .unwrap_or("").to_string(),
         be_replied: c.pointer("/beReplied/0/content").and_then(Value::as_str).map(str::to_string),
     }
 }
@@ -577,10 +627,40 @@ fn playlist_to_info(v: &Value) -> PlaylistInfo {
     PlaylistInfo { id: v.get("id").and_then(Value::as_i64).unwrap_or(0), name: v.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
         cover_url: cover.and_then(upgrade_cover).unwrap_or_default(), description: v.get("description").and_then(Value::as_str).unwrap_or("").to_string(),
         track_count, play_count, creator, special_type: v.get("specialType").and_then(Value::as_i64).unwrap_or(0),
-        update_frequency: v.get("updateFrequency").and_then(Value::as_str).unwrap_or("").to_string() }
+        update_frequency: v.get("updateFrequency").and_then(Value::as_str).unwrap_or("").to_string(),
+        owner_id: v.get("userId").and_then(Value::as_i64).or_else(|| v.pointer("/creator/userId").and_then(Value::as_i64)).unwrap_or(0),
+        subscribed: v.get("subscribed").and_then(Value::as_bool),
+        top_tracks: v.get("tracks").and_then(Value::as_array).map(|rows| rows.iter().take(3).filter_map(|t| {
+            let name = t.get("first").and_then(Value::as_str)?.trim();
+            if name.is_empty() { return None; }
+            let artist = t.get("second").and_then(Value::as_str).unwrap_or("").trim();
+            Some(ChartPreview { name: name.to_string(), artist: artist.to_string() })
+        }).collect()).unwrap_or_default() }
+}
+
+/// Fill missing chart previews/metadata from the plain toplist without overwriting SDK fields.
+fn merge_chart_metadata(charts: &mut [PlaylistInfo], rich: Vec<PlaylistInfo>) {
+    let mut by_id: std::collections::HashMap<i64, PlaylistInfo> = rich.into_iter().map(|c| (c.id, c)).collect();
+    for chart in charts.iter_mut() {
+        let Some(extra) = by_id.remove(&chart.id) else { continue };
+        if chart.top_tracks.is_empty() { chart.top_tracks = extra.top_tracks; }
+        if chart.update_frequency.is_empty() { chart.update_frequency = extra.update_frequency; }
+        if chart.description.is_empty() { chart.description = extra.description; }
+    }
 }
 
 
+
+/// Signed-in listeners asking for more than the outer 128 kbps MP3 should try the entitled v1 endpoints first.
+fn prefers_entitled_url(cookie: Option<&str>, quality: Quality) -> bool {
+    let signed_in = cookie.map(str::trim).map(|c| !c.is_empty()).unwrap_or(false);
+    signed_in && quality != Quality::Standard
+}
+
+/// Only a complete, unrestricted stream may pre-empt the always-available outer fallback.
+fn is_full_stream(a: &ResolvedAudio) -> bool {
+    !a.restricted && !a.trial && !a.url.trim().is_empty()
+}
 
 fn parse_url_response(body: &Value, item: MediaItem, quality: Quality) -> Option<ResolvedAudio> {
     let d = body.get("data").and_then(Value::as_array)?.first()?;
@@ -673,6 +753,22 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn entitled_quality_is_preferred_only_for_signed_in_higher_tiers() {
+        assert!(!prefers_entitled_url(None, Quality::Exhigh));
+        assert!(!prefers_entitled_url(Some("   "), Quality::Lossless));
+        assert!(!prefers_entitled_url(Some("session=dummy"), Quality::Standard));
+        assert!(prefers_entitled_url(Some("session=dummy"), Quality::Higher));
+        assert!(prefers_entitled_url(Some("session=dummy"), Quality::Exhigh));
+        assert!(prefers_entitled_url(Some("session=dummy"), Quality::Lossless));
+        assert!(prefers_entitled_url(Some("session=dummy"), Quality::Hires));
+        let base = ResolvedAudio { item: song_to_item(&json!({"id":1,"name":"t"})).unwrap(), url: "https://cdn/song.mp3".into(), headers: vec![], quality: "320kbps".into(), trial: false, restricted: false, reason: None };
+        assert!(is_full_stream(&base));
+        assert!(!is_full_stream(&ResolvedAudio { trial: true, ..base.clone() }));
+        assert!(!is_full_stream(&ResolvedAudio { restricted: true, ..base.clone() }));
+        assert!(!is_full_stream(&ResolvedAudio { url: " ".into(), ..base }));
+    }
+
+    #[test]
     fn parses_yrc_with_translation_and_romanization() {
         let body = json!({
             "lrc": {"lyric": "[00:01.00]Hello world\n[00:05.00]Second line"},
@@ -704,6 +800,70 @@ mod tests {
         let lyr = parse_lyric_body(&json!({"lrc": {"lyric": "[00:02.00]line"}}));
         assert_eq!(lyr.lines[0].start_ms, 2000);
         assert!(lyr.lines[0].words.is_empty());
+    }
+
+    #[test]
+    fn chart_previews_keep_only_supplied_tracks_and_merge_without_overwriting_sdk_fields() {
+        let rich = playlist_to_info(&json!({"id":19723756,"name":"飙升榜","updateFrequency":"刚刚更新","description":"每日更新","tracks":[{"first":"落单恋人","second":"冰城之子Moyu"},{"first":"葡萄成熟时","second":"陈奕迅"},{"first":"现在 你才不幸福","second":"张方钊/KenRobb"},{"first":"第四首","second":"不应出现"}]}));
+        assert_eq!(rich.top_tracks.len(), 3);
+        assert_eq!(rich.top_tracks[0], ChartPreview { name: "落单恋人".into(), artist: "冰城之子Moyu".into() });
+        assert_eq!(rich.top_tracks[2].name, "现在 你才不幸福");
+        // Missing or malformed rows are skipped, never invented; charts with no previews stay valid.
+        let empty = playlist_to_info(&json!({"id":3778678,"name":"热歌榜","tracks":[]}));
+        assert!(empty.top_tracks.is_empty());
+        let malformed = playlist_to_info(&json!({"id":100,"name":"其他榜","tracks":[{"first":"","second":"空"},{"second":"无标题"},{"first":"有效","second":"歌手"}]}));
+        assert_eq!(malformed.top_tracks, vec![ChartPreview { name: "有效".into(), artist: "歌手".into() }]);
+        let mut charts = vec![
+            PlaylistInfo { id: 19723756, name: "飙升榜".into(), cover_url: "sdk-cover".into(), description: String::new(), special_type: 0, track_count: 100, play_count: 0, creator: "sdk".into(), update_frequency: String::new(), owner_id: 0, subscribed: None, top_tracks: vec![] },
+            PlaylistInfo { id: 99, name: "无预览榜".into(), cover_url: String::new(), description: "原描述".into(), special_type: 0, track_count: 10, play_count: 0, creator: String::new(), update_frequency: "原有更新".into(), owner_id: 0, subscribed: None, top_tracks: vec![ChartPreview { name: "原有预览".into(), artist: "原歌手".into() }] },
+        ];
+        merge_chart_metadata(&mut charts, vec![rich, empty, malformed, playlist_to_info(&json!({"id":99,"name":"覆盖尝试","description":"新描述","updateFrequency":"新更新","tracks":[{"first":"不应替换已有预览"}]}))]);
+        assert_eq!(charts[0].top_tracks.len(), 3); assert_eq!(charts[0].update_frequency, "刚刚更新"); assert_eq!(charts[0].description, "每日更新");
+        assert_eq!(charts[0].cover_url, "sdk-cover"); assert_eq!(charts[0].creator, "sdk");
+        assert_eq!(charts[1].top_tracks, vec![ChartPreview { name: "原有预览".into(), artist: "原歌手".into() }]); assert_eq!(charts[1].description, "原描述"); assert_eq!(charts[1].update_frequency, "原有更新");
+    }
+
+    #[test]
+    fn playlist_info_preserves_real_ownership_not_just_special_type() {
+        let owned = playlist_to_info(&json!({"id":41,"name":"自己整理","specialType":0,"trackCount":12,"creator":{"nickname":"me","userId":7},"userId":7,"coverImgUrl":"https://p1.music.126.net/a.jpg"}));
+        assert_eq!(owned.owner_id, 7);
+        assert_eq!(owned.special_type, 0);
+        assert_eq!(owned.subscribed, None);
+        let collected = playlist_to_info(&json!({"id":42,"name":"收藏","specialType":0,"subscribed":true,"creator":{"nickname":"other","userId":77},"userId":77}));
+        assert_eq!(collected.owner_id, 77);
+        assert_eq!(collected.subscribed, Some(true));
+        let liked = playlist_to_info(&json!({"id":43,"name":"喜欢的音乐","specialType":5,"creator":{"userId":7}}));
+        assert_eq!(liked.special_type, 5);
+        assert_eq!(liked.owner_id, 7);
+    }
+
+    #[test]
+    fn comment_pages_keep_pinned_hot_rows_separate_and_normalize_optional_fields() {
+        let body = json!({
+            "code": 200, "total": 312727u64, "more": true, "moreHot": false,
+            "hotComments": [{"commentId": 5476096664u64, "content": "pinned", "time": 1638897393811u64, "likedCount": 444332, "ipLocation": {"location": ""}}],
+            "comments": [{"commentId": 9727299946u64, "content": "reply", "time": 1797951494709u64, "likedCount": 0, "ipLocation": {"location": "新疆"}, "replyCount": 4, "beReplied": [{"content": "earlier", "user": {"nickname": "景城无烟"}}], "user": {"nickname": "始旷", "location": "旧字段"}}]
+        });
+        let page = parse_comment_page(&body);
+        assert_eq!(page.hot.len(), 1);
+        assert_eq!(page.comments.len(), 1);
+        assert_eq!(page.hot[0].id, "5476096664");
+        assert_eq!(page.comments[0].id, "9727299946");
+        assert!(page.hot.iter().all(|h| h.id != page.comments[0].id));
+        let c = &page.comments[0];
+        assert_eq!((c.location.as_str(), c.replied_count), ("新疆", 4));
+        assert_eq!(c.replied_user.as_deref(), Some("景城无烟"));
+        assert_eq!(c.be_replied.as_deref(), Some("earlier"));
+        assert_eq!(page.total, 312727);
+        assert!(page.more && !page.more_hot);
+        // Follow-up pages omit pinned hot comments and may be empty at the end.
+        let tail = parse_comment_page(&json!({"code": 200, "comments": [], "total": 312727u64, "more": false}));
+        assert!(tail.hot.is_empty() && tail.comments.is_empty() && !tail.more);
+        // Sparse records must not panic or invent location/reply metadata.
+        let sparse = comment_from_value(&json!({"commentId": "fallback-id", "user": {"location": "上海"}}));
+        assert_eq!(sparse.id, "fallback-id");
+        assert_eq!(sparse.location, "上海");
+        assert_eq!((sparse.replied_count, sparse.time_ms), (0, 0));
     }
 }
 

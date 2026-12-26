@@ -5,15 +5,20 @@ import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 import { api, isTauri } from '@/api'
+import { timelineSeekForKey, volumeForKey } from '@/lib/playerBarKeys'
+import { repeatControlState, shuffleControlState } from '@/lib/playbackModes'
 
 const player = usePlayerStore()
 const nav = useNavStore()
 const library = useLibraryStore()
+const timeline = ref<HTMLDivElement | null>(null)
 const slider = ref<HTMLDivElement | null>(null)
 const volSlider = ref<HTMLDivElement | null>(null)
 const dragging = ref(false)
 const dragRatio = ref(0)
 const liked = ref(false)
+const shuffleMode = computed(() => shuffleControlState(player.shuffle))
+const repeatMode = computed(() => repeatControlState(player.repeat))
 
 const current = computed(() => player.current)
 const isNetease = computed(() => current.value?.source === 'netease')
@@ -35,35 +40,62 @@ function ratioFromEvent(e: PointerEvent, el: HTMLElement | null): number {
   const r = el.getBoundingClientRect()
   return Math.max(0, Math.min(1, (e.clientX - r.left) / r.width))
 }
+/** Move keyboard ownership to a slider's focusable wrapper after a real primary pointer press. preventDefault below suppresses the browser's default focus on a slider child, so without this a click/drag leaves focus on body and arrow keys do nothing until the user tabs to the slider. */
+function focusSliderControl(el: HTMLElement | null) {
+  if (!el) return
+  try { el.focus({ preventScroll: true }) } catch { /* focus is optional for pointer interaction */ }
+}
 function onSeekDown(e: PointerEvent) {
+  // Only the primary button/pointer that started this drag may update its preview, commit the seek or cancel it.
   if (e.button !== 0) return
   e.preventDefault()
+  focusSliderControl(timeline.value)
+  const pointerId = e.pointerId
   dragging.value = true
   dragRatio.value = ratioFromEvent(e, slider.value)
-  const move = (ev: PointerEvent) => { dragRatio.value = ratioFromEvent(ev, slider.value) }
-  const finish = (ev: PointerEvent | null) => {
-    if (ev) dragRatio.value = ratioFromEvent(ev, slider.value)
+  const cleanup = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', finish); window.removeEventListener('pointercancel', cancel) }
+  const move = (ev: PointerEvent) => { if (ev.pointerId === pointerId) dragRatio.value = ratioFromEvent(ev, slider.value) }
+  const finish = (ev: PointerEvent) => {
+    if (ev.pointerId !== pointerId) return
+    dragRatio.value = ratioFromEvent(ev, slider.value)
     dragging.value = false
-    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', finish); window.removeEventListener('pointercancel', cancel)
+    cleanup()
     void player.seekRatio(dragRatio.value)
   }
-  const cancel = () => { dragging.value = false; window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', finish); window.removeEventListener('pointercancel', cancel) }
+  const cancel = (ev: PointerEvent) => { if (ev.pointerId !== pointerId) return; dragging.value = false; cleanup() }
   window.addEventListener('pointermove', move); window.addEventListener('pointerup', finish); window.addEventListener('pointercancel', cancel)
 }
-function nudgeSeek(delta: number) { if (!player.current || player.isVideo) return; void player.seek(Math.max(0, Math.min(player.durationMs || 0, player.positionMs + delta))) }
 function onTimelineKey(e: KeyboardEvent) {
   if (player.isVideo || !player.current) return
-  if (e.key === 'ArrowLeft') { e.preventDefault(); nudgeSeek(-5000) }
-  else if (e.key === 'ArrowRight') { e.preventDefault(); nudgeSeek(5000) }
-  else if (e.key === 'Home') { e.preventDefault(); void player.seek(0) }
-  else if (e.key === 'End') { e.preventDefault(); void player.seek(player.durationMs || 0) }
+  const target = timelineSeekForKey(e.key, player.positionMs, player.durationMs || 0, e.shiftKey)
+  if (target === null) return
+  e.preventDefault()
+  void player.seek(target)
+}
+// Volume slider is focusable and keyboard operable: arrows/Page keys adjust by the shared policy; Shift uses fine steps.
+function onVolumeKey(e: KeyboardEvent) {
+  const next = volumeForKey(e.key, player.muted ? 0 : player.volume, e.shiftKey)
+  if (next === null) return
+  e.preventDefault()
+  void player.setVolume(next)
 }
 function onVolDown(e: PointerEvent) {
+  // Only the primary button/touch drives the volume slider; right-click must never change or unmute it.
+  if (e.button !== 0) return
+  e.preventDefault()
+  focusSliderControl(volSlider.value)
+  const pointerId = e.pointerId
   const set = (ev: PointerEvent) => { void player.setVolume(ratioFromEvent(ev, volSlider.value)) }
+  const cleanup = () => {
+    window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up); window.removeEventListener('pointercancel', cancel)
+  }
+  const move = (ev: PointerEvent) => { if (ev.pointerId === pointerId) set(ev) }
+  // A cancelled primary pointer (touch gesture taken over, window/device lost) ends the drag without
+  // a pointerup. Remove every window listener so later hovering or another pointer cannot move volume.
+  const up = (ev: PointerEvent) => { if (ev.pointerId === pointerId) cleanup() }
+  const cancel = (ev: PointerEvent) => { if (ev.pointerId === pointerId) cleanup() }
   set(e)
-  const move = (ev: PointerEvent) => set(ev)
-  const up = () => { window.removeEventListener('pointermove', move); window.removeEventListener('pointerup', up) }
-  window.addEventListener('pointermove', move); window.addEventListener('pointerup', up)
+  window.addEventListener('pointermove', move); window.addEventListener('pointerup', up); window.addEventListener('pointercancel', cancel)
 }
 async function toggleLike() {
   if (!isNetease.value) return
@@ -107,7 +139,7 @@ onMounted(() => { /* state comes from store */ })
 
     <div class="pb-center">
       <div class="controls">
-        <button class="icon-btn sm" :class="{ active: player.shuffle }" title="随机播放" @click="player.toggleShuffle()"><Shuffle :size="16" /></button>
+        <button class="icon-btn sm" :class="{ active: player.shuffle }" :title="shuffleMode.title" :aria-label="shuffleMode.label" :aria-pressed="shuffleMode.pressed" @click="player.toggleShuffle()"><Shuffle :size="16" /></button>
         <button class="icon-btn" title="上一首" @click="player.prev()"><SkipBack :size="19" fill="currentColor" /></button>
         <button class="play-btn" :class="{ loading: player.loading }" :title="player.playing ? '暂停 (空格)' : '播放 (空格)'" @click="player.toggle()">
           <LoaderCircle v-if="player.loading" :size="22" class="spin" />
@@ -115,11 +147,11 @@ onMounted(() => { /* state comes from store */ })
           <Play v-else :size="22" fill="currentColor" style="margin-left:2px" />
         </button>
         <button class="icon-btn" title="下一首" @click="player.next()"><SkipForward :size="19" fill="currentColor" /></button>
-        <button class="icon-btn sm" :class="{ active: player.repeat !== 'off' }" :title="player.repeat === 'off' ? '循环播放' : player.repeat === 'all' ? '列表循环' : '单曲循环'" @click="player.cycleRepeat()">
+        <button class="icon-btn sm" :class="{ active: player.repeat !== 'off' }" :title="repeatMode.title" :aria-label="repeatMode.label" :aria-pressed="repeatMode.pressed" @click="player.cycleRepeat()">
           <Repeat1 v-if="player.repeat === 'one'" :size="16" /><Repeat v-else :size="16" />
         </button>
       </div>
-      <div v-if="!player.isVideo" class="timeline" role="slider" aria-label="播放进度" tabindex="0" :aria-valuemin="0" :aria-valuemax="Math.round(player.durationMs)" :aria-valuenow="Math.round(shownPos)" @keydown="onTimelineKey">
+      <div v-if="!player.isVideo" ref="timeline" class="timeline" role="slider" aria-label="播放进度" tabindex="0" title="播放进度（←/→ 5 秒，Shift 1 秒，PageUp/PageDown 30 秒，Home/End 首尾）" :aria-valuemin="0" :aria-valuemax="Math.round(player.durationMs)" :aria-valuenow="Math.round(shownPos)" :aria-valuetext="fmt(shownPos) + ' / ' + fmt(player.durationMs)" @keydown="onTimelineKey">
         <span class="time mono">{{ fmt(shownPos) }}</span>
         <div ref="slider" class="seek" :class="{ dragging }" @pointerdown="onSeekDown">
           <div class="seek-track">
@@ -140,10 +172,10 @@ onMounted(() => { /* state comes from store */ })
       <button class="icon-btn" title="频谱 / 歌词" :class="{ active: player.stage === 'now' }" @click="toggleStage()"><Mic2 :size="17" /></button>
       <button class="icon-btn" title="播放队列" :class="{ active: nav.queueOpen }" @click="nav.toggleQueue()"><ListMusic :size="17" /></button>
       <div class="vol">
-        <button class="icon-btn" :title="player.muted ? '取消静音 (M)' : '静音 (M)'" @click="player.toggleMute()">
+        <button class="icon-btn" :title="player.muted || player.volume <= 0.001 ? '取消静音 (M)' : '静音 (M)'" @click="player.toggleMute()">
           <VolumeX v-if="player.muted || player.volume <= 0.001" :size="17" /><Volume1 v-else-if="player.volume < 0.45" :size="17" /><Volume2 v-else :size="17" />
         </button>
-        <div ref="volSlider" class="vol-track" @pointerdown="onVolDown">
+        <div ref="volSlider" class="vol-track" role="slider" tabindex="0" aria-label="音量" :aria-valuemin="0" :aria-valuemax="100" :aria-valuenow="Math.round((player.muted ? 0 : player.volume) * 100)" :aria-valuetext="Math.round((player.muted ? 0 : player.volume) * 100) + '%' + (player.muted ? '（已静音）' : '')" title="音量（方向键调节，Shift 精细步进）" @pointerdown="onVolDown" @keydown="onVolumeKey">
           <div class="vol-fill" :style="{ width: ((player.muted ? 0 : player.volume) * 100) + '%' }"></div>
           <div class="vol-thumb" :style="{ left: ((player.muted ? 0 : player.volume) * 100) + '%' }"></div>
         </div>
@@ -207,4 +239,6 @@ onMounted(() => { /* state comes from store */ })
 .playerbar.compact .controls { gap: 2px; }
 @media (max-width: 1280px) { .playerbar { grid-template-columns: minmax(200px, 0.9fr) minmax(320px, 1.4fr) auto; } .expand { display: none; } .fmt-badge { display: none; } }
 @media (max-width: 1080px) { .vol-track { width: 50px; } .playerbar > :deep(.icon-btn[title='频谱 / 歌词']) { display: none; } }
+
+.timeline:focus-visible, .vol-track:focus-visible { outline: 2px solid var(--accent-a); outline-offset: 3px; border-radius: 10px; }
 </style>

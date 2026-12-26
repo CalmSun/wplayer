@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { computed } from 'vue'
-import { Play, Pause, ListPlus, Heart, MoreHorizontal, Music2, MonitorPlay, MessageSquareText, Download, LoaderCircle } from 'lucide-vue-next'
+import { Play, Pause, ListPlus, Heart, Music2, MonitorPlay, MessageSquareText, Download, LoaderCircle, CheckSquare, Square, GripVertical, Trash2, FolderPlus } from 'lucide-vue-next'
+import { openPlaylistPicker } from '@/stores/playlistPicker'
+import { dlKey, dlPick, dlSelectable, dlToggle } from '@/stores/downloadSelection'
+import { singleDownloadOutcome } from '@/lib/downloadFeedback'
 import { ref } from 'vue'
 import type { MediaItem } from '@/api'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
 import { api, isTauri } from '@/api'
 
-const props = defineProps<{ item: MediaItem; index: number; showIndex?: boolean; showAlbum?: boolean; showCover?: boolean }>()
-const emit = defineEmits<{ play: [item: MediaItem]; add: [item: MediaItem]; remove: [] }>()
+// Drag is an explicit prop: declared emits are not exposed in attrs, and reading $attrs.onDragstart
+// left the playlist grip missing in production builds. Only sortable playlists pass this flag.
+const props = defineProps<{ item: MediaItem; index: number; showIndex?: boolean; showAlbum?: boolean; showCover?: boolean; downloadMode?: boolean; sortable?: boolean; editing?: boolean }>()
+const picked = computed(() => dlPick.value.has(dlKey(props.item)))
+const selectable = computed(() => dlSelectable(props.item))
+const emit = defineEmits<{ play: [item: MediaItem]; add: [item: MediaItem]; remove: []; dragstart: [event: PointerEvent] }>()
 const player = usePlayerStore()
 const library = useLibraryStore()
 const active = computed(() => player.current?.id === props.item.id)
@@ -17,7 +24,12 @@ function isLiked(): boolean {
   return props.item.source === 'netease' && ids.includes(Number(props.item.nativeId ?? props.item.id.replace('ne:', '')))
 }
 function fmt(ms: number) { const s = Math.floor((ms || 0) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
-function play() { if (active.value) void player.toggle(); else emit('play', props.item) }
+function play(e?: MouseEvent) {
+  // A double-click on the index is two click events plus a bubbling dblclick. Only its first click should toggle;
+  // otherwise an already playing track is toggled three times and ends paused.
+  if (e?.type === 'click' && e.detail > 1) return
+  if (active.value) void player.toggle(); else emit('play', props.item)
+}
 function openComments(e: Event) { e.stopPropagation(); const it = props.item; if (it.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(it.nativeId ?? it.id.replace('ne:', '')), title: it.title, subtitle: it.subtitle } })); else if (it.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: it.nativeId ?? it.id.replace('bili:', ''), title: it.title, subtitle: it.subtitle } })) }
 const downloading = ref(false)
 async function download(e: Event) {
@@ -28,17 +40,19 @@ async function download(e: Event) {
   if (!id) return
   downloading.value = true
   try {
-    const quality = localStorage.getItem('wplayer.neteaseQuality') || 'exhigh'
-    await api.neDownload(id, quality, it.subtitle + ' - ' + it.title)
-    player.toast('已下载（含歌词）：' + it.title, 'success')
+    const quality = player.neteaseQuality
+    const saved = await api.neDownload(id, quality, it.subtitle + ' - ' + it.title)
+    const copy = singleDownloadOutcome(it.title, saved)
+    player.toast(copy.text, copy.kind)
   } catch (err) { player.toast((err as Error).message || '下载失败', 'error') } finally { downloading.value = false }
 }
 async function like(e: Event) { e.stopPropagation(); if (props.item.source !== 'netease') return; if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可喜欢歌曲', 'info'); return } try { const id = Number(props.item.nativeId ?? props.item.id.replace('ne:', '')); await api.neLike(id, !isLiked()); await library.refreshLikes() } catch (err) { player.toast((err as Error).message, 'error') } }
 </script>
 
 <template>
-  <div class="trow" :class="{ active, playing: active && player.playing }" @dblclick="play">
-    <div class="idx" @click="play">
+  <div class="trow" :class="{ active, playing: active && player.playing, 'sortable': sortable }" @dblclick="play">
+    <span v-if="sortable" class="row-grip" :class="{ disabled: editing }" title="按住拖动调整歌单顺序" @pointerdown.stop="!editing && emit('dragstart', $event)"><GripVertical :size="15" /></span>
+    <div class="idx" @click="play" @dblclick.stop>
       <template v-if="showIndex !== false">
         <span class="num mono">{{ String(index + 1).padStart(2, '0') }}</span>
         <span class="idx-play"><Pause v-if="active && player.playing" :size="14" fill="currentColor" /><Play v-else :size="14" fill="currentColor" /></span>
@@ -61,12 +75,14 @@ async function like(e: Event) { e.stopPropagation(); if (props.item.source !== '
       </div>
     </div>
     <div v-if="showAlbum" class="talbum ellipsis muted">{{ item.album || '—' }}</div>
-    <div class="tactions">
+    <div class="tactions" @dblclick.stop>
+      <button v-if="selectable" class="icon-btn sm pick" :class="{ on: picked, locked: downloadMode }" :title="picked ? '取消选择下载' : '选择用于批量下载'" :aria-pressed="picked" @click.stop="dlToggle(item)"><CheckSquare v-if="picked" :size="15" /><Square v-else :size="15" /></button>
       <button v-if="item.source === 'netease'" class="icon-btn sm" :class="{ liked: isLiked() }" title="喜欢" @click="like"><Heart :size="15"  :fill="isLiked() ? 'currentColor' : 'none'" /></button>
       <button v-if="item.source !== 'local'" class="icon-btn sm" title="查看评论" @click="openComments"><MessageSquareText :size="15" /></button>
       <button v-if="item.source === 'netease'" class="icon-btn sm" title="下载这首歌（同时保存歌词）" :disabled="downloading" @click="download"><LoaderCircle v-if="downloading" :size="15" class="spin" /><Download v-else :size="15" /></button>
       <button class="icon-btn sm" title="加入播放队列" @click.stop="emit('add', item)"><ListPlus :size="16" /></button>
-      <button class="icon-btn sm" title="从歌单移除" v-if="$attrs.onRemove" @click.stop="emit('remove')"><MoreHorizontal :size="16" /></button>
+      <button class="icon-btn sm" title="加入歌单" @click.stop="openPlaylistPicker(item)"><FolderPlus :size="15" /></button>
+      <button v-if="sortable" class="icon-btn sm" title="从歌单移除" :disabled="editing" @click.stop="emit('remove')"><Trash2 :size="15" /></button>
     </div>
     <div class="tdur mono muted">{{ fmt(item.durationMs) }}</div>
   </div>
@@ -101,5 +117,12 @@ async function like(e: Event) { e.stopPropagation(); if (props.item.source !== '
 .eq i { width: 2.5px; border-radius: 2px; background: var(--accent-a); animation: eq 0.9s ease-in-out infinite; }
 .eq i:nth-child(1) { height: 6px; } .eq i:nth-child(2) { height: 11px; animation-delay: -0.3s; } .eq i:nth-child(3) { height: 8px; animation-delay: -0.6s; }
 @keyframes eq { 0%, 100% { transform: scaleY(0.4); } 50% { transform: scaleY(1); } }
+.row-grip { display: inline-flex; align-items: center; justify-content: center; width: 20px; height: 32px; margin-left: -6px; flex-shrink: 0; color: var(--text-low); cursor: grab; touch-action: none; user-select: none; border-radius: 6px; }
+.row-grip:hover { color: var(--accent-a); background: var(--glass-2); }
+.row-grip.disabled { opacity: 0.4; cursor: default; pointer-events: none; }
+.trow.sortable { cursor: default; }
 @media (max-width: 1220px) { .talbum { display: none; } }
+.icon-btn.pick { opacity: 1; color: var(--text-faint); }
+.icon-btn.pick.on, .icon-btn.pick:hover { color: var(--accent-a); }
+.trow:hover .tactions:has(.icon-btn.pick.on), .trow:hover .tactions:has(.icon-btn.pick.locked) { opacity: 1; }
 </style>

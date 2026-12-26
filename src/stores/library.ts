@@ -1,5 +1,11 @@
 import { defineStore } from 'pinia'
-import { api, isTauri, pickFolders, type Track, type VideoItem, type AlbumSummary, type ArtistSummary, type Playlist, type MediaItem } from '@/api'
+import { api, isTauri, pickFolders, type Track, type VideoItem, type AlbumSummary, type ArtistSummary, type Playlist, type MediaItem, type ListeningEntry } from '@/api'
+import { RequestEpoch } from '@/lib/requestEpoch'
+
+// Module-scoped request epochs survive Pinia store resets; only the latest account/like/nav request may write.
+const accountEpoch = new RequestEpoch()
+const likesEpoch = new RequestEpoch()
+const biliNavEpoch = new RequestEpoch()
 
 export const useLibraryStore = defineStore('library', {
   state: () => ({
@@ -14,6 +20,11 @@ export const useLibraryStore = defineStore('library', {
     neteaseAccount: null as null | { uid: number; nickname: string; avatarUrl: string; vipType: number },
     biliNav: null as null | { loggedIn: boolean; uname: string; mid: number; face: string; level: number },
     likedIds: [] as number[],
+    listeningHistory: [] as ListeningEntry[],
+    historyLoading: false,
+    historyError: '',
+    historyLoaded: false,
+    historySeq: 0,
   }),
   getters: {
     hasLocal(state): boolean { return state.tracks.length > 0 || state.videos.length > 0 },
@@ -57,10 +68,57 @@ export const useLibraryStore = defineStore('library', {
       try { const rep = await api.scanConfigured(); await this.refresh(); return rep } finally { this.scanning = false }
     },
     async refreshNeteaseAccount() {
-      try { this.neteaseAccount = await api.neAccount(); if (this.neteaseAccount) await this.refreshLikes(); else this.likedIds = [] } catch { this.neteaseAccount = null; this.likedIds = [] }
+      const token = accountEpoch.next()
+      likesEpoch.bump()
+      try {
+        const acc = await api.neAccount()
+        if (!accountEpoch.isCurrent(token)) return
+        this.neteaseAccount = acc
+        if (acc) { await this.refreshLikes() } else { this.likedIds = [] }
+      } catch {
+        if (accountEpoch.isCurrent(token)) { this.neteaseAccount = null; this.likedIds = [] }
+      }
     },
-    async refreshLikes() { if (!this.neteaseAccount) return; try { this.likedIds = await api.neLikelist(this.neteaseAccount.uid) } catch { /* ignore */ } },
-    async refreshBiliNav() { try { this.biliNav = await api.biliNav() } catch { this.biliNav = null } },
+    async refreshLikes() {
+      const acc = this.neteaseAccount
+      if (!acc) return
+      const token = likesEpoch.next()
+      try {
+        const ids = await api.neLikelist(acc.uid)
+        // Ignore late responses for a previous account or after a newer refresh/logout.
+        if (likesEpoch.isCurrent(token) && this.neteaseAccount?.uid === acc.uid) this.likedIds = ids
+      } catch { /* ignore */ }
+    },
+    // Playlist edits only need the small local playlist table. Refreshing every track/album/artist
+    // here made a single add/rename take seconds on a large library and kept the picker in a spinner.
+    async refreshPlaylists() { if (!isTauri()) return; try { this.playlists = await api.playlists() } catch { /* ignore */ } },
+    async refreshHistory() {
+      if (!isTauri()) return
+      const seq = ++this.historySeq
+      this.historyLoading = true; this.historyError = ''
+      try {
+        const rows = await api.listeningHistory(500)
+        if (seq === this.historySeq) { this.listeningHistory = rows; this.historyLoaded = true }
+      } catch (e) { if (seq === this.historySeq) this.historyError = (e as Error).message || '读取播放记录失败' }
+      finally { if (seq === this.historySeq) this.historyLoading = false }
+    },
+    async clearHistory() {
+      if (!isTauri()) return
+      this.historySeq += 1
+      try { await api.listeningClear(); this.listeningHistory = []; this.historyLoaded = true; this.historyError = ''; this.historyLoading = false } catch (e) { this.historyError = (e as Error).message || '清空播放记录失败' }
+    },
+    /** Local counters change in SQLite as qualified plays are journaled. Refresh only counters, never full scan. */
+    async refreshPlayCounts() {
+      if (!isTauri()) return
+      const [t, v] = await Promise.allSettled([api.tracks(), api.videos()])
+      if (t.status === 'fulfilled') this.tracks = t.value
+      if (v.status === 'fulfilled') this.videos = v.value
+      if (this.historyLoaded) void this.refreshHistory()
+    },
+    async refreshBiliNav() {
+      const token = biliNavEpoch.next()
+      try { const nav = await api.biliNav(); if (biliNavEpoch.isCurrent(token)) this.biliNav = nav } catch { if (biliNavEpoch.isCurrent(token)) this.biliNav = null }
+    },
     trackToItem(t: Track): MediaItem {
       return { id: t.id, source: 'local', kind: 'audio', title: t.title, subtitle: t.artist, artists: [{ name: t.artist }], album: t.album || null, coverUrl: t.cover ?? null, durationMs: t.durationMs, badges: [t.format, ...(t.bitDepth >= 24 ? ['Hi-Res'] : [])].filter(Boolean), nativeId: t.id, localPath: t.filePath, webUrl: null }
     },

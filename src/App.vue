@@ -13,9 +13,12 @@ import NowPlaying from '@/views/NowPlaying.vue'
 import VideoStage from '@/views/VideoStage.vue'
 import CommandPalette from '@/components/CommandPalette.vue'
 import QueuePanel from '@/components/QueuePanel.vue'
+import PlaylistPicker from '@/components/PlaylistPicker.vue'
 import LoginModal from '@/components/LoginModal.vue'
 import EqualizerPanel from '@/components/EqualizerPanel.vue'
 import CommentsDrawer from '@/components/CommentsDrawer.vue'
+import { isEditableKeyTarget } from '@/lib/modalKeys'
+import { isUnmodifiedShortcut } from '@/lib/keyboardShortcuts'
 
 const player = usePlayerStore()
 const library = useLibraryStore()
@@ -31,21 +34,27 @@ watch(() => nav.tick, () => { if (player.stage !== 'pages') player.backToPages()
 watch(() => route.fullPath, () => { if (player.stage !== 'pages' && !player.isVideo) player.backToPages() })
 
 function onKey(e: KeyboardEvent) {
-  const tag = (e.target as HTMLElement)?.tagName
-  const typing = tag === 'INPUT' || tag === 'TEXTAREA' || (e.target as HTMLElement)?.isContentEditable
+  // A focused control (slider, menu row, dialog) that already handled this key must not also trigger a global shortcut.
+  if (e.defaultPrevented) return
+  if (e.isComposing) return
+  // Treat SELECT like text inputs too: pressing m/space/arrows while a dropdown is focused must operate the dropdown, not mute or toggle playback.
+  const typing = isEditableKeyTarget(e.target, e.key)
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); nav.paletteOpen = true; nav.bumpOverlay(); return }
   if (typing) { if (e.key === 'Escape') (e.target as HTMLElement).blur(); return }
   switch (e.key) {
     case ' ':
-      if ((e.target as HTMLElement)?.closest('button')) return
+      if (!isUnmodifiedShortcut(e) || (e.target as HTMLElement)?.closest('button')) return
       e.preventDefault(); void player.toggle(); break
     case 'ArrowRight': if (e.ctrlKey || e.shiftKey) { e.preventDefault(); void player.seek(player.positionMs + 10000) } else if (e.altKey) { e.preventDefault(); void player.next() } break
     case 'ArrowLeft': if (e.ctrlKey || e.shiftKey) { e.preventDefault(); void player.seek(player.positionMs - 10000) } else if (e.altKey) { e.preventDefault(); void player.prev() } break
     case 'ArrowUp': if (e.altKey) { e.preventDefault(); void player.setVolume(player.volume + 0.05) } break
     case 'ArrowDown': if (e.altKey) { e.preventDefault(); void player.setVolume(player.volume - 0.05) } break
-    case 'm': case 'M': void player.toggleMute(); break
+    case 'm': case 'M':
+      // Ctrl/Cmd/Alt+M belongs to the focused app or OS, not the M mute shortcut.
+      if (isUnmodifiedShortcut(e)) void player.toggleMute()
+      break
     case 'f': case 'F':
-      if (player.current && !player.isVideo) { if (player.stage !== 'now') player.openNowStage(); void nav.toggleFullPlayer() }
+      if (isUnmodifiedShortcut(e) && player.current && !player.isVideo) { if (player.stage !== 'now') player.openNowStage(); void nav.toggleFullPlayer() }
       break
     case 'Escape':
       if (nav.paletteOpen) { nav.paletteOpen = false; nav.bumpOverlay() }
@@ -53,7 +62,7 @@ function onKey(e: KeyboardEvent) {
       else if (comments.value.target) closeComments()
       else if (player.eqOpen) { player.eqOpen = false; nav.bumpOverlay() }
       else if (nav.queueOpen) nav.toggleQueue()
-      else if (player.stage === 'now' || player.stage === 'video') { if (nav.isFullscreen) void nav.toggleFullPlayer(); player.backToPages() }
+      else if (player.stage === 'now' || player.stage === 'video') { if (document.fullscreenElement) void document.exitFullscreen().catch(() => {}); if (nav.isFullscreen) void nav.toggleFullPlayer(); player.backToPages() }
       else if (nav.queueOpen) nav.toggleQueue()
       break
   }
@@ -119,6 +128,7 @@ watchEffect(() => {
 
     <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
     <CommandPalette />
+    <PlaylistPicker />
     <EqualizerPanel />
     <CommentsDrawer v-if="comments.target" :key="comments.provider + ':' + comments.id + ':' + (comments.mode || 'hot')" :provider="comments.provider" :id="comments.id" :aid="comments.aid" :bvid="comments.bvid" :title="comments.title" :subtitle="comments.subtitle" :initial-mode="comments.mode" @close="closeComments" />
     <LoginModal v-if="nav.loginOpen" :initial-provider="nav.loginProvider" @close="nav.closeLogin()" />

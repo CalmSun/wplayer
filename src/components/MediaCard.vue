@@ -1,30 +1,43 @@
 <script setup lang="ts">
-import { ref, watch } from 'vue'
-import { Play, ListPlus, Heart, Music2, MonitorPlay, Clock3, MessageSquareText } from 'lucide-vue-next'
+import { computed, ref, watch } from 'vue'
+import { Play, ListPlus, Heart, Music2, MonitorPlay, Clock3, MessageSquareText, CheckSquare, Square, FolderPlus, RotateCcw } from 'lucide-vue-next'
+import { openPlaylistPicker } from '@/stores/playlistPicker'
+import { dlPick, dlKey, dlToggle, dlSelectable } from '@/stores/downloadSelection'
 import type { MediaItem } from '@/api'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
 import { api, isTauri } from '@/api'
+import { formatVideoResumeTime, videoResumePositionMs } from '@/lib/videoProgress'
+import { isNeteasePlaylistContainer } from '@/lib/mediaContainers'
 
 const props = withDefaults(defineProps<{ item: MediaItem; round?: boolean; rank?: number; showSub?: boolean; compact?: boolean; index?: number }>(), { round: false, showSub: true, compact: false })
 const emit = defineEmits<{ play: [item: MediaItem]; add: [item: MediaItem] }>()
 const player = usePlayerStore()
 const library = useLibraryStore()
 const imgFailed = ref(false)
+/** Saved resume position for video cards (0 when absent or too near the end). */
+const resumeMs = computed(() => props.item.kind === 'video' ? videoResumePositionMs(player.videoProgress[props.item.id], props.item.durationMs || 0) : 0)
+const resumePct = computed(() => { const dur = props.item.durationMs || player.videoProgress[props.item.id]?.durationMs || 0; return resumeMs.value > 0 && dur > 0 ? Math.max(1, Math.min(100, Math.round(resumeMs.value / dur * 100))) : 0 })
+const picked = computed(() => dlSelectable(props.item) && dlPick.value.has(dlKey(props.item)))
+const pick = (e: Event) => { e.stopPropagation(); dlToggle(props.item) }
+function itemPickable(it: MediaItem) { return dlSelectable(it) }
 watch(() => props.item.coverUrl, () => { imgFailed.value = false })
 const isActive = () => player.current?.id === props.item.id
 const isPlaying = () => isActive() && player.playing
+// Recommendations and owned NetEase playlists reuse this card as containers. Only play opens the playlist;
+// song-only actions must never submit the container's id as a track.
+const isPlaylist = computed(() => isNeteasePlaylistContainer(props.item))
 function isLiked(): boolean {
   const ids: number[] = library.likedIds ?? []
   return props.item.source === 'netease' && ids.includes(Number(props.item.nativeId ?? props.item.id.replace('ne:', '')))
 }
 function fmt(ms: number) { const s = Math.floor(ms / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
 function play() { emit('play', props.item) }
-function openComments(e: Event) { e.stopPropagation(); const it = props.item; if (it.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(it.nativeId ?? it.id.replace('ne:', '')), title: it.title, subtitle: it.subtitle } })); else if (it.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: it.nativeId ?? it.id.replace('bili:', ''), title: it.title, subtitle: it.subtitle } })) }
-function add(e: Event) { e.stopPropagation(); emit('add', props.item) }
+function openComments(e: Event) { e.stopPropagation(); const it = props.item; if (isPlaylist.value) return; if (it.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(it.nativeId ?? it.id.replace('ne:', '')), title: it.title, subtitle: it.subtitle } })); else if (it.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: it.nativeId ?? it.id.replace('bili:', ''), title: it.title, subtitle: it.subtitle } })) }
+function add(e: Event) { e.stopPropagation(); if (isPlaylist.value) return; emit('add', props.item) }
 async function like(e: Event) {
   e.stopPropagation()
-  if (!isTauri() || props.item.source !== 'netease') return
+  if (!isTauri() || props.item.source !== 'netease' || isPlaylist.value) return
   if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可喜欢歌曲', 'info'); return }
   try { const id = Number(props.item.nativeId ?? props.item.id.replace('ne:', '')); await api.neLike(id, !isLiked()); await library.refreshLikes(); player.toast(!isLiked() ? '已添加到我喜欢的音乐' : '已取消喜欢', 'success') } catch (err) { player.toast((err as Error).message, 'error') }
 }
@@ -41,15 +54,19 @@ async function like(e: Event) {
       <div class="art-shade"></div>
       <span v-if="rank !== undefined" class="rank mono" :class="{ top: rank <= 3 }">{{ String(rank).padStart(2, '0') }}</span>
       <span v-if="item.source !== 'local'" class="src-tag" :class="item.source">{{ item.source === 'netease' ? '网易云' : 'B站' }}</span>
+      <span v-if="resumeMs > 0" class="resume-badge mono" :title="'上次看到 ' + formatVideoResumeTime(resumeMs) + ' · 点击卡片继续播放'"><RotateCcw :size="10" /> {{ formatVideoResumeTime(resumeMs) }}</span>
+      <span v-if="resumeMs > 0" class="resume-track" aria-hidden="true"><i :style="{ width: resumePct + '%' }"></i></span>
       <span v-if="item.kind === 'video' && item.durationMs" class="dur-badge mono"><Play :size="10" fill="currentColor" /> {{ fmt(item.durationMs) }}</span>
       <button class="play-orb" :class="{ show: isPlaying() }" :title="isPlaying() ? '正在播放' : '播放'" @click.stop="play">
         <span v-if="isPlaying()" class="eq"><i></i><i></i><i></i></span>
         <Play v-else :size="compact ? 16 : 20" fill="currentColor" style="margin-left:2px" />
       </button>
-      <div class="art-actions">
-        <button v-if="item.source === 'netease'" class="mini-orb" :class="{ liked: isLiked() }" title="喜欢" @click="like"><Heart :size="14" :fill="isLiked() ? 'currentColor' : 'none'" /></button>
-        <button v-if="item.source !== 'local'" class="mini-orb" title="查看评论" @click="openComments"><MessageSquareText :size="14" /></button>
-        <button class="mini-orb" title="加入播放队列" @click="add"><ListPlus :size="15" /></button>
+      <div class="art-actions" @dblclick.stop>
+        <button v-if="itemPickable(item)" class="mini-orb" :class="{ on: picked }" :title="picked ? '取消选择下载' : '选择用于批量下载'" :aria-pressed="picked" @click="pick"><CheckSquare v-if="picked" :size="14" /><Square v-else :size="14" /></button>
+        <button v-if="item.source === 'netease' && !isPlaylist" class="mini-orb" :class="{ liked: isLiked() }" title="喜欢" @click="like"><Heart :size="14" :fill="isLiked() ? 'currentColor' : 'none'" /></button>
+        <button v-if="item.source !== 'local' && !isPlaylist" class="mini-orb" title="查看评论" @click="openComments"><MessageSquareText :size="14" /></button>
+        <button v-if="!isPlaylist" class="mini-orb" title="加入播放队列" @click="add"><ListPlus :size="15" /></button>
+        <button v-if="!isPlaylist" class="mini-orb" title="加入歌单" @click.stop="openPlaylistPicker(item)"><FolderPlus :size="14" /></button>
       </div>
     </div>
     <div v-if="!compact" class="meta" @click="play">
@@ -108,4 +125,9 @@ async function like(e: Event) {
 .compact-meta { padding: 10px 2px 0; }
 .compact-title { font-size: 14.5px; font-weight: 650; color: var(--text-hi); }
 .compact-sub { margin-top: 2px; font-size: 12px; color: var(--text-low); }
+.mini-orb.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 48%, transparent); }
+
+.resume-badge { position: absolute; left: 10px; top: 10px; z-index: 2; display: inline-flex; align-items: center; gap: 3px; font-size: 10.5px; padding: 2px 7px; border-radius: 6px; background: rgba(5,8,18,0.7); color: #ffe4c4; border: 1px solid rgba(255,196,128,0.38); backdrop-filter: blur(8px); pointer-events: none; }
+.resume-track { position: absolute; left: 0; right: 0; bottom: 0; height: 3px; z-index: 2; background: rgba(5,8,18,0.5); pointer-events: none; }
+.resume-track i { display: block; height: 100%; background: linear-gradient(90deg, #ffb86b, #ff7e5f); border-radius: 0 2px 2px 0; }
 </style>

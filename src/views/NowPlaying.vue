@@ -2,6 +2,9 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch, nextTick } from 'vue'
 import { ChevronDown, ListMusic, MicVocal, Languages, RotateCcw, Maximize2, Minimize2, AudioLines, PictureInPicture2, MonitorPlay, Heart, Disc3, X, MessageSquareText, MonitorUp } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
+import { lyricTimelineMs, shiftLyricOffset } from '@/lib/lyricOffset'
+import { lyricExtraToggleState, lyricExtrasAvailability } from '@/lib/lyricExtras'
+import { lyricJumpTarget } from '@/lib/lyricJump'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 import { api } from '@/api'
@@ -20,6 +23,9 @@ let motionLast = 0
 const active = computed(() => player.activeLine)
 const lines = computed(() => player.lyrics?.lines ?? [])
 const hasSynced = computed(() => !!player.lyrics?.synced && lines.value.length > 0)
+const extraAvailability = computed(() => lyricExtrasAvailability(lines.value))
+const translationMode = computed(() => lyricExtraToggleState('translation', showTranslation.value, extraAvailability.value.translation))
+const romanMode = computed(() => lyricExtraToggleState('romanization', showRoman.value, extraAvailability.value.romanization))
 const cover = computed(() => player.current?.coverUrl || '')
 const isVideoItem = computed(() => player.isVideo)
 
@@ -33,10 +39,10 @@ watch(active, async (idx) => {
     const top = el.offsetTop - box.clientHeight / 2 + el.clientHeight / 2
     box.scrollTo({ top: Math.max(0, top), behavior: 'smooth' })
   }
-})
+}, { immediate: true }) // The page mounts on open while the song may already be mid-track; center that current line immediately.
 
 function wordFill(w: { startMs: number; endMs: number }): string {
-  const t = player.positionMs + player.lyricOffsetMs
+  const t = lyricTimelineMs(player.positionMs, player.lyricOffsetMs)
   if (t <= w.startMs) return '0%'
   if (t >= w.endMs) return '100%'
   return (((t - w.startMs) / Math.max(1, w.endMs - w.startMs)) * 100).toFixed(1) + '%'
@@ -45,34 +51,53 @@ function lineWords(l: { words: { startMs: number; endMs: number; text: string }[
   // Return words with plain whitespace kept; leading tags like "[ti:...]" already stripped upstream.
   return l.words
 }
+let tiltWake = 0
+function wakeTilt() { window.clearTimeout(tiltWake); motionLast = 0; cancelAnimationFrame(motionRaf); motionRaf = requestAnimationFrame(tickMotion); tiltWake = window.setTimeout(() => { motionLast = 0; cancelAnimationFrame(motionRaf); motionRaf = requestAnimationFrame(tickMotion) }, 170) }
 function onArtMove(e: PointerEvent) {
   const r = (e.currentTarget as HTMLElement).getBoundingClientRect()
   artTiltTarget.value = { x: ((e.clientX - r.left) / r.width - 0.5) * 12, y: ((e.clientY - r.top) / r.height - 0.5) * -12 }
+  if (!player.playing) wakeTilt()
 }
-function resetTilt() { artTiltTarget.value = { x: 0, y: 0 } }
+function resetTilt() { artTiltTarget.value = { x: 0, y: 0 }; if (!player.playing) wakeTilt() }
 // Single requestAnimationFrame loop drives vinyl rotation and tilt inertia so pause/resume never snaps.
 function tickMotion(now: number) {
-  motionRaf = requestAnimationFrame(tickMotion)
   if (!motionLast) motionLast = now
   const dt = Math.min(64, now - motionLast)
   motionLast = now
   if (player.playing && !player.isVideo) discAngle.value = (discAngle.value + dt * (360 / 18000)) % 360
   const t = artTiltTarget.value, c = artTilt.value
   const k = 1 - Math.pow(0.001, (dt / 1000) * 8)
-  if (Math.abs(t.x - c.x) > 0.01 || Math.abs(t.y - c.y) > 0.01) artTilt.value = { x: c.x + (t.x - c.x) * k, y: c.y + (t.y - c.y) * k }
+  const dx = t.x - c.x, dy = t.y - c.y
+  if (Math.abs(dx) > 0.015 || Math.abs(dy) > 0.015) artTilt.value = { x: c.x + dx * k, y: c.y + dy * k }; else if (c.x || c.y) artTilt.value = { x: 0, y: 0 }
+  if (player.playing || Math.abs(dx) > 0.015 || Math.abs(dy) > 0.015) motionRaf = requestAnimationFrame(tickMotion)
+  else motionLast = 0
 }
-function toggleTranslation() { showTranslation.value = !showTranslation.value; localStorage.setItem('wplayer.showTranslation', showTranslation.value ? '1' : '0') }
-function toggleRoman() { showRoman.value = !showRoman.value; localStorage.setItem('wplayer.showRoman', showRoman.value ? '1' : '0') }
-function shiftOffset(ms: number) { player.setLyricOffset(player.lyricOffsetMs + ms) }
+function toggleTranslation() { if (!extraAvailability.value.translation) return; showTranslation.value = !showTranslation.value; localStorage.setItem('wplayer.showTranslation', showTranslation.value ? '1' : '0') }
+function toggleRoman() { if (!extraAvailability.value.romanization) return; showRoman.value = !showRoman.value; localStorage.setItem('wplayer.showRoman', showRoman.value ? '1' : '0') }
+function shiftOffset(ms: number) { player.setLyricOffset(shiftLyricOffset(player.lyricOffsetMs, ms)) }
 async function close() { if (nav.isFullscreen) await nav.toggleFullPlayer(); player.backToPages() }
 async function goFullscreen() { await nav.toggleFullPlayer() }
 function openComments() { const c = player.current; if (!c) return; if (c.source === 'netease') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'netease', id: Number(c.nativeId ?? c.id.replace('ne:', '')), title: c.title, subtitle: c.subtitle } })); else if (c.source === 'bilibili') window.dispatchEvent(new CustomEvent('wplayer:comments', { detail: { target: 'open', provider: 'bilibili', id: 0, aid: 0, bvid: c.nativeId ?? c.id.replace('bili:', ''), title: c.title, subtitle: c.subtitle } })); else player.toast('本地音乐暂无在线评论', 'info') }
-function jumpLyric(i: number) { const l = lines.value[i]; if (l) void player.seek(Math.max(0, l.startMs - player.lyricOffsetMs)) }
+function isLyricOutOfRange(l: { startMs: number }): boolean { return !lyricJumpTarget(l.startMs, player.lyricOffsetMs, player.durationMs).allowed }
+function lyricLineTip(l: { startMs: number }): string { return isLyricOutOfRange(l) ? `当前音频仅可播放至 ${fmt(player.durationMs)}，这句歌词超出当前可播放范围` : '' }
+function jumpLyric(i: number) {
+  const l = lines.value[i]; if (!l) return
+  const jump = lyricJumpTarget(l.startMs, player.lyricOffsetMs, player.durationMs)
+  if (!jump.allowed) {
+    // Shortened previews can return the complete song's lyric timeline. Never submit a seek beyond the engine's
+    // real duration: it clamps to EOF and may auto-advance the queue, losing the track the listener is previewing.
+    player.toast(`当前音频仅可播放至 ${fmt(player.durationMs)}，无法跳到这句歌词`, 'info')
+    return
+  }
+  void player.seek(jump.targetMs)
+}
 function fmt(ms: number) { const s = Math.floor(Math.max(0, ms) / 1000); return Math.floor(s / 60) + ':' + String(s % 60).padStart(2, '0') }
 const likedNow = computed(() => { const c = player.current; if (!c || c.source !== 'netease') return false; return library.likedIds.includes(Number(c.nativeId ?? c.id.replace('ne:', ''))) })
 async function toggleLike() { const c = player.current; if (!c || c.source !== 'netease') return; if (!library.neteaseAccount) { player.toast('登录网易云音乐后即可喜欢歌曲', 'info'); return } try { const id = Number(c.nativeId ?? c.id.replace('ne:', '')); await api.neLike(id, !likedNow.value); await library.refreshLikes() } catch (e) { player.toast((e as Error).message, 'error') } }
 onMounted(() => { motionRaf = requestAnimationFrame(tickMotion) })
-onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
+onBeforeUnmount(() => { window.clearTimeout(tiltWake); cancelAnimationFrame(motionRaf) })
+// Do not schedule idle frames: the vinyl only moves while playing or while the cover tilt is settling.
+watch(() => player.playing, (on) => { if (on) { motionLast = 0; cancelAnimationFrame(motionRaf); motionRaf = requestAnimationFrame(tickMotion) } else cancelAnimationFrame(motionRaf) }, { immediate: true })
 </script>
 
 <template>
@@ -87,8 +112,8 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
         <span class="crumb-src">{{ player.current.source === 'local' ? '本地声场' : player.current.source === 'netease' ? '网易云音乐' : '哔哩哔哩' }}</span>
       </div>
       <div class="np-tools">
-        <button class="pill-btn" :class="{ on: showTranslation }" title="显示翻译" @click="toggleTranslation"><Languages :size="14" /> 翻译</button>
-        <button class="pill-btn" :class="{ on: showRoman }" title="显示罗马音" @click="toggleRoman"><MicVocal :size="14" /> 罗马音</button>
+        <button class="pill-btn" :class="{ on: translationMode.on }" :title="translationMode.title" :aria-label="'歌词翻译' + (translationMode.available ? (translationMode.on ? '，已开启' : '，已关闭') : '，当前歌曲暂无')" :aria-pressed="translationMode.pressed" :disabled="!translationMode.available" @click="toggleTranslation"><Languages :size="14" /> 翻译</button>
+        <button class="pill-btn" :class="{ on: romanMode.on }" :title="romanMode.title" :aria-label="'歌词罗马音' + (romanMode.available ? (romanMode.on ? '，已开启' : '，已关闭') : '，当前歌曲暂无')" :aria-pressed="romanMode.pressed" :disabled="!romanMode.available" @click="toggleRoman"><MicVocal :size="14" /> 罗马音</button>
         <div class="offset-ctl" title="歌词时间偏移（毫秒）">
           <button @click="shiftOffset(-250)">−</button>
           <span class="mono">{{ player.lyricOffsetMs >= 0 ? '+' : '' }}{{ player.lyricOffsetMs }}ms</span>
@@ -150,7 +175,7 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
           <div v-if="player.lyricsLoading" class="lyric-state"><AudioLines :size="22" class="spin" /><span>正在召唤歌词…</span></div>
           <div v-else-if="hasSynced" ref="lyricBox" class="lyric-scroll">
             <div class="lyric-pad"></div>
-            <div v-for="(l, i) in lines" :key="i" class="lyric-line" :class="{ active: i === active, past: i < active, near: Math.abs(i - active) <= 2 }" :style="{ '--dist': Math.min(Math.abs(i - active), 6) }" @click="jumpLyric(i)">
+            <div v-for="(l, i) in lines" :key="i" class="lyric-line" :class="{ active: i === active, past: i < active, near: Math.abs(i - active) <= 2, 'out-of-range': isLyricOutOfRange(l) }" :style="{ '--dist': Math.min(Math.abs(i - active), 6) }" :aria-disabled="isLyricOutOfRange(l) ? 'true' : undefined" :title="lyricLineTip(l) || undefined" @click="jumpLyric(i)">
               <template v-if="l.words.length > 0">
                 <span class="karaoke-line">
                   <template v-for="(w, wi) in lineWords(l)" :key="wi">
@@ -166,6 +191,7 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
           </div>
           <div v-else-if="player.lyrics && player.lyrics.lines.length > 0" ref="lyricBox" class="lyric-scroll plain">
             <div class="lyric-pad"></div>
+            <div class="plain-note">{{ player.lyrics.provider === 'embedded' ? '歌词来自音频内嵌标签 · 未含时间轴，逐行展示' : '歌词未含时间轴，逐行展示' }}</div>
             <div v-for="(l, i) in lines" :key="i" class="lyric-line static">{{ l.text }}</div>
             <div class="lyric-pad"></div>
           </div>
@@ -189,7 +215,7 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
 
 <style scoped>
 .now-playing { position: absolute; inset: 0; display: flex; flex-direction: column; padding: 6px 34px 14px; overflow: hidden; }
-.np-ambient { position: absolute; inset: -10%; z-index: -1; background: radial-gradient(50% 60% at 30% 40%, color-mix(in srgb, var(--accent-a) 22%, transparent), transparent 70%), radial-gradient(50% 60% at 75% 55%, color-mix(in srgb, var(--accent-b) 20%, transparent), transparent 70%); opacity: 0.9; pointer-events: none; }
+.np-ambient { display: none; }
 .np-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0; padding: 6px 0 4px; }
 .np-crumb { display: flex; align-items: center; gap: 8px; font-size: 12px; color: var(--text-low); }
 .eyebrow { letter-spacing: 0.22em; font-size: 10.5px; color: var(--accent-a); font-weight: 600; }
@@ -197,6 +223,7 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
 .np-tools { display: flex; align-items: center; gap: 6px; }
 .pill-btn { display: inline-flex; align-items: center; gap: 5px; height: 30px; padding: 0 12px; border-radius: 99px; font-size: 12px; color: var(--text-low); border: 1px solid transparent; transition: all var(--dur-fast); }
 .pill-btn:hover { background: var(--glass-2); color: var(--text-hi); }
+.pill-btn:disabled, .pill-btn:disabled:hover { opacity: 0.38; cursor: not-allowed; background: transparent; color: var(--text-low); }
 .pill-btn.on { color: var(--accent-a); background: color-mix(in srgb, var(--accent-a) 12%, transparent); border-color: color-mix(in srgb, var(--accent-a) 26%, transparent); }
 .offset-ctl { display: inline-flex; align-items: center; gap: 2px; height: 30px; padding: 0 6px; border-radius: 99px; background: var(--glass-1); border: 1px solid var(--glass-stroke); font-size: 11px; color: var(--text-low); }
 .offset-ctl button { width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; color: var(--text-mid); font-size: 14px; line-height: 1; }
@@ -205,9 +232,10 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
 .np-body { flex: 1; min-height: 0; display: grid; grid-template-columns: minmax(300px, 0.92fr) minmax(320px, 1.08fr); gap: 30px; align-items: center; padding-top: 4px; }
 .np-stage { display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 26px; min-width: 0; }
 .stage-wrap { position: relative; width: min(300px, 30vh); aspect-ratio: 1; will-change: transform; }
-.halo { position: absolute; border-radius: 50%; filter: blur(42px); opacity: 0.65; z-index: 0; pointer-events: none; will-change: transform, opacity; transform: translateZ(0); }
-.halo-a { inset: -12%; background: radial-gradient(circle at 35% 35%, var(--accent-a), transparent 65%); animation: breathe 6s ease-in-out infinite; }
-.halo-b { inset: -4%; background: radial-gradient(circle at 70% 70%, var(--accent-b), transparent 62%); animation: breathe 7.5s ease-in-out infinite reverse; }
+.halo { position: absolute; border-radius: 50%; opacity: 0.72; z-index: 0; pointer-events: none; }
+/* Soft radial falloff instead of a live CSS blur. The halo is painted once, not every frame. */
+.halo-a { inset: -18%; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent-a) 32%, transparent), color-mix(in srgb, var(--accent-a) 9%, transparent) 48%, transparent 100%); }
+.halo-b { inset: -10%; background: radial-gradient(closest-side, color-mix(in srgb, var(--accent-b) 25%, transparent), transparent 100%); }
 .halo-c { background: var(--accent-c); }
 @keyframes breathe { 50% { transform: scale(1.12) rotate(8deg); opacity: 0.85; } }
 .disc { position: absolute; left: 52%; top: 50%; width: 92%; aspect-ratio: 1; border-radius: 50%; transform: translate(-28%, -50%); background: radial-gradient(circle at 50% 50%, #1a1f36 0 18%, #0c0f1d 18.5% 26%, #151a30 26.5% 27%, #0b0e1b 27.5% 40%, #141a2e 40.5% 41%, #0a0d19 41.5% 58%, #12182b 58.5% 59%, #090c17 59.5% 100%); box-shadow: 0 20px 50px -12px rgba(0,0,0,0.7), inset 0 0 0 1px rgba(255,255,255,0.06); z-index: 1; display: grid; place-items: center; }
@@ -233,7 +261,11 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
 .track-badges { display: flex; flex-wrap: wrap; justify-content: center; gap: 6px; margin-top: 12px; }
 .track-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; margin-top: 16px; }
 .np-lyrics { min-width: 0; height: 100%; min-height: 0; display: flex; align-items: center; }
-.lyric-frame { position: relative; width: 100%; height: min(100%, 540px); border-radius: 28px; background: linear-gradient(165deg, rgba(10, 13, 28, 0.72), rgba(8, 10, 22, 0.56)); border: 1px solid var(--glass-stroke); overflow: hidden; box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 24px 60px -30px rgba(0,0,0,0.6); }
+.lyric-frame { position: relative; width: 100%; height: min(100%, 540px); border-radius: 28px; background: linear-gradient(165deg, rgba(10, 13, 28, 0.60), rgba(8, 10, 22, 0.46)); border: 1px solid var(--glass-stroke); overflow: hidden; box-shadow: inset 0 1px 0 rgba(255,255,255,0.06), 0 24px 60px -30px rgba(0,0,0,0.6); }
+:root[data-theme='light'] .lyric-frame { background: linear-gradient(165deg, rgba(255,255,255,0.76), rgba(245,248,255,0.62)); }
+:root[data-theme='light'] .lyric-line { color: rgba(32, 43, 79, 0.48); }
+:root[data-theme='light'] .lyric-line.near { color: rgba(32, 43, 79, 0.68); }
+:root[data-theme='light'] .lyric-line.active { color: #12192d; text-shadow: none; }
 .lyric-frame::before, .lyric-frame::after { content: ''; position: absolute; left: 0; right: 0; height: 74px; z-index: 3; pointer-events: none; }
 .lyric-frame::before { top: 0; background: linear-gradient(to bottom, color-mix(in srgb, var(--ink-950) 70%, transparent), transparent); opacity: 0.55; }
 .lyric-frame::after { bottom: 0; background: linear-gradient(to top, color-mix(in srgb, var(--ink-950) 70%, transparent), transparent); opacity: 0.55; }
@@ -243,16 +275,22 @@ onBeforeUnmount(() => { cancelAnimationFrame(motionRaf) })
 .lyric-pad { height: 42%; }
 .lyric-line { position: relative; padding: 9px 4px; margin: 2px 0; font-size: clamp(17px, 1.9vw, 25px); font-weight: 700; line-height: 1.42; letter-spacing: -0.01em; color: rgba(214, 222, 255, 0.36); transition: color 0.35s var(--ease-out), transform 0.4s var(--ease-out), opacity 0.35s; cursor: pointer; transform-origin: left center; opacity: calc(0.95 - var(--dist) * 0.13); contain: layout style; }
 .lyric-line:hover { color: var(--text-hi); }
+.lyric-line.out-of-range { opacity: 0.58; cursor: default; }
+.lyric-line.out-of-range:hover { color: rgba(214, 222, 255, 0.36); }
+.lyric-line.out-of-range.active { opacity: 0.72; }
 .lyric-line.near { color: rgba(214, 222, 255, 0.52); }
 .lyric-line.active { color: #ffffff; transform: scale(1.045); opacity: 1; text-shadow: 0 1px 10px rgba(0,0,0,0.45); }
 .lyric-line.static { font-size: 17px; font-weight: 550; color: var(--text-mid); cursor: default; transform: none; opacity: 1; padding: 7px 4px; }
+.plain-note { font-size: 11px; color: var(--text-low); margin: 0 4px 12px; padding-bottom: 10px; border-bottom: 1px solid var(--glass-stroke); letter-spacing: 0.02em; }
 .translation { margin-top: 6px; font-size: 0.66em; font-weight: 500; color: var(--text-low); letter-spacing: 0; }
 .lyric-line.active .translation { color: var(--text-mid); }
 .romanization { margin-top: 3px; font-size: 0.56em; font-weight: 500; color: var(--text-faint); letter-spacing: 0.02em; }
 .kw { color: var(--text-mid); }
+/* The active line is revealed word by word; --fill is a 0..100% progress value computed per word. */
+.karaoke-line { display: inline; }
+.lyric-line.active .kw { color: rgba(226, 232, 255, 0.68); background-image: linear-gradient(90deg, #ffffff 0 var(--fill, 0%), rgba(226, 232, 255, 0.68) var(--fill, 0%) 100%); -webkit-background-clip: text; background-clip: text; -webkit-text-fill-color: transparent; }
 .lyric-line.past .kw { color: var(--text-low); }
 .lyric-line:not(.active) .kw { color: inherit; }
-.lyric-line.active { background: linear-gradient(90deg, color-mix(in srgb, var(--accent-a) 0%, transparent), transparent); }
 .lyric-state { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: var(--text-low); padding: 24px; text-align: center; }
 .lyric-state h3 { margin: 6px 0 0; color: var(--text-hi); font-size: 19px; font-weight: 650; }
 .lyric-state p { margin: 0; max-width: 340px; font-size: 13px; line-height: 1.7; }

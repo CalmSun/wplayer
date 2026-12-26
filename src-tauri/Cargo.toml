@@ -1,6 +1,6 @@
 [package]
 name = "wplayer"
-version = "0.1.7"
+version = "0.1.8"
 description = "WPlayer — 极光声场：本地与在线音乐、视频的统一播放器"
 authors = ["WPlayer Contributors"]
 license = "MIT OR Apache-2.0"

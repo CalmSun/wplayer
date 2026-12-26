@@ -1,12 +1,14 @@
 import { defineStore } from 'pinia'
 import { api, isTauri } from '@/api'
+import { loadThemePreference, nextTheme, writeThemePreference } from '@/lib/theme'
 
-export type ViewName = 'home' | 'local' | 'netease' | 'bilibili' | 'playlists' | 'search' | 'settings' | 'playlist-detail'
+export type ViewName = 'home' | 'local' | 'netease' | 'bilibili' | 'bangumi' | 'playlists' | 'search' | 'settings' | 'playlist-detail'
+export type LocalLibraryTab = 'songs' | 'albums' | 'artists' | 'videos' | 'history'
 export const useNavStore = defineStore('nav', {
   state: () => ({
     view: 'home' as ViewName,
     previousView: 'home' as ViewName,
-    theme: (localStorage.getItem('wplayer.theme') as 'dark' | 'light') || 'dark',
+    theme: loadThemePreference(),
     paletteOpen: false,
     queueOpen: false,
     sidebarVisible: true,
@@ -16,6 +18,14 @@ export const useNavStore = defineStore('nav', {
     playlistId: '' as string,
     playlistTitle: '' as string,
     globalSearchSeed: 0,
+    /** Incremented when Home asks to open the local listening journal. Sticky so a not-yet-mounted LocalView can consume it. */
+    localHistorySeed: 0,
+    /** Sticky one-shot request from a Home album tile; LocalView may still be waiting to mount. */
+    localAlbumSeed: 0,
+    pendingLocalAlbum: null as { name: string; artist: string } | null,
+    /** Sticky one-shot request for a specific LocalView tab from Home shortcuts. */
+    localTabSeed: 0,
+    pendingLocalTab: null as LocalLibraryTab | null,
     tick: 0,
     loginOpen: false,
     loginProvider: 'netease' as 'netease' | 'bilibili',
@@ -27,6 +37,15 @@ export const useNavStore = defineStore('nav', {
   }),
   actions: {
     bumpOverlay() { this.overlayTick++ },
+    openLocalHistory() { this.localHistorySeed += 1; this.go('local') },
+    /** Take a pending Home -> local journal request exactly once (safe on first mount and cached visits). */
+    consumeLocalHistoryRequest(): boolean { if (this.localHistorySeed <= 0) return false; this.localHistorySeed = 0; return true },
+    openLocalAlbum(album: { name: string; artist: string }) { this.pendingLocalAlbum = { name: album.name, artist: album.artist }; this.localAlbumSeed += 1; this.go('local') },
+    /** Take the pending Home album filter exactly once. */
+    consumeLocalAlbumRequest(): { name: string; artist: string } | null { const album = this.pendingLocalAlbum; this.pendingLocalAlbum = null; return album },
+    openLocalTab(tab: LocalLibraryTab) { this.pendingLocalTab = tab; this.localTabSeed += 1; this.go('local') },
+    /** Take the pending Home -> Local tab request exactly once. */
+    consumeLocalTabRequest(): LocalLibraryTab | null { const tab = this.pendingLocalTab; this.pendingLocalTab = null; return tab },
     openLogin(provider: 'netease' | 'bilibili') { this.loginProvider = provider; this.loginOpen = true; this.bumpOverlay() },
     closeLogin() { this.loginOpen = false; this.bumpOverlay() },
     go(view: ViewName, opts: { playlistId?: string; title?: string } = {}) {
@@ -43,7 +62,7 @@ export const useNavStore = defineStore('nav', {
       }).catch(() => {})
     },
     back() { this.view = this.previousView === this.view ? 'home' : this.previousView },
-    toggleTheme() { this.theme = this.theme === 'dark' ? 'light' : 'dark'; localStorage.setItem('wplayer.theme', this.theme) },
+    toggleTheme() { this.theme = writeThemePreference(nextTheme(this.theme)) },
     toggleQueue() { this.queueOpen = !this.queueOpen; this.bumpOverlay() },
     toggleSidebar() { this.sidebarVisible = !this.sidebarVisible },
     async toggleFullPlayer() {

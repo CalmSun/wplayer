@@ -1,10 +1,14 @@
 <script setup lang="ts">
-import { computed, nextTick, ref, watch } from 'vue'
-import { Search, X, CornerDownLeft, HardDrive, Cloud, Tv, ListMusic, Settings, Home, ArrowRight, Command } from 'lucide-vue-next'
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue'
+import { Search, X, CornerDownLeft, HardDrive, Cloud, Tv, Clapperboard, ListMusic, Settings, Home, ArrowRight, Command } from 'lucide-vue-next'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
 import { api, isTauri } from '@/api'
+import { LatestSearchGate, remoteSearchNotice } from '@/lib/searchSession'
+import { backdropDismissAllowed, isOpeningRepeatedClick } from '@/lib/pickerBackdrop'
+import { isPlainEnterSubmit } from '@/lib/replySubmit'
+import { modalEscapeAction } from '@/lib/modalKeys'
 
 const nav = useNavStore()
 const library = useLibraryStore()
@@ -17,6 +21,9 @@ const remoteSongs = ref<any[]>([])
 const remoteVideos = ref<any[]>([])
 const searchError = ref('')
 let debounce = 0
+const onlineSearch = new LatestSearchGate()
+// The palette stays mounted while closed, so record each real open and guard only that pointer gesture.
+let openedAt = 0
 
 const q = computed(() => query.value.trim().toLowerCase())
 const localTracks = computed(() => !q.value ? library.tracks.slice(0, 4) : library.tracks.filter((t) => t.title.toLowerCase().includes(q.value) || t.artist.toLowerCase().includes(q.value) || t.album.toLowerCase().includes(q.value)).slice(0, 6))
@@ -27,6 +34,7 @@ const commands = computed(() => {
     { id: 'nav-local', label: '前往 本地曲库', icon: HardDrive, run: () => nav.go('local') },
     { id: 'nav-netease', label: '前往 网易云音乐', icon: Cloud, run: () => nav.go('netease') },
     { id: 'nav-bili', label: '前往 哔哩哔哩', icon: Tv, run: () => nav.go('bilibili') },
+    { id: 'nav-bangumi', label: '前往 番剧时间表', icon: Clapperboard, run: () => nav.go('bangumi') },
     { id: 'nav-playlists', label: '前往 我的歌单', icon: ListMusic, run: () => nav.go('playlists') },
     { id: 'nav-settings', label: '前往 设置', icon: Settings, run: () => nav.go('settings') },
     { id: 'act-theme', label: '切换 极夜 / 晨光 主题', icon: Command, run: () => nav.toggleTheme() },
@@ -51,35 +59,92 @@ const grouped = computed(() => {
   return g
 })
 
-watch(() => nav.paletteOpen, async (open) => { if (open) { query.value = ''; selected.value = 0; remoteSongs.value = []; remoteVideos.value = []; searchError.value = ''; await nextTick(); input.value?.focus() } })
+function resetOnlineSearch() {
+  window.clearTimeout(debounce); debounce = 0
+  onlineSearch.invalidate()
+  searching.value = false; searchError.value = ''
+  remoteSongs.value = []; remoteVideos.value = []
+}
+watch(() => nav.paletteOpen, async (open) => {
+  resetOnlineSearch()
+  if (open) { openedAt = performance.now(); query.value = ''; selected.value = 0; await nextTick(); input.value?.focus() }
+})
 watch(query, () => {
   selected.value = 0
-  window.clearTimeout(debounce)
+  window.clearTimeout(debounce); debounce = 0
+  // Every edit (including clearing the input) supersedes older pending/remote requests immediately.
+  onlineSearch.invalidate()
+  searching.value = false; searchError.value = ''
+  remoteSongs.value = []; remoteVideos.value = []
   const kw = query.value.trim()
-  if (!kw || !isTauri()) { remoteSongs.value = []; remoteVideos.value = []; return }
+  if (!kw || !isTauri()) return
   debounce = window.setTimeout(async () => {
+    const token = onlineSearch.begin(kw)
     searching.value = true; searchError.value = ''
-    const [ne, bi] = await Promise.allSettled([api.neSearch(kw, 6, 0), api.biliSearch(kw, 5, 1)])
-    if (kw !== query.value.trim()) return
-    remoteSongs.value = ne.status === 'fulfilled' ? ne.value : []
-    remoteVideos.value = bi.status === 'fulfilled' ? bi.value : []
-    if (ne.status === 'rejected' && bi.status === 'rejected') searchError.value = '在线搜索暂时不可用，已显示本地结果'
-    searching.value = false
+    try {
+      const [ne, bi] = await Promise.allSettled([api.neSearch(kw, 6, 0), api.biliSearch(kw, 5, 1)])
+      if (!onlineSearch.isCurrent(token)) return
+      remoteSongs.value = ne.status === 'fulfilled' ? ne.value : []
+      remoteVideos.value = bi.status === 'fulfilled' ? bi.value : []
+      searchError.value = remoteSearchNotice(ne.status === 'rejected', bi.status === 'rejected')
+    } catch {
+      if (onlineSearch.isCurrent(token)) searchError.value = remoteSearchNotice(true, true)
+    } finally {
+      // Closing the palette, clearing input or typing a newer word leaves the newer state untouched.
+      if (onlineSearch.isCurrent(token)) searching.value = false
+    }
   }, 320)
 })
+onBeforeUnmount(resetOnlineSearch)
 function move(d: number) { if (!rows.value.length) return; selected.value = (selected.value + d + rows.value.length) % rows.value.length; nextTick(() => document.querySelector('.cmd-row.selected')?.scrollIntoView({ block: 'nearest' })) }
-function choose(row?: Row) { const r = row ?? rows.value[selected.value]; if (r) r.run() }
+function closePalette() { nav.paletteOpen = false; nav.bumpOverlay() }
+function onBackdropDown(e: PointerEvent) {
+  if (backdropDismissAllowed(openedAt, performance.now())) closePalette()
+  else e.preventDefault() // Still part of the opening gesture: keep the auto-focused input from blurring.
+}
+function onOpeningRepeat(e: MouseEvent) { if (isOpeningRepeatedClick(e.detail, openedAt, performance.now())) { e.preventDefault(); e.stopPropagation() } }
+function onEscapeKeydown(e: KeyboardEvent) {
+  // Escape cancels the IME candidate while typing a query; only a finished Escape closes the palette.
+  if (modalEscapeAction(e) !== 'close') return
+  closePalette()
+}
+function onUpKeydown(e: KeyboardEvent) {
+  // Arrow keys while choosing an IME candidate belong to candidate navigation, not to our result list.
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  move(-1)
+}
+function onDownKeydown(e: KeyboardEvent) {
+  // Only a finished ArrowDown may move the highlighted command/search row.
+  if (e.isComposing || e.keyCode === 229) return
+  e.preventDefault()
+  move(1)
+}
+function onEnterKeydown(e: KeyboardEvent) {
+  // Enter that confirms an IME candidate belongs to the text composition, not to opening the highlighted row.
+  if (!isPlainEnterSubmit(e)) return
+  e.preventDefault()
+  choose()
+}
+function choose(row?: Row) {
+  const r = row ?? rows.value[selected.value]
+  if (!r) return
+  r.run()
+  // Media rows close themselves inside run(); navigation and theme commands only perform their action.
+  // Every chosen row must dismiss the palette so it never lingers over the view it just opened.
+  if (nav.paletteOpen) closePalette()
+}
 function searchEverything() { const kw = query.value.trim(); if (!kw) return; nav.searchQuery = kw; nav.globalSearchSeed++; nav.paletteOpen = false; nav.bumpOverlay(); nav.go('search') }
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="cmd">
-      <div v-if="nav.paletteOpen" class="cmd-backdrop" @pointerdown.self="nav.paletteOpen = false; nav.bumpOverlay()">
+      <div v-if="nav.paletteOpen" class="cmd-backdrop" @pointerdown.self="onBackdropDown" @mousedown.capture="onOpeningRepeat" @mouseup.capture="onOpeningRepeat" @click.capture="onOpeningRepeat" @dblclick.capture="onOpeningRepeat">
         <div class="cmd glass-strong">
           <div class="cmd-input">
             <Search :size="19" />
-            <input ref="input" v-model="query" placeholder="搜索本地曲库、网易云音乐、哔哩哔哩，或输入命令…" spellcheck="false" @keydown.esc="nav.paletteOpen = false; nav.bumpOverlay()" @keydown.up.prevent="move(-1)" @keydown.down.prevent="move(1)" @keydown.enter.prevent="choose()" />
+            <input ref="input" v-model="query" placeholder="搜索本地曲库、网易云音乐、哔哩哔哩，或输入命令…" spellcheck="false" @keydown.esc="onEscapeKeydown" @keydown.up="onUpKeydown" @keydown.down="onDownKeydown" @keydown.enter="onEnterKeydown" />
             <span v-if="searching" class="mono searching">搜索中…</span>
             <button v-else class="icon-btn" @click="nav.paletteOpen = false; nav.bumpOverlay()"><X :size="17" /></button>
           </div>

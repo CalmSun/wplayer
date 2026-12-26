@@ -1,11 +1,12 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { Play, Shuffle, FolderPlus, Sparkles, Clock3, HardDrive, Cloud, Tv, ChevronRight, Music2, Disc3, Radio, ArrowUpRight, ListPlus, LoaderCircle, RefreshCw, MonitorPlay, AudioLines } from 'lucide-vue-next'
+import { Play, Shuffle, FolderPlus, Sparkles, Clock3, HardDrive, Cloud, Tv, ChevronRight, Music2, Disc3, Radio, ArrowUpRight, ListPlus, LoaderCircle, RefreshCw, MonitorPlay, AudioLines, History } from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
 import { useNavStore } from '@/stores/nav'
 import { api, isTauri, type MediaItem, type PlaylistInfo } from '@/api'
 import MediaCard from '@/components/MediaCard.vue'
+import { countedListening, listeningToMedia, listeningDayLabel, listeningTime } from '@/lib/listeningHistory'
 import TrackRow from '@/components/TrackRow.vue'
 
 const player = usePlayerStore()
@@ -26,6 +27,25 @@ const today = new Date().toLocaleDateString('zh-CN', { month: 'long', day: 'nume
 
 const recentTracks = computed(() => [...library.tracks].filter((t) => t.lastPlayedAt).sort((a, b) => (b.lastPlayedAt ?? 0) - (a.lastPlayedAt ?? 0)).slice(0, 6))
 const recentItems = computed<MediaItem[]>(() => recentTracks.value.map((t) => library.trackToItem(t)))
+const recentHistory = computed(() => countedListening(library.listeningHistory).slice(0, 4))
+const historyCount = computed(() => countedListening(library.listeningHistory).length)
+// Journal stores only remote URLs or null. Reuse current library cover for local items so
+// embedded data URIs are never duplicated in SQLite or loaded en masse into the Home DOM.
+function historyCover(row: (typeof recentHistory.value)[number]): string | null {
+  if (row.source === 'local') {
+    const t = row.kind === 'video' ? library.videos.find((x) => x.id === row.itemId) : library.tracks.find((x) => x.id === row.itemId)
+    return (t as { cover?: string | null } | undefined)?.cover ?? null
+  }
+  return row.coverUrl ?? null
+}
+function playHistory(row: (typeof recentHistory.value)[number]) {
+  if (row.source === 'local') {
+    if (row.kind === 'video') { const v = library.videos.find((x) => x.id === row.itemId); if (v) { void player.playItem(library.videoToItem(v)); return } }
+    else { const t = library.tracks.find((x) => x.id === row.itemId); if (t) { void player.playItem(library.trackToItem(t)); return } }
+    player.toast('这条本地记录的文件已不在曲库中', 'info'); return
+  }
+  void player.playItem(listeningToMedia(row))
+}
 const albums = computed(() => library.albums.slice(0, 12))
 const heroItems = computed<MediaItem[]>(() => {
   // A mix of sources for the "one soundfield" hero shuffle: recent local, hot NetEase, popular Bilibili.
@@ -57,11 +77,13 @@ async function shuffleAll() {
   player.shuffle = true
 }
 async function addFolder() { const rep = await library.addFolders(); if (rep) player.toast(`扫描完成：新增 ${rep.audioAdded} 首音乐、${rep.videoAdded} 个视频`, 'success') }
+function openHistory() { nav.openLocalHistory() }
 function playItem(item: MediaItem) { void player.playItem(item) }
 function playAll(items: MediaItem[], index = 0) { void player.playQueue(items, index) }
 function enqueue(item: MediaItem) { player.enqueue([item], true) }
 function openPlaylist(p: PlaylistInfo) { nav.go('netease'); import('@/stores/netease').then(({ useNeteaseStore }) => { const s = useNeteaseStore(); void s.openPlaylist(p.id) }) }
-onMounted(() => { void loadOnline() })
+function openAlbum(a: { name: string; artist: string }) { nav.openLocalAlbum({ name: a.name, artist: a.artist }) }
+onMounted(() => { void loadOnline(); if (isTauri()) void library.refreshHistory() })
 </script>
 
 <template>
@@ -79,8 +101,8 @@ onMounted(() => { void loadOnline() })
           <button class="btn lg" @click="addFolder"><FolderPlus :size="16" /> 添加本地文件夹</button>
         </div>
         <div class="hero-stats">
-          <div class="stat" @click="nav.go('local')"><HardDrive :size="14" /><b>{{ library.tracks.length }}</b><span>首本地音乐</span></div>
-          <div class="stat" @click="nav.go('local')"><MonitorPlay :size="14" /><b>{{ library.videos.length }}</b><span>个本地视频</span></div>
+          <div class="stat" @click="nav.openLocalTab('songs')"><HardDrive :size="14" /><b>{{ library.tracks.length }}</b><span>首本地音乐</span></div>
+          <div class="stat" @click="nav.openLocalTab('videos')"><MonitorPlay :size="14" /><b>{{ library.videos.length }}</b><span>个本地视频</span></div>
           <div class="stat"><Cloud :size="14" /><b>{{ recommended.length || '—' }}</b><span>张云推荐歌单</span></div>
           <div class="stat"><Tv :size="14" /><b>{{ biliHot.length || '—' }}</b><span>条 B 站热门</span></div>
         </div>
@@ -95,7 +117,20 @@ onMounted(() => { void loadOnline() })
       </div>
     </section>
 
-    <!-- Local recent -->
+    <!-- Durable listening journal: local and NetEase tracks plus local videos actually played. -->
+    <section v-if="recentHistory.length" class="block fade-up listening-recent">
+      <div class="section-head">
+        <div><div class="eyebrow">LISTENING JOURNAL</div><h2><Clock3 :size="20" /> 最近听过的</h2></div>
+        <button class="link-btn" @click="openHistory"><History :size="13" /> 全部播放记录 · {{ historyCount }}</button>
+      </div>
+      <div class="glass recent-list">
+        <div v-for="r in recentHistory" :key="r.id" class="recent-row">
+          <button class="rr-main" :title="'播放 ' + r.title" @click="playHistory(r)"><span class="rr-ico"><img v-if="historyCover(r)" :src="historyCover(r)!" alt="" loading="lazy" referrerpolicy="no-referrer" /><MonitorPlay v-else-if="r.kind === 'video'" :size="16" /><Music2 v-else :size="16" /></span><span class="rr-text"><b class="ellipsis">{{ r.title }}</b><small class="ellipsis">{{ r.subtitle || '未知歌手' }}</small></span><span class="rr-when mono">{{ listeningDayLabel(r.playedAt) }} {{ listeningTime(r.playedAt) }}</span><Play :size="14" fill="currentColor" /></button>
+        </div>
+      </div>
+    </section>
+
+    <!-- Local recent (quick access from current library) -->
     <section v-if="recentItems.length" class="block fade-up">
       <div class="section-head">
         <div><div class="eyebrow">JUMP BACK IN</div><h2><Clock3 :size="20" /> 最近播放</h2></div>
@@ -172,10 +207,10 @@ onMounted(() => { void loadOnline() })
     <section class="block fade-up" v-if="albums.length > 0">
       <div class="section-head">
         <div><div class="eyebrow">ON THIS DEVICE</div><h2><Disc3 :size="20" class="violet" /> 本地专辑</h2></div>
-        <button class="link-btn" @click="nav.go('local')">全部本地音乐 <ArrowUpRight :size="14" /></button>
+        <button class="link-btn" @click="nav.openLocalTab('songs')">全部本地音乐 <ArrowUpRight :size="14" /></button>
       </div>
       <div class="card-grid wide">
-        <div v-for="a in albums.slice(0, 6)" :key="a.name + a.artist" class="album-tile glass" @click="nav.go('local')">
+        <div v-for="a in albums.slice(0, 6)" :key="a.name + a.artist" class="album-tile glass" @click="openAlbum(a)">
           <div class="album-cover">
             <img v-if="a.cover" :src="a.cover" alt="" />
             <div v-else class="art-fallback"><Disc3 :size="34" /></div>
@@ -186,7 +221,7 @@ onMounted(() => { void loadOnline() })
     </section>
 
     <footer class="home-foot">
-      <div class="foot-line"><span class="gradient-text"><b>WPlayer</b></span> · 极光声场 · 用 Rust 打造的统一播放器</div>
+      <div class="foot-line"><b>WPlayer</b> · 极光声场 · 用 Rust 打造的统一播放器</div>
       <div class="muted tiny">本地优先 · 无遥测 · 开源 MIT OR Apache-2.0 · 数据来自各在线平台公开接口</div>
     </footer>
   </div>
@@ -211,12 +246,11 @@ onMounted(() => { void loadOnline() })
 .stat :deep(svg) { align-self: center; color: var(--accent-a); }
 .stat b { font-family: var(--font-mono); font-size: 17px; color: var(--text-hi); font-weight: 600; margin-left: 3px; }
 .hero-visual { position: relative; width: 250px; flex-shrink: 0; display: grid; place-items: center; }
-.orb { position: absolute; border-radius: 50%; filter: blur(30px); opacity: 0.8; }
-.orb-1 { width: 190px; height: 190px; background: var(--accent-a); top: 6%; left: 8%; animation: float 7s ease-in-out infinite; }
-.orb-2 { width: 150px; height: 150px; background: var(--accent-b); bottom: 0; right: 0; animation: float 9s ease-in-out infinite reverse; }
-.orb-3 { width: 90px; height: 90px; background: var(--accent-c); top: 36%; left: 44%; animation: float 6s ease-in-out infinite; }
+.orb { display: none; }
+/* A static coherent glow replaces three animated blur layers: calmer and no repaint per frame. */
+.hero-visual { background: radial-gradient(ellipse 48% 46% at 48% 48%, color-mix(in srgb, var(--accent-a) 26%, transparent), transparent 75%), radial-gradient(ellipse 55% 55% at 76% 68%, color-mix(in srgb, var(--accent-b) 23%, transparent), transparent 76%); }
 @keyframes float { 50% { transform: translate(10px, -12px) scale(1.08); } }
-.vinyl { position: relative; width: 176px; height: 176px; border-radius: 50%; background: repeating-radial-gradient(circle at 50% 50%, #0b0e1c 0 2px, #141933 3px 4px, #0b0e1c 5px 7px); box-shadow: 0 24px 60px -14px rgba(0,0,0,0.8), inset 0 0 0 1px rgba(255,255,255,0.08); display: grid; place-items: center; animation: spin 22s linear infinite; }
+.vinyl { position: relative; width: 176px; height: 176px; border-radius: 50%; background: radial-gradient(circle, #0b0e1c 0 21%, #26314e 21.5% 22%, #0e1322 22.5% 45%, #1b233c 45.5% 46%, #0b0f1e 46.5% 100%); box-shadow: 0 20px 46px -16px rgba(0,0,0,0.72), inset 0 0 0 1px rgba(255,255,255,0.08); display: grid; place-items: center; }
 .vinyl-ring { position: absolute; inset: 10px; border-radius: 50%; border: 1px dashed rgba(255,255,255,0.1); }
 .vinyl-core { width: 72px; height: 72px; border-radius: 50%; display: grid; place-items: center; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); color: #050a14; box-shadow: 0 0 34px -4px var(--accent-b); }
 .hero-eq { position: absolute; bottom: -6px; left: 50%; transform: translateX(-50%); display: flex; align-items: flex-end; gap: 3px; height: 34px; padding: 5px 12px; border-radius: 12px; background: rgba(8,10,22,0.55); backdrop-filter: blur(10px); border: 1px solid rgba(255,255,255,0.1); }
@@ -251,6 +285,18 @@ onMounted(() => { void loadOnline() })
 .album-meta { min-width: 0; }
 .album-name { font-size: 14px; font-weight: 650; }
 .album-artist { font-size: 12px; margin-top: 3px; }
+.listening-recent { margin-top: 22px; }
+.recent-list { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 10px; padding: 10px; border-radius: 24px; }
+.recent-row { min-width: 0; }
+.rr-main { display: flex; align-items: center; gap: 10px; width: 100%; min-width: 0; padding: 8px 10px; border-radius: 14px; text-align: left; color: var(--text-mid); transition: background var(--dur-fast), color var(--dur-fast); }
+.rr-main:hover { background: var(--glass-2); color: var(--text-hi); }
+.rr-ico { width: 34px; height: 34px; flex: 0 0 34px; display: grid; place-items: center; border-radius: 10px; overflow: hidden; background: var(--glass-2); color: var(--accent-a); }
+.rr-ico img { width: 100%; height: 100%; object-fit: cover; }
+.rr-text { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.rr-text b { font-size: 12.5px; font-weight: 620; color: var(--text-hi); }
+.rr-text small { font-size: 11px; color: var(--text-low); }
+.rr-when { font-size: 10.5px; color: var(--text-low); white-space: nowrap; }
+@media (max-width: 1050px) { .recent-list { grid-template-columns: 1fr; } .rr-when { display: none; } }
 .home-foot { margin-top: 46px; text-align: center; padding: 22px 0 6px; border-top: 1px solid var(--glass-stroke); font-size: 12.5px; color: var(--text-low); }
 .foot-line { margin-bottom: 4px; color: var(--text-mid); }
 .tiny { font-size: 11px; }

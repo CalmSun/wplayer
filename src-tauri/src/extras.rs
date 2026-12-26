@@ -102,6 +102,13 @@ fn version_gt(a: &str, b: &str) -> bool { let (va, vb) = (parse_ver(a), parse_ve
 /// Shared singleton for the desktop-lyrics window.
 static LYRICS_OPEN: AtomicBool = AtomicBool::new(false);
 
+/// When running with an explicit portable/QA profile (absolute WPLAYER_DATA_DIR), keep every WebView2
+/// instance (main window + desktop lyrics) inside that profile so browser storage never leaks into the
+/// real user's %LOCALAPPDATA% WebView data. Normal runs return None and keep Tauri's default directory.
+pub fn isolated_webview_data_dir() -> Option<std::path::PathBuf> {
+    std::env::var_os("WPLAYER_DATA_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).map(|d| d.join("webview2"))
+}
+
 /// Create (or show) the borderless, transparent, always-on-top desktop lyrics window.
 pub fn open_lyrics_window(app: &AppHandle) -> Result<(), String> {
     if let Some(win) = app.get_webview_window("lyrics") { let _ = win.show(); let _ = win.set_focus(); return Ok(()); }
@@ -109,10 +116,16 @@ pub fn open_lyrics_window(app: &AppHandle) -> Result<(), String> {
     let lyrics_url = tauri::WebviewUrl::External("http://localhost:1420/index.html?lyrics=1".parse().unwrap());
     #[cfg(not(debug_assertions))]
     let lyrics_url = tauri::WebviewUrl::App("index.html?lyrics=1".into());
-    let win = tauri::WebviewWindowBuilder::new(app, "lyrics", lyrics_url)
+    let mut builder = tauri::WebviewWindowBuilder::new(app, "lyrics", lyrics_url)
         .title("WPlayer 桌面歌词").inner_size(920.0, 170.0).min_inner_size(420.0, 110.0)
         .decorations(false).transparent(true).shadow(false).always_on_top(true).skip_taskbar(true).resizable(true).focused(false).visible(true)
-        .build().map_err(|e| e.to_string())?;
+        // WebView2 defaults to an opaque white surface even when the HTML/body are transparent.
+        // Paint both the native window and its webview with a transparent color so light lyrics stay readable.
+        .background_color(tauri::window::Color(0, 0, 0, 0));
+    if let Some(dir) = isolated_webview_data_dir() { let _ = std::fs::create_dir_all(&dir); builder = builder.data_directory(dir); }
+    let win = builder.build().map_err(|e| e.to_string())?;
+    // Also update WebView2's controller background (builder color is not enough after first navigation on every system).
+    let _ = win.set_background_color(Some(tauri::window::Color(0, 0, 0, 0)));
     LYRICS_OPEN.store(true, Ordering::SeqCst);
     let _ = win.show();
     Ok(())

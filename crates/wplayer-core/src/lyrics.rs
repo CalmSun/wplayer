@@ -73,6 +73,37 @@ pub fn parse_lrc_timestamp(tag: &str) -> Option<u64> {
     Some(min * 60_000 + sec * 1000 + ms)
 }
 
+/// Interpret a text-only lyric tag: return timed lines when it contains valid timestamps, otherwise
+/// return plain lines with zero start times. Both forms keep the original readable line text.
+pub fn parse_text(text: &str, provider: &str) -> Option<Lyrics> {
+    // Some taggers leave a UTF-8 BOM at the start of the first lyric line (possibly after spaces).
+    // Strip BOMs before parsing so they neither hide a timestamp nor appear as a visible glyph.
+    let clean = text.replace('\u{feff}', "");
+    let raw = clean.trim();
+    if raw.is_empty() { return None; }
+    let timed = parse_lrc(raw);
+    if !timed.is_empty() {
+        let lines = timed.into_iter().map(|(start_ms, text)| LyricLine { start_ms, text, ..Default::default() }).collect::<Vec<_>>();
+        return Some(Lyrics { synced: lines.iter().any(|l| l.start_ms > 0), lines, raw: Some(raw.to_string()), provider: Some(provider.to_string()), instrumental: false });
+    }
+    // Text-only tags (ID3 USLT, Vorbis LYRICS): strip trailing/leading whitespace on each line, skip
+    // blank lines, and never mistake bracketed credits for timestamps. A single-line tag with
+    // literal `\n` escapes is also common in older taggers; only decode those when no real newlines exist.
+    let decoded;
+    let body = if raw.lines().count() == 1 && raw.contains("\\n") { decoded = raw.replace("\\n", "\n"); decoded.as_str() } else { raw };
+    let lines = body.lines().map(|l| l.trim()).filter(|l| !l.is_empty() && !is_lrc_metadata(l)).map(|l| LyricLine { text: l.to_string(), ..Default::default() }).collect::<Vec<_>>();
+    if lines.is_empty() { return None; }
+    Some(Lyrics { synced: false, lines, raw: None, provider: Some(provider.to_string()), instrumental: false })
+}
+
+/// Standard LRC header fields carry metadata, not sung text. Only whole-line known tags are skipped;
+/// a text-only tag may legitimately include bracketed labels such as `[Chorus]` in its lyrics.
+fn is_lrc_metadata(line: &str) -> bool {
+    let Some(tag) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else { return false; };
+    let Some((key, _)) = tag.split_once(':') else { return false; };
+    matches!(key.trim().to_ascii_lowercase().as_str(), "ar" | "al" | "ti" | "by" | "au" | "re" | "ve" | "length" | "offset" | "tool" | "encoding" | "la" | "id")
+}
+
 /// Parse standard LRC text (`[mm:ss.xx]line`, multiple tags per line allowed).
 pub fn parse_lrc(text: &str) -> Vec<(u64, String)> {
     let mut out: Vec<(u64, String)> = Vec::new();
@@ -104,6 +135,25 @@ mod tests {
     fn parses_multiple_lrc_tags() {
         let v = parse_lrc("[00:12.34][00:20.00]Hello\n[01:02.5]World\n[ar:Someone]");
         assert_eq!(v, vec![(12340, "Hello".into()), (20000, "Hello".into()), (62500, "World".into())]);
+    }
+
+    #[test]
+    fn parses_embedded_timed_and_plain_lyrics_without_inventing_sync() {
+        let synced = parse_text("[00:01.25][00:02.50]第一句\n[00:04.00]第二句", "embedded").unwrap();
+        assert!(synced.synced);
+        assert_eq!(synced.lines.iter().map(|l| (l.start_ms, l.text.as_str())).collect::<Vec<_>>(), vec![(1250, "第一句"), (2500, "第一句"), (4000, "第二句")]);
+        let plain = parse_text("  \u{feff}作词：某人\n\n第一行\n第二行  ", "embedded").unwrap();
+        assert!(!plain.synced);
+        assert_eq!(plain.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), vec!["作词：某人", "第一行", "第二行"]);
+        assert!(plain.lines.iter().all(|l| l.start_ms == 0 && l.words.is_empty()));
+        assert_eq!(plain.provider.as_deref(), Some("embedded"));
+        // A text-only tag with literal escape sequences and no timestamps becomes separate lines; no playback sync is claimed.
+        let escaped = parse_text("第一句\\n第二句", "embedded").unwrap();
+        assert!(!escaped.synced);
+        assert_eq!(escaped.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), vec!["第一句", "第二句"]);
+        assert!(parse_text("  \n\r\n", "embedded").is_none());
+        // Metadata-only tags are not lyrics; only actual timestamp lines become synced lines.
+        assert!(parse_text("[ar:Artist]\n[ti:Title]", "embedded").is_none());
     }
 
     #[test]

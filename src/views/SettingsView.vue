@@ -1,10 +1,15 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue'
-import { Settings, FolderPlus, Trash2, HardDrive, Palette, Info, Keyboard, Cloud, Tv, RefreshCw, CheckCircle2, Heart, Github, Scale, Volume2, Sun, Moon, Database, ShieldCheck, ExternalLink, Sparkles, ListMusic, X, DownloadCloud, LoaderCircle, Bell, MonitorUp, SlidersHorizontal, MessageSquareText, Rocket, FolderOpen, Download, Music2, Type, Eraser, Save } from 'lucide-vue-next'
-import { api, isTauri } from '@/api'
+import { computed, onActivated, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { Settings, FolderPlus, Trash2, HardDrive, Palette, Info, Keyboard, Cloud, Tv, RefreshCw, Activity, CheckCircle2, Heart, Github, Scale, Volume2, Sun, Moon, Database, ShieldCheck, ExternalLink, Sparkles, ListMusic, X, DownloadCloud, LoaderCircle, Bell, MonitorUp, SlidersHorizontal, MessageSquareText, Rocket, FolderOpen, Download, Music2, Type, Eraser, Save, Gauge } from 'lucide-vue-next'
+import { api, isTauri, listen } from '@/api'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
+import { formatVideoResumeTime, videoResumePositionMs } from '@/lib/videoProgress'
+import { confirmOnTargetCount } from '@/lib/confirmTwoClick'
+import { mergeDesktopLyricsStyle } from '@/lib/desktopLyricsStyle'
+import { NETEASE_QUALITY_OPTIONS } from '@/lib/neteaseQuality'
+import { isPlainEnterSubmit } from '@/lib/replySubmit'
 
 const library = useLibraryStore()
 const player = usePlayerStore()
@@ -16,19 +21,98 @@ const downloadDir = ref('')
 const cacheDir = ref('')
 const dirMsg = ref('')
 const dlBusy = ref(false)
-const dlStyle = ref({ opacity: 1, scale: 1, translation: true, accent: '#3ef0c8', accentB: '#9d7bff', bg: 'transparent', bgColor: '#0a0e1e', showNext: true, stroke: true, bold: true })
+const DL_STYLE_DEFAULT = { opacity: 1, scale: 1, translation: true, accent: '#3ef0c8', accentB: '#9d7bff', accentCustom: false, accentBCustom: false, bg: 'transparent', bgColor: '#0a0e1e', showNext: true, stroke: true, bold: true }
+const dlStyle = ref({ ...DL_STYLE_DEFAULT })
 async function loadDirs() { if (!isTauri()) return; try { downloadDir.value = await api.neDownloadDirGet(); cacheDir.value = await api.audioCacheGetDir() } catch { /* ignore */ } }
 async function pickDownloadDir() { if (!isTauri()) return; try { const d = await api.neDownloadPickDir(); if (d) { downloadDir.value = await api.neDownloadDirSet(d); dirMsg.value = '下载目录已设置为 ' + downloadDir.value } } catch (e) { dirMsg.value = (e as Error).message || '设置下载目录失败' } }
 async function applyDownloadDir(dir: string) { if (dlBusy.value || !isTauri()) return; dlBusy.value = true; try { downloadDir.value = await api.neDownloadDirSet(dir.trim()); dirMsg.value = dir.trim() ? '下载目录已设置为 ' + downloadDir.value : '已恢复默认下载目录：' + downloadDir.value } catch (e) { dirMsg.value = (e as Error).message || '设置下载目录失败' } finally { dlBusy.value = false } }
 async function pickCacheDir() { if (!isTauri()) return; try { const d = await api.pickFolder(); if (d) { cacheDir.value = await api.audioCacheSetDir(d); dirMsg.value = '音频缓存目录已设置为 ' + cacheDir.value } } catch (e) { dirMsg.value = (e as Error).message || '设置缓存目录失败' } }
 async function applyCacheDir(dir: string) { if (dlBusy.value || !isTauri()) return; dlBusy.value = true; try { cacheDir.value = await api.audioCacheSetDir(dir.trim()); dirMsg.value = dir.trim() ? '音频缓存目录已设置为 ' + cacheDir.value : '已恢复默认缓存目录：' + cacheDir.value } catch (e) { dirMsg.value = (e as Error).message || '设置缓存目录失败' } finally { dlBusy.value = false } }
 async function resetCacheDir() { await applyCacheDir('') }
-function saveLyricsStyle() { try { localStorage.setItem('wplayer.desktopLyricsStyle', JSON.stringify(dlStyle.value)); if (isTauri()) void api.lyricsWindowSaveState({ ...dlStyle.value } as any).catch(() => {}); player.toast('桌面歌词样式已保存', 'success') } catch { /* ignore */ } }
-function resetLyricsStyle() { dlStyle.value = { opacity: 1, scale: 1, translation: true, accent: '#3ef0c8', accentB: '#9d7bff', bg: 'transparent', bgColor: '#0a0e1e', showNext: true, stroke: true, bold: true }; saveLyricsStyle() }
+function saveLyricsStyle() { try { const style = { ...dlStyle.value }; localStorage.setItem('wplayer.desktopLyricsStyle', JSON.stringify(style)); if (isTauri()) { void api.lyricsWindowSaveState(style as any).catch(() => {}); void api.lyricsBroadcast({ style } as any).catch(() => {}) } player.toast('桌面歌词样式已保存', 'success') } catch { /* ignore */ } }
+function resetLyricsStyle() { dlStyle.value = { ...DL_STYLE_DEFAULT }; saveLyricsStyle() }
+function setDlAccent(which: 'accent' | 'accentB', value: string) {
+  dlStyle.value = which === 'accent' ? { ...dlStyle.value, accent: value, accentCustom: true } : { ...dlStyle.value, accentB: value, accentBCustom: true }
+}
+let stopLyricsStyleListener: (() => void) | null = null
+/** Reload the live style when this keep-alive view is revisited or the desktop-lyrics window saves edits. */
+async function loadLyricsStyle() {
+  let next = { ...DL_STYLE_DEFAULT }
+  try { const raw = localStorage.getItem('wplayer.desktopLyricsStyle'); if (raw) next = mergeDesktopLyricsStyle(next, JSON.parse(raw)) } catch { /* ignore */ }
+  try { if (isTauri()) { const saved = await api.lyricsWindowReadState(); if (saved && Object.keys(saved).length) next = mergeDesktopLyricsStyle(next, saved) } } catch { /* ignore */ }
+  dlStyle.value = next
+}
+async function listenLyricsStyle() {
+  if (!isTauri() || stopLyricsStyleListener) return
+  try {
+    stopLyricsStyleListener = await listen<any>('lyrics://state', (payload) => {
+      // api.listen already unwraps the Tauri event payload; playback broadcasts have no `style` field.
+      const patch = payload?.style
+      if (patch && typeof patch === 'object') dlStyle.value = mergeDesktopLyricsStyle(dlStyle.value, patch)
+    })
+  } catch { /* listener is best-effort; onActivated still reloads persisted style */ }
+}
 
 const activeSection = ref<'library' | 'accounts' | 'appearance' | 'downloads' | 'shortcuts' | 'about'>('library')
-const qualities = [{ v: 'standard', l: '标准 128k' }, { v: 'higher', l: '较高 192k' }, { v: 'exhigh', l: '极高 320k' }, { v: 'lossless', l: '无损 SQ' }, { v: 'hires', l: 'Hi-Res' }]
-const quality = ref(localStorage.getItem('wplayer.neteaseQuality') || 'exhigh')
+// A two-click confirmation is only valid while its target section stays on screen.
+watch(activeSection, (section) => { if (section !== 'library') resetBookmarkConfirm() })
+const qualities = NETEASE_QUALITY_OPTIONS
+// Video quality / hardware acceleration preferences shared with VideoStage and BangumiView via localStorage.
+import { BILI_QUALITY_CAPS, biliQualityCapLabel, normalizeBiliQualityCap, readBiliQualityCap } from '@/lib/biliQualityCap'
+import { VIDEO_DECODE_MODES, VIDEO_DECODE_STORAGE_KEY, readVideoDecodeMode, videoDecodeLabel } from '@/lib/videoDecode'
+import { hasKnownQualityCapTarget, mayRequireQualityDowngrade, qualityCapFeedback } from '@/lib/qualityCapTarget'
+// SettingsView is kept alive by App.vue, so mirror the player store's single source of truth reactively:
+// a cap changed from the video stage updates this select and the effective-config summary immediately.
+const biliCap = computed({ get: () => player.biliMaxQn, set: (v: number) => { player.biliMaxQn = normalizeBiliQualityCap(v) } })
+async function setBiliCap(v: number) {
+  // One store-owned save/reconcile path. Do not write the cap twice: updateBiliQualityCap saves immediately and returns the normalized ceiling.
+  const normalized = normalizeBiliQualityCap(v)
+  const label = normalized ? biliQualityCapLabel(normalized) : ''
+  // While an automatic downgrade owns the surface (fetching, native open pending or recovery), mpvActive is intentionally false; still hand the newest cap to the store so it can invalidate the stale plan.
+  if (!player.biliCapLiveFollowup || !player.current || player.current.source !== 'bilibili') {
+    const saved = player.setBiliQualityCap(normalized)
+    player.toast(saved ? '清晰度上限已保存为 ' + biliQualityCapLabel(saved) + '；下一次开播或手动选档时生效' : '已取消清晰度上限；下一次开播或手动选档时可选择实际送达的更高档位', 'success')
+    return
+  }
+  const mayDowngrade = mayRequireQualityDowngrade(normalized, player.qualityQn)
+  if (!mayDowngrade) {
+    const feedback = qualityCapFeedback({ previousCap: player.biliMaxQn, nextCap: normalized, currentQn: player.qualityQn, targetKnown: false, savedLabel: label })
+  player.toast(feedback.text, feedback.kind)
+    // Raising or clearing the cap normally needs no switch, but it must still reach the store so an automatic downgrade already fetching or awaiting its native reply is invalidated.
+    try { await player.updateBiliQualityCap(normalized) } catch { /* Current-request errors are handled by setBilibiliQuality. */ }
+    return
+  }
+  const targetKnown = hasKnownQualityCapTarget(player.qualities, normalized, player.qualityQn)
+  if (!targetKnown) {
+    // Before the actual target is known, neither promise an automatic downgrade nor an unchanged stream.
+    player.toast('清晰度上限已保存为 ' + label + '；正在按上限检查当前视频…', 'info')
+    try { await player.updateBiliQualityCap(normalized) } catch { /* Current-request errors are handled by setBilibiliQuality. */ }
+    return
+  }
+  player.toast('清晰度上限已设为 ' + label + '，正在切换到上限内的清晰度…', 'success')
+  try { await player.updateBiliQualityCap(normalized) } catch { /* Current-request errors are handled by setBilibiliQuality. */ }
+}
+
+const decodeMode = ref(readVideoDecodeMode())
+async function setDecodeMode(v: string) { const ok = await player.setVideoDecodeMode(v, { report: true }); if (ok) decodeMode.value = player.videoDecodeMode }
+const syncMode = ref(player.videoSyncMode)
+// SettingsView stays alive (keep-alive): if the user changes decode/sync from the video stage popover,
+// the selects and effective-config summary here follow the store immediately.
+watch(() => [player.videoDecodeMode, player.videoSyncMode], () => { decodeMode.value = player.videoDecodeMode; syncMode.value = player.videoSyncMode })
+const SYNC_LABELS: Record<string, string> = { 'display-resample': '显示同步重采样（默认，高帧率帧步调同步显示器）', 'display-resample-desync': '显示同步（允许时钟漂移）', 'audio': '音频为主（不追显示刷新，省电/低干扰）' }
+// On-demand native mpv diagnostics (decode backend fallback reasons, VO warnings) for troubleshooting 4K/8K playback.
+import { diagHeadline, summarizeDiagLines } from '@/lib/mpvDiagnostics'
+import { biliClarityHeadline, biliClarityReportLines } from '@/lib/biliStreamReport'
+const diag = ref<any>(null)
+const biliDiag = computed(() => player.biliStreamDiag)
+const biliDiagLines = computed(() => (biliDiag.value ? biliClarityReportLines(biliDiag.value) : []))
+const diagBusy = ref(false)
+const diagError = ref('')
+async function loadMpvDiag() { if (!isTauri() || !api.mpvDiag) { diagError.value = '仅在桌面端可读取原生播放器诊断'; return } diagBusy.value = true; diagError.value = ''; try { diag.value = await api.mpvDiag() } catch (e) { diagError.value = (e as Error).message || '读取诊断失败' } finally { diagBusy.value = false } }
+function syncLabel(v: string): string { return SYNC_LABELS[v] ?? v }
+async function setSyncMode(v: string) { const ok = await player.setVideoSyncMode(v); if (ok) { syncMode.value = player.videoSyncMode; player.toast('显示同步偏好已更新', 'success') } }
+// NetEase audio quality lives in the player store so Settings and the cached NetEase page stay in sync both ways.
+const quality = computed(() => player.neteaseQuality)
 const theme = computed(() => nav.theme)
 const updateState = ref<'idle' | 'checking' | 'latest' | 'available' | 'error'>('idle')
 const updateInfo = ref<any>(null)
@@ -37,11 +121,19 @@ function downloadUpdate() { const url = updateInfo.value?.assetUrl || updateInfo
 
 onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } }
   void loadDirs()
-  try { const raw = localStorage.getItem('wplayer.desktopLyricsStyle'); if (raw) dlStyle.value = { ...dlStyle.value, ...JSON.parse(raw) } } catch { /* ignore */ }
-  try { if (isTauri()) { const saved = await api.lyricsWindowReadState(); if (saved && Object.keys(saved).length) dlStyle.value = { ...dlStyle.value, ...(saved as any) } } } catch { /* ignore */ }
+  await loadLyricsStyle()
+  void listenLyricsStyle()
 })
+onActivated(() => { resetBookmarkConfirm(); void loadLyricsStyle() })
+onBeforeUnmount(() => { resetBookmarkConfirm(); stopLyricsStyleListener?.(); stopLyricsStyleListener = null })
 async function persistFolders() { if (!isTauri()) return; try { const i = await api.appInfo(); await api.savePrefs({ ...i.prefs, folders: library.folders }) } catch { /* ignore */ } }
 async function addFolder() { const rep = await library.addFolders(); if (rep) player.toast(`扫描完成：新增 ${rep.audioAdded} 首音乐、${rep.videoAdded} 个视频`, 'success') }
+function onManualKeydown(e: KeyboardEvent) {
+  // Enter that confirms an IME candidate belongs to the text composition, not to adding a library folder.
+  if (!isPlainEnterSubmit(e)) return
+  e.preventDefault()
+  void addManual()
+}
 async function addManual() {
   const p = manualPath.value.trim(); if (!p) return
   if (!library.folders.includes(p)) { library.folders = [...library.folders, p]; await persistFolders() }
@@ -50,13 +142,60 @@ async function addManual() {
 }
 async function removeFolder(f: string) { library.folders = library.folders.filter((x) => x !== f); await persistFolders(); player.toast('已从监视列表移除（不会删除磁盘上的文件）', 'info') }
 async function rescan() { const rep = await library.scan(); if (rep) player.toast(`曲库已同步：新增 ${rep.audioAdded + rep.videoAdded}，移除 ${rep.removed}`, 'success') }
-function setQuality(q: string) { quality.value = q; localStorage.setItem('wplayer.neteaseQuality', q) }
+function setQuality(q: string) { player.setNeteaseQuality(q) }
 function open(url: string) { void api.openExternal(url).catch(() => {}) }
 const shortcuts = [
   ['Ctrl K', '唤起指令中心 / 全局搜索'], ['Space', '播放 / 暂停'], ['F', '进入或退出沉浸播放页'], ['Esc', '关闭面板 / 退出播放页'], ['M', '静音 / 取消静音'], ['Alt + → / ←', '下一首 / 上一首'], ['Ctrl + → / ←', '快进 / 快退 10 秒'], ['Alt + ↑ / ↓', '音量增大 / 减小'], ['视频中 ← / →', '后退 / 前进 5 秒'], ['双击卡片', '立即播放'], ['Alt + Shift + L', '开关桌面歌词'], ['Alt + Shift + U', '解锁 / 锁定桌面歌词'],
 ]
 const cacheBusy = ref(false)
 const cacheMsg = ref('')
+// Saved video resume bookmarks (localStorage wplayer.videoProgress.v1) shown read-only here; clearing is explicit and separate from playback history.
+const videoBookmarkRows = computed(() => {
+  const map = player.videoProgress || {}
+  return Object.entries(map)
+    .map(([id, e]) => ({ id, pos: videoResumePositionMs(e, 0), rawPos: e.positionMs, dur: e.durationMs || 0, updatedAt: e.updatedAt || 0, resumable: videoResumePositionMs(e, 0) > 0 }))
+    .filter((r) => r.rawPos > 0)
+    .sort((a, b) => b.updatedAt - a.updatedAt)
+})
+const videoBookmarkQuery = ref('')
+const videoBookmarkKind = ref<'all' | 'local' | 'bilibili'>('all')
+const videoBookmarkLimit = ref(8)
+const videoBookmarkFiltered = computed(() => {
+  const q = videoBookmarkQuery.value.trim().toLowerCase()
+  return videoBookmarkRows.value.filter((r) => {
+    if (videoBookmarkKind.value === 'local' && !r.id.startsWith('local:')) return false
+    if (videoBookmarkKind.value === 'bilibili' && !r.id.startsWith('bili')) return false
+    return !q || r.id.toLowerCase().includes(q)
+  })
+})
+const videoBookmarkShown = computed(() => videoBookmarkFiltered.value.slice(0, videoBookmarkLimit.value))
+watch([videoBookmarkQuery, videoBookmarkKind], () => { videoBookmarkLimit.value = 8 })
+function showMoreVideoBookmarks() { videoBookmarkLimit.value += 16 }
+const videoBookmarkCount = computed(() => videoBookmarkRows.value.length)
+const videoBookmarkResumable = computed(() => videoBookmarkRows.value.filter((r) => r.resumable).length)
+const videoBookmarkConfirm = ref(false)
+let videoBookmarkConfirmTimer = 0
+watch(videoBookmarkCount, (n) => { const next = confirmOnTargetCount({ pending: videoBookmarkConfirm.value }, n); if (!next.pending && videoBookmarkConfirm.value) { videoBookmarkConfirm.value = false; window.clearTimeout(videoBookmarkConfirmTimer) } if (n === 0) { videoBookmarkQuery.value = ''; videoBookmarkKind.value = 'all'; videoBookmarkLimit.value = 8; videoBookmarkConfirm.value = false; window.clearTimeout(videoBookmarkConfirmTimer) } })
+function resetBookmarkConfirm() {
+  videoBookmarkConfirm.value = false
+  window.clearTimeout(videoBookmarkConfirmTimer)
+  videoBookmarkConfirmTimer = 0
+}
+function clearVideoBookmarks() {
+  if (!videoBookmarkConfirm.value) {
+    videoBookmarkConfirm.value = true
+    window.clearTimeout(videoBookmarkConfirmTimer)
+    videoBookmarkConfirmTimer = window.setTimeout(() => { videoBookmarkConfirm.value = false }, 4000)
+    return
+  }
+  videoBookmarkConfirm.value = false; window.clearTimeout(videoBookmarkConfirmTimer)
+  player.clearAllVideoProgress()
+  player.toast('已清除全部视频续播进度；曲库、播放记录和当前播放不受影响', 'info')
+}
+function fmtBookmarkUpdated(ms: number): string {
+  if (!ms) return '—'
+  try { return new Date(ms).toLocaleString('zh-CN', { hour12: false, month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit' }) } catch { return '—' }
+}
 async function clearAudioCache() {
   if (!isTauri()) return
   cacheBusy.value = true
@@ -93,12 +232,34 @@ async function clearAudioCache() {
             <button class="btn primary" @click="addFolder"><FolderPlus :size="15" /> 选择文件夹并扫描</button>
             <button class="btn" @click="rescan"><RefreshCw :size="15" /> 重新扫描全部</button>
           </div>
-          <div class="manual"><input v-model="manualPath" class="input" placeholder="或直接粘贴文件夹路径，例如 D:\Music" @keydown.enter="addManual" /><button class="btn" @click="addManual">添加路径</button></div>
+          <div class="manual"><input v-model="manualPath" class="input" placeholder="或直接粘贴文件夹路径，例如 D:\Music" @keydown.enter="onManualKeydown" /><button class="btn" @click="addManual">添加路径</button></div>
           <div class="stats-row">
             <div class="stat-box"><b class="mono">{{ library.tracks.length }}</b><span>首音乐</span></div>
             <div class="stat-box"><b class="mono">{{ library.videos.length }}</b><span>个视频</span></div>
             <div class="stat-box"><b class="mono">{{ library.albums.length }}</b><span>张专辑</span></div>
             <div class="stat-box"><b class="mono">{{ library.artists.length }}</b><span>位艺术家</span></div>
+          </div>
+          <div class="video-bookmarks">
+            <div class="vb-head">
+              <div><h3>视频续播进度</h3><p class="muted">仅保存在本机浏览器存储中（键 wplayer.videoProgress.v1）。达到 10 秒且未进入末尾 30 秒或最后 2% 的视频会显示续播徽标，点击卡片从书签位置继续播放；已看完或从头播会清除对应书签。这里只列出当前已有的书签，不包含曲库音频播放记录。</p></div>
+              <div class="vb-actions"><span class="chip">{{ videoBookmarkCount }} 条记录 · {{ videoBookmarkResumable }} 条可续播</span><button class="btn sm" :class="{ danger: videoBookmarkConfirm }" :disabled="!videoBookmarkCount" @click="clearVideoBookmarks">{{ videoBookmarkConfirm ? '再次点击确认清除全部' : '清除视频续播进度' }}</button></div>
+            </div>
+            <div v-if="videoBookmarkRows.length" class="vb-tools">
+              <input v-model="videoBookmarkQuery" class="input vb-search" placeholder="筛选续播记录：按媒体 id，例如 local: 或 bili:" aria-label="筛选续播记录" spellcheck="false" />
+              <div class="vb-kind"><button :class="{ on: videoBookmarkKind === 'all' }" @click="videoBookmarkKind = 'all'">全部</button><button :class="{ on: videoBookmarkKind === 'local' }" @click="videoBookmarkKind = 'local'">本地</button><button :class="{ on: videoBookmarkKind === 'bilibili' }" @click="videoBookmarkKind = 'bilibili'">B站</button></div>
+              <span class="muted vb-match">{{ videoBookmarkFiltered.length }} / {{ videoBookmarkCount }} 条</span>
+            </div>
+            <div v-if="videoBookmarkFiltered.length" class="vb-list">
+              <div v-for="r in videoBookmarkShown" :key="r.id" class="vb-row">
+                <span class="mono vb-id ellipsis" :title="r.id">{{ r.id }}</span>
+                <span class="mono vb-time">{{ formatVideoResumeTime(r.rawPos) }}<template v-if="r.dur > 0"> / {{ formatVideoResumeTime(r.dur) }}</template></span>
+                <span class="chip" :class="{ on: r.resumable }">{{ r.resumable ? '可续播' : '不满足续播阈值' }}</span>
+                <span class="muted mono vb-updated">{{ fmtBookmarkUpdated(r.updatedAt) }}</span>
+              </div>
+              <div v-if="videoBookmarkFiltered.length > videoBookmarkShown.length" class="vb-more-row"><span class="muted vb-more">已显示 {{ videoBookmarkShown.length }} / {{ videoBookmarkFiltered.length }} 条，按最近更新排序。</span><button class="btn sm" @click="showMoreVideoBookmarks">显示更多</button></div>
+            </div>
+            <div v-else-if="videoBookmarkRows.length" class="muted vb-empty">没有匹配当前筛选的续播记录。<button class="btn sm vb-clear-filter" @click="videoBookmarkQuery = ''; videoBookmarkKind = 'all'">清除筛选</button></div>
+            <div v-else class="muted vb-empty">还没有保存的视频续播进度。</div>
           </div>
         </section>
 
@@ -118,7 +279,32 @@ async function clearAudioCache() {
             <button v-if="!library.biliNav?.loggedIn" class="btn primary sm bili" @click="emit('login', 'bilibili')">登录</button>
             <span v-else class="chip"><CheckCircle2 :size="12" /> 已连接</span>
           </div>
-          <div class="quality-row"><div class="grow"><div class="acct-title">网易云音质偏好</div><div class="muted acct-desc">实际可用音质取决于你的账号等级与歌曲版权</div></div><select v-model="quality" class="select" @change="setQuality(quality)"><option v-for="q in qualities" :key="q.v" :value="q.v">{{ q.l }}</option></select></div>
+<div class="quality-row"><div class="grow"><div class="acct-title">网易云音质偏好</div><div class="muted acct-desc">实际可用音质取决于你的账号等级与歌曲版权</div></div><select :value="quality" class="select" @change="setQuality(($event.target as HTMLSelectElement).value)"><option v-for="q in qualities" :key="q.v" :value="q.v">{{ q.l }}</option></select></div>
+          <h3 class="sub-h">视频清晰度与帧率 / 硬件加速</h3>
+          <div class="quality-row"><div class="grow"><div class="acct-title">B 站清晰度上限</div><div class="muted acct-desc">限制自动选择与手动切换的最高清晰度；默认不限制，按接口实际送达的最高档位选择（含 4K/8K 等）。与播放页清晰度面板共享同一设置。</div></div><select v-model="biliCap" class="select" @change="setBiliCap(Number(($event.target as HTMLSelectElement).value))"><option v-for="c in BILI_QUALITY_CAPS" :key="c.v" :value="c.v">{{ c.l }}</option></select></div>
+          <div class="quality-row"><div class="grow"><div class="acct-title">原生视频硬件解码方式</div><div class="muted acct-desc">{{ VIDEO_DECODE_MODES.find((m) => m.value === decodeMode)?.hint }}。对本地视频与 B 站视频同时生效，修改后立即作用于正在播放的视频并持久保存；支持硬解的编码优先走 GPU，不支持的编码由 mpv 自动回退 CPU 软解。</div></div><select class="select" :value="decodeMode" @change="setDecodeMode(($event.target as HTMLSelectElement).value)"><option v-for="m in VIDEO_DECODE_MODES" :key="m.value" :value="m.value">{{ m.label }}</option></select></div>
+          <div class="quality-row"><div class="grow"><div class="acct-title">显示同步 / 帧率步调</div><div class="muted acct-desc">默认启用「显示同步重采样」，让 60/120 fps 高帧率视频的帧步调跟随显示器刷新率，实测可减少显示输出丢帧；若出现音画不同步或明显卡顿可切回「音频为主」。</div></div><select class="select" :value="syncMode" @change="setSyncMode(($event.target as HTMLSelectElement).value)"><option v-for="(label, val) in SYNC_LABELS" :key="val" :value="val">{{ label }}</option></select></div>
+          <div class="quality-row"><div class="grow"><div class="acct-title">当前有效配置</div><div class="muted acct-desc">清晰度上限：{{ biliQualityCapLabel(biliCap) }} · 硬件解码：{{ videoDecodeLabel(decodeMode) }} · 显示同步：{{ syncLabel(syncMode) }}。实际生效的解码器以视频舞台底部状态栏为准。</div></div></div>
+          <div class="diag-box glass bili-diag">
+            <div class="acct-title"><Gauge :size="15" /> 最近一次 B 站取流诊断</div>
+            <template v-if="biliDiag">
+              <div class="diag-headline">{{ biliClarityHeadline(biliDiag) }}</div>
+              <div v-for="(ln, i) in biliDiagLines" :key="i" class="muted diag-note">{{ ln }}</div>
+            </template>
+            <div v-else class="muted diag-note">还没有 B 站播放记录。打开任意 B 站视频后，这里会列出本次接口实际送达的档位、正在播放的分辨率，以及为何没有取到 4K/HDR/8K 等更高档位（例如上限、未登录或账号权益不足）。</div>
+          </div>
+          <div class="diag-box glass">
+            <div class="row gap-8" style="justify-content:space-between;flex-wrap:wrap"><div class="acct-title"><Activity :size="15" /> 视频播放诊断（最近打开的文件）</div><div class="row gap-8"><button class="btn sm" :disabled="diagBusy" @click="loadMpvDiag"><LoaderCircle v-if="diagBusy" :size="13" class="spin" /><RefreshCw v-else :size="13" /> {{ diagBusy ? '读取中…' : (diag ? '刷新诊断' : '查看当前解码状态与日志') }}</button></div></div>
+            <div v-if="diagError" class="muted diag-note">{{ diagError }}</div>
+            <template v-else-if="diag">
+              <div class="diag-headline">{{ diagHeadline(diag) }}</div>
+              <div class="muted diag-note">请求 hwdec：{{ diag.hwdec || '—' }} · 实际解码：{{ diag.hwdecCurrent || '—' }} · video-sync：{{ diag.videoSync || '—' }} · 输出：{{ diag.vo || '—' }} · 解码丢帧 {{ diag.decoderDrops }} / 显示丢帧 {{ diag.voDrops }}</div>
+              <div class="muted diag-note">最近 mpv 日志共 {{ diag.lines.length }} 行，筛选出与解码/VO/错误相关的最近 {{ summarizeDiagLines(diag.lines).length }} 行（用于查看硬解选用或回退软解的原因）。</div>
+              <pre v-if="summarizeDiagLines(diag.lines).length" class="diag-log mono">{{ summarizeDiagLines(diag.lines).join('\n') }}</pre>
+              <div v-else class="muted diag-note">最近日志中没有与解码/VO/错误相关的行。</div>
+            </template>
+            <div v-else class="muted diag-note">播放视频后点击上方按钮，可查看当前实际使用的解码后端（如 d3d11va、d3d11va-copy、no 软解）、是否启用显示同步、分辨率/帧率/丢帧，以及与硬解/回退相关的最近 mpv 日志。诊断数据仅在内存中保留最近约 400 行，不会上传或写入磁盘。</div>
+          </div>
           <div class="note glass"><ShieldCheck :size="16" /><div><b>合规声明</b><p class="muted">WPlayer 仅播放当前账号与接口正常返回的内容，不提供付费墙绕过、版权规避或 DRM 破解。在线平台接口可能随时调整，若遇风控请稍后重试或使用本地曲库。</p></div></div>
         </section>
 
@@ -162,8 +348,8 @@ async function clearAudioCache() {
             <label v-if="dlStyle.bg === 'solid'" class="dl-style-row"><span>卡片颜色</span><input type="color" v-model="dlStyle.bgColor" /></label>
             <label class="dl-style-row"><span>文字不透明度 <b>{{ Math.round(dlStyle.opacity * 100) }}%</b></span><input type="range" min="0.25" max="1" step="0.05" v-model.number="dlStyle.opacity" /></label>
             <label class="dl-style-row"><span>字号缩放 <b>{{ Math.round(dlStyle.scale * 100) }}%</b></span><input type="range" min="0.6" max="1.8" step="0.05" v-model.number="dlStyle.scale" /></label>
-            <label class="dl-style-row"><span>主色（渐变尾色）</span><input type="color" v-model="dlStyle.accent" /></label>
-            <label class="dl-style-row"><span>辅色</span><input type="color" v-model="dlStyle.accentB" /></label>
+            <label class="dl-style-row"><span>主色（渐变尾色）</span><input type="color" :value="dlStyle.accent" @input="setDlAccent('accent', ($event.target as HTMLInputElement).value)" /></label>
+            <label class="dl-style-row"><span>辅色</span><input type="color" :value="dlStyle.accentB" @input="setDlAccent('accentB', ($event.target as HTMLInputElement).value)" /></label>
             <div class="dl-style-checks"><label><input type="checkbox" v-model="dlStyle.translation" /> 显示翻译</label><label><input type="checkbox" v-model="dlStyle.showNext" /> 显示下一句</label><label><input type="checkbox" v-model="dlStyle.stroke" /> 文字描边阴影</label><label><input type="checkbox" v-model="dlStyle.bold" /> 加粗歌词</label></div>
             <div class="row gap-8 wrap" style="margin-top:8px"><button class="btn sm primary" @click="saveLyricsStyle"><Save :size="13" /> 保存并应用到桌面歌词</button><button class="btn sm" @click="resetLyricsStyle"><Eraser :size="13" /> 恢复默认</button><button class="btn sm" @click="player.toggleDesktopLyrics()"><MonitorUp :size="13" /> {{ player.lyricsWindowOpen ? '关闭桌面歌词' : '打开桌面歌词' }}</button></div>
             <div class="muted small" style="margin-top:8px">桌面歌词窗口中也可双击歌词打开同样的设置面板；锁定后鼠标穿透，可通过托盘菜单「解锁 / 锁定桌面歌词」或快捷键 Alt+Shift+U 解锁，也可在设置页直接关闭后重新打开。</div>
@@ -257,6 +443,10 @@ async function clearAudioCache() {
 .acct-desc { font-size: 12px; margin-top: 2px; }
 .btn.bili { background: linear-gradient(110deg, #00c8ff, #fb7299); color: #06121f; }
 .select { height: 36px; padding: 0 12px; border-radius: 12px; background: var(--glass-2); border: 1px solid var(--glass-stroke); color: var(--text-hi); outline: none; cursor: pointer; font-size: 13px; }
+.diag-box { padding: 12px 14px; border-radius: 16px; margin-bottom: 10px; display: flex; flex-direction: column; gap: 8px; }
+.diag-headline { font-size: 13px; font-weight: 650; color: var(--text-hi); }
+.diag-note { font-size: 12px; line-height: 1.65; }
+.diag-log { margin: 0; padding: 10px 12px; border-radius: 12px; max-height: 240px; overflow: auto; font-size: 11px; line-height: 1.6; color: #cfe3ff; background: rgba(4, 10, 22, 0.6); border: 1px solid var(--glass-stroke); white-space: pre-wrap; word-break: break-word; user-select: text; }
 .select option { background: #10162e; }
 .note { display: flex; gap: 10px; padding: 14px 16px; border-radius: 16px; margin-top: 16px; font-size: 12.5px; line-height: 1.7; }
 .note :deep(svg) { color: var(--accent-a); flex-shrink: 0; margin-top: 2px; }
@@ -314,4 +504,27 @@ async function clearAudioCache() {
 .dl-style-checks { display: flex; flex-wrap: wrap; gap: 8px 18px; font-size: 12.5px; color: var(--text-mid); }
 .dl-style-checks label { display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .dl-style-checks input { accent-color: var(--accent-a); }
+
+.video-bookmarks { margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--glass-stroke); }
+.vb-head { display: flex; gap: 16px; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; }
+.vb-head h3 { margin: 0 0 6px; font-size: 15px; font-weight: 700; }
+.vb-head p { margin: 0; font-size: 12px; line-height: 1.7; max-width: 650px; }
+.vb-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vb-list { margin-top: 12px; display: flex; flex-direction: column; gap: 6px; }
+.vb-row { display: grid; grid-template-columns: minmax(140px, 1.4fr) auto auto auto; align-items: center; gap: 10px; padding: 8px 10px; border-radius: 12px; background: var(--glass-1); font-size: 12px; }
+.vb-id { color: var(--text-mid); }
+.vb-time { color: var(--text-hi); white-space: nowrap; }
+.vb-updated { font-size: 11px; white-space: nowrap; }
+.vb-more { margin-top: 4px; font-size: 11.5px; }
+.vb-empty { margin-top: 12px; font-size: 12px; }
+.vb-actions .btn.danger { border-color: #ff7b72; color: #ffb4ad; }
+
+.vb-tools { display: flex; align-items: center; gap: 8px; margin-top: 12px; flex-wrap: wrap; }
+.vb-search { flex: 1; min-width: 180px; height: 30px; font-size: 12px; }
+.vb-kind { display: inline-flex; gap: 4px; }
+.vb-kind button { font-size: 11.5px; padding: 4px 10px; border-radius: 99px; border: 1px solid var(--glass-stroke); background: var(--glass-1); color: var(--text-mid); cursor: pointer; }
+.vb-kind button.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 45%, transparent); }
+.vb-match { font-size: 11.5px; white-space: nowrap; }
+.vb-more-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 4px; }
+.vb-clear-filter { margin-left: 8px; }
 </style>

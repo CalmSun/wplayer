@@ -7,6 +7,8 @@ export interface MediaItem {
   title: string; subtitle: string; artists?: Artist[]; album?: string | null;
   coverUrl?: string | null; durationMs: number; badges: string[];
   nativeId?: string | null; cid?: number | null; aid?: number | null; webUrl?: string | null; localPath?: string | null;
+  /** Present only for Bilibili PGC bangumi episodes (played via the pgc playurl endpoint). */
+  bangumiEpId?: number | null; bangumiSeasonId?: number | null;
 }
 export interface Track {
   id: string; title: string; artist: string; album: string; albumArtist: string; genre: string;
@@ -15,6 +17,8 @@ export interface Track {
   cover?: string | null; addedAt: number; playCount: number; lastPlayedAt?: number | null;
 }
 export interface VideoItem { id: string; title: string; filePath: string; fileSize: number; durationMs: number; format: string; addedAt: number; playCount: number; lastPlayedAt?: number | null }
+/** A persisted listening snapshot; counted=false is reserved for non-play checkpoints. */
+export interface ListeningEntry { id: number; itemId: string; title: string; subtitle: string; album?: string | null; coverUrl?: string | null; source: 'local' | 'netease' | 'bilibili'; kind: 'audio' | 'video'; durationMs: number; positionMs: number; playedAt: number; counted: boolean }
 export interface AlbumSummary { name: string; artist: string; cover?: string | null; year?: number | null; trackCount: number; durationMs: number }
 export interface ArtistSummary { name: string; trackCount: number; albumCount: number; cover?: string | null }
 export interface Playlist { id: string; name: string; description: string; cover?: string | null; createdAt: number; updatedAt: number; trackCount: number }
@@ -22,18 +26,26 @@ export interface PlayEntry { trackId: string; title: string; itemJson: string; a
 export interface ScanReport { audioAdded: number; videoAdded: number; removed: number; skipped: number }
 export interface AudioStatus { state: 'idle' | 'loading' | 'playing' | 'paused' | 'stopped' | 'ended' | 'error'; positionMs: number; durationMs: number; volume: number; trackId?: string | null }
 export interface LyricWord { startMs: number; endMs: number; text: string }
-export interface LyricLine { startMs: number; endMs?: number | null; text: string; translation?: string | null; romanization?: string | null; words: LyricWord[] }
+export interface LyricLine { startMs: number; endMs?: number | null; text: string; translation?: string | null; romanization?: string | null; words: LyricWord[]; /** True when `words` were spread across characters from line timestamps (LRC) rather than real YRC word timings. */ wordsEstimated?: boolean }
 export interface Lyrics { synced: boolean; lines: LyricLine[]; raw?: string | null; provider?: string | null; instrumental: boolean }
 export interface ResolvedAudio { item: MediaItem; url: string; headers: [string, string][]; quality: string; trial: boolean; restricted: boolean; reason?: string | null }
 export interface NeteaseAccount { uid: number; nickname: string; avatarUrl: string; vipType: number }
-export interface PlaylistInfo { id: number; name: string; coverUrl: string; description: string; trackCount: number; playCount: number; creator: string; updateFrequency: string }
-export interface NeComment { id: string; user: string; avatar: string; content: string; likedCount: number; timeMs: number; repliedUser?: string | null }
+export interface ChartPreview { name: string; artist: string }
+export interface PlaylistInfo { id: number; name: string; coverUrl: string; description: string; trackCount: number; playCount: number; creator: string; updateFrequency: string; specialType?: number; ownerId?: number; subscribed?: boolean | null; topTracks?: ChartPreview[] }
+export interface NeComment { id: string; user: string; avatar: string; content: string; likedCount: number; timeMs: number; repliedUser?: string | null; repliedCount?: number; location?: string; beReplied?: string | null; liked?: boolean }
 export interface CloudSong { item: MediaItem; songId: number; fileName: string; fileSize: number; level?: string; addedAt?: number }
 export interface BiliNav { loggedIn: boolean; uname: string; mid: number; face: string; level: number }
 export interface StreamInfo { url: string; backupUrls: string[]; codecs: string; codecid: number; mimeType: string; width: number; height: number; bandwidth: number; id: number; frameRate: string }
-export interface PlayInfo { quality: number; acceptQuality: number[]; acceptDesc: string[]; videos: StreamInfo[]; audios: StreamInfo[]; progressive: StreamInfo[] }
+export interface BiliServedTierInfo { qn: number; label: string; width: number; height: number; bandwidth: number; frameRate: string }
+export interface PlayInfo { quality: number; acceptQuality: number[]; acceptDesc: string[]; videos: StreamInfo[]; audios: StreamInfo[]; progressive: StreamInfo[]; /** All distinct DASH tiers delivered in the raw response before manual/cap narrowing. */ servedTiers?: BiliServedTierInfo[] }
 export interface Danmaku { timeMs: number; mode: number; color: number; fontSize: number; text: string }
 export interface QualityOption { qn: number; label: string; sizeMb: string; mime: string }
+export interface BangumiEpisode { seasonId: number; episodeId: number; title: string; pubIndex: string; pubTime: string; pubTs: number; cover: string; squareCover: string; delay: number; delayReason: string; plays: string; follows: string }
+export interface BangumiDay { date: string; dateTs: number; dayOfWeek: number; isToday: boolean; episodes: BangumiEpisode[] }
+export interface BangumiIndexItem { seasonId: number; mediaId: number; title: string; subtitle: string; cover: string; indexShow: string; badge: string; score: string; order: string; seasonType: number }
+export interface BangumiIndexPage { items: BangumiIndexItem[]; page: number; pageSize: number; total: number; hasNext: boolean }
+export interface BangumiEpisodeDetail { id: number; aid: number; bvid: string; cid: number; title: string; longTitle: string; durationMs: number; cover: string; pubTime: number; badge: string; showTitle: string }
+export interface BangumiDetail { seasonId: number; title: string; cover: string; evaluate: string; ratingScore: number; ratingCount: number; areas: string[]; styles: string[]; newEp: string; publish: string; views: number; followText: string; episodes: BangumiEpisodeDetail[] }
 export interface SubtitleInfo { lan: string; lanDoc: string; url: string }
 export interface VideoDetail { item: MediaItem; aid: number; desc: string; pages: { cid: number; page: number; title: string; durationMs: number }[] }
 export interface QrSession { key: string; url: string }
@@ -41,16 +53,26 @@ export interface QrStatus { code: number; message: string; loggedIn: boolean; ac
 export interface BiliQr { url: string; key: string }
 export interface BiliQrPoll { code: number; message: string; loggedIn: boolean }
 export interface AppInfo { version: string; dataDir: string; platform: string; arch: string; prefs: Record<string, unknown> }
+export type DownloadLyricsStatus = 'saved' | 'none' | 'failed'
+export interface SavedDownload { path: string; lyricsStatus: DownloadLyricsStatus; lyricsWarning?: string | null }
+export interface DownloadProgress { done: number; total: number; name: string; status: 'downloading' | 'ok' | 'failed'; lyricsStatus?: DownloadLyricsStatus; lyricsWarning?: string | null; runId?: number }
+export interface DownloadFailure { songId: number; name: string; error: string }
+export interface BatchDownloadResult { ok: number; failed: DownloadFailure[]; paths: string[]; cancelled?: boolean; total?: number; processed: number; lyricsSaved: number; lyricsNone: number; lyricsFailed: number; lyricsWarnings: { name: string; error: string }[] }
 
 // ── v0.2: comments / social / desktop extras / EQ ───────────────────────
 export interface NeCommentPage { hot: NeComment[]; comments: NeComment[]; total: number; more: boolean; moreHot: boolean; cursor: string }
-export interface BiliReply { id: number; user: string; avatar: string; content: string; liked: number; likedSelf: boolean; timeMs: number; location: string; replies: number; isUp: boolean }
+export interface BiliReply { id: number; user: string; avatar: string; content: string; liked: number; likedSelf: boolean; timeMs: number; location: string; replies: number; isUp: boolean; /** Optional https picture attachments from the comment (`content.pictures[]`). */ pictures?: string[] }
 export interface BiliCommentPage { hot: BiliReply[]; replies: BiliReply[]; total: number; more: boolean; cursor: string }
+export interface BiliSearchPage { items: MediaItem[]; page: number; pageSize: number; total: number; totalPages: number; nextPage: number | null }
+export interface BiliFavoriteItemsPage { items: MediaItem[]; page: number; pageSize: number; hasMore: boolean; total: number; nextPage: number | null }
+export interface BiliPopularPage { items: MediaItem[]; page: number; pageSize: number; noMore: boolean; nextPage: number | null }
+export interface BiliViewPoint { kind: number; fromSec: number; toSec: number; content: string; imgUrl: string }
+export interface BiliUserVideosPage { items: MediaItem[]; page: number; pageSize: number; total: number; totalPages: number; nextPage: number | null }
 export interface FavFolder { id: number; title: string; mediaCount: number }
 export interface UserSummary { mid: number; uname: string; face: string; sign: string }
 export interface UpdateInfo { current: string; latest?: string; hasUpdate?: boolean; url?: string; assetUrl?: string; notes?: string; publishedAt?: string; error?: string }
 export interface EqState { freqs: number[]; gains: number[]; preamp: number; enabled: boolean }
-export interface MpvState { available: boolean; active: boolean; positionMs: number; durationMs: number; paused: boolean; ended: boolean; hwdec: string; vo: string; videoW: number; videoH: number; fps: number; droppedFrames: number; subtitle: string; tracks: { id: number; kind: string; title: string; lang: string; selected: boolean; external: boolean; codec: string }[] }
+export interface MpvState { available: boolean; active: boolean; positionMs: number; durationMs: number; paused: boolean; ended: boolean; hwdec: string; vo: string; videoW: number; videoH: number; fps: number; droppedFrames: number; voDroppedFrames?: number; displaySyncActive?: boolean; displayFps?: number; subtitle: string; tracks: { id: number; kind: string; title: string; lang: string; selected: boolean; external: boolean; codec: string }[]; loadSeq?: number; fileLoaded?: boolean; audioReady?: boolean }
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
 
 async function core(): Promise<typeof import('@tauri-apps/api/core')> { return import('@tauri-apps/api/core') }
@@ -67,16 +89,21 @@ export const api = {
   savePrefs: (prefs: Record<string, unknown>) => invoke<void>('save_prefs', { prefs }),
   openExternal: (url: string) => invoke<void>('open_external', { url }),
   fetchCover: (url: string, referer?: string) => invoke<string>('fetch_cover', { url, referer }),
-  proxyUrl: (url: string, referer?: string) => invoke<string>('proxy_url', { url, referer }),
+  proxyUrl: (url: string, referer?: string, backups?: string[]) => invoke<string>('proxy_url', { url, referer, backups }),
 
   // local
   tracks: () => invoke<Track[]>('library_tracks'),
+  embeddedLyrics: (id: string) => invoke<Lyrics | null>('library_embedded_lyrics', { id }),
   videos: () => invoke<VideoItem[]>('library_videos'),
   albums: () => invoke<AlbumSummary[]>('library_albums'),
   artists: () => invoke<ArtistSummary[]>('library_artists'),
   scan: (folders: string[]) => invoke<ScanReport>('library_scan', { folders }),
   scanConfigured: () => invoke<ScanReport>('library_scan_configured'),
   markPlayed: (id: string, kind: 'audio' | 'video') => invoke<void>('library_mark_played', { id, kind }),
+  historyNotePlayback: (item: MediaItem) => invoke<void>('history_note_playback', { item }),
+  historyNoteVideo: (id: string, loadSeq: number) => invoke<boolean>('history_note_video', { id, loadSeq }),
+  listeningHistory: (limit = 200) => invoke<ListeningEntry[]>('listening_history', { limit }),
+  listeningClear: () => invoke<number>('listening_clear'),
   setVideoDuration: (id: string, durationMs: number) => invoke<void>('library_set_video_duration', { id, durationMs }),
 
   // playlists
@@ -86,13 +113,16 @@ export const api = {
   playlistItems: (id: string) => invoke<PlayEntry[]>('playlist_items', { id }),
   playlistAdd: (id: string, item: MediaItem) => invoke<void>('playlist_add', { id, item }),
   playlistRemove: (id: string, position: number) => invoke<void>('playlist_remove', { id, position }),
+  playlistReorder: (id: string, from: number, to: number) => invoke<void>('playlist_reorder', { id, from, to }),
+  playlistRename: (id: string, name: string) => invoke<void>('playlist_rename', { id, name }),
 
   // audio engine
   audioLoad: (path: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number) => invoke<void>('audio_load', { path, trackId, autoplay, startMs, durationMs }),
-  audioLoadUrl: (url: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number, ext = 'mp3') => invoke<string>('audio_load_url', { url, trackId, autoplay, startMs, durationMs, ext }),
-  audioCacheGet: (trackId: string, ext = 'mp3') => invoke<string | null>('audio_cache_get', { trackId, ext }),
+  audioLoadUrl: (url: string, trackId: string, autoplay: boolean, startMs: number, durationMs?: number, ext = 'mp3', cacheKey?: string) => invoke<string>('audio_load_url', { url, trackId, autoplay, startMs, durationMs, ext, cacheKey: cacheKey ?? null }),
+  /** Look up a cached track; omit `ext` to accept any known container (mp3/flac/ogg/wav/m4a). */
+  audioCacheGet: (trackId: string, ext?: string, cacheKey?: string) => invoke<string | null>('audio_cache_get', { trackId, ext: ext ?? null, cacheKey: cacheKey ?? null }),
   audioCacheClear: () => invoke<number>('audio_cache_clear'),
-  audioCacheEnsure: (url: string, trackId: string, ext = 'mp3') => invoke<string>('audio_cache_ensure', { url, trackId, ext }),
+  audioCacheEnsure: (url: string, trackId: string, ext = 'mp3', cacheKey?: string) => invoke<string>('audio_cache_ensure', { url, trackId, ext, cacheKey: cacheKey ?? null }),
   audioPlay: () => invoke<void>('audio_play'),
   audioPause: () => invoke<void>('audio_pause'),
   audioToggle: () => invoke<void>('audio_toggle'),
@@ -116,10 +146,17 @@ export const api = {
   mpvAudioAdd: (url: string) => invoke<void>('mpv_audio_add', { url }),
   mpvLoadDanmaku: (ass: string) => invoke<void>('mpv_load_danmaku', { ass }),
   mpvSetOption: (name: string, value: string) => invoke<void>('mpv_set_option', { name, value }),
+  mpvSetHwdec: (mode: string) => invoke<void>('mpv_set_hwdec', { mode }),
+  mpvGetHwdec: () => invoke<string>('mpv_get_hwdec'),
+  mpvSetVideoSync: (mode: string) => invoke<void>('mpv_set_video_sync', { mode }),
+  mpvGetVideoSync: () => invoke<string>('mpv_get_video_sync'),
+  mpvDiag: () => invoke<import('@/lib/mpvDiagnostics').MpvDiagInfo>('mpv_diag'),
   mpvStop: () => invoke<void>('mpv_stop'),
+  mpvSnapshot: () => invoke<string>('mpv_snapshot'),
   // netease
   neSearch: (keywords: string, limit = 30, offset = 0) => invoke<MediaItem[]>('ne_search', { keywords, limit, offset }),
   neHotSearch: () => invoke<string[]>('ne_hot_search'),
+  neSimilarSongs: (songId: number, limit = 10, offset = 0) => invoke<MediaItem[]>('ne_similar_songs', { id: songId, limit, offset }),
   neSongUrl: (id: number, quality = 'exhigh') => invoke<ResolvedAudio>('ne_song_url', { id, quality }),
   neLyric: (id: number) => invoke<Lyrics>('ne_lyric', { id }),
   neToplist: () => invoke<PlaylistInfo[]>('ne_toplist'),
@@ -140,34 +177,44 @@ export const api = {
   neCloudAll: () => invoke<CloudSong[]>('ne_cloud_all'),
   neUserDetail: (uid: number) => invoke<Record<string, any>>('ne_user_detail', { uid }),
   neLikedSongs: (uid: number) => invoke<MediaItem[]>('ne_liked_songs', { uid }),
-  neDownload: (songId: number, quality = 'exhigh', name?: string) => invoke<string>('ne_download', { songId, quality, name }),
+  neDownload: (songId: number, quality = 'exhigh', name?: string) => invoke<SavedDownload>('ne_download', { songId, quality, name }),
   neDownloadDirGet: () => invoke<string>('ne_download_dir_get'),
   neDownloadDirSet: (dir: string) => invoke<string>('ne_download_dir_set', { dir }),
   neDownloadPickDir: () => invoke<string>('ne_download_pick_dir'),
   neDownloadCancel: () => invoke<void>('ne_download_cancel'),
-  neDownloadBatch: (items: { songId: number; name?: string }[], quality = 'exhigh') => invoke<{ ok: number; failed: { songId: number; name: string; error: string }[]; paths: string[]; cancelled?: boolean; total?: number }>('ne_download_batch', { items, quality }),
+  neDownloadBatch: (items: { songId: number; name?: string }[], quality = 'exhigh', runId?: number) => invoke<BatchDownloadResult>('ne_download_batch', { request: { items, quality, runId } }),
   neUserPlaylists: (uid: number, limit = 50, offset = 0) => invoke<PlaylistInfo[]>('ne_user_playlists', { uid, limit, offset }),
   neCommentsPage: (id: number, limit = 20, offset = 0) => invoke<NeCommentPage>('ne_comments_page', { id, limit, offset }),
-  neCommentsLatest: (id: number, limit = 20, offset = 0, beforeTime = 0) => invoke<NeCommentPage>('ne_comments_latest', { id, limit, offset, beforeTime }),
+  neCommentsLatest: (id: number, limit = 20, offset = 0) => invoke<NeCommentPage>('ne_comments_latest', { id, limit, offset }),
   neCommentLike: (songId: number, commentId: string, like: boolean) => invoke<void>('ne_comment_like', { songId, commentId, like }),
 
   // bilibili
   biliPopular: (limit = 24) => invoke<MediaItem[]>('bili_popular', { limit }),
+  biliPopularPage: (page = 1, limit = 24) => invoke<BiliPopularPage>('bili_popular_page', { page, limit }),
   biliRanking: (limit = 24) => invoke<MediaItem[]>('bili_ranking', { limit }),
+  biliRankingFor: (rid = 0, limit = 24) => invoke<MediaItem[]>('bili_ranking_for', { rid, limit }),
   biliSearch: (keyword: string, limit = 24, page = 1) => invoke<MediaItem[]>('bili_search', { keyword, limit, page }),
   biliSearchFiltered: (keyword: string, limit = 24, page = 1, order = '', duration = 0) => invoke<MediaItem[]>('bili_search_filtered', { keyword, limit, page, order, duration }),
+  biliSearchPage: (keyword: string, limit = 24, page = 1, order = '', duration = 0) => invoke<BiliSearchPage>('bili_search_page', { keyword, limit, page, order, duration }),
   biliFollow: (mid: number, follow: boolean) => invoke<void>('bili_follow', { mid, follow }),
   biliCoin: (aid: number, multiply = 1, alsoLike = false) => invoke<void>('bili_coin', { aid, multiply, alsoLike }),
   biliUserVideos: (mid: number, page = 1) => invoke<MediaItem[]>('bili_user_videos', { mid, page }),
+  biliUserVideosPage: (mid: number, page = 1) => invoke<BiliUserVideosPage>('bili_user_videos_page', { mid, page }),
   biliView: (bvid: string) => invoke<VideoDetail>('bili_view', { bvid }),
   biliPlayurl: (bvid: string, cid: number, qn = 80, progressive = false) => invoke<PlayInfo>('bili_playurl', { bvid, cid, qn, progressive }),
   biliQualities: (bvid: string, cid: number, preferred = 64) => invoke<QualityOption[]>('bili_qualities', { bvid, cid, preferred }),
   biliQualitiesFull: (bvid: string, cid: number, preferred = 80) => invoke<QualityOption[]>('bili_qualities_full', { bvid, cid, preferred }),
-  biliPlayurlCapped: (bvid: string, cid: number, qn = 80, cap = 0) => invoke<PlayInfo>('bili_playurl_capped', { bvid, cid, qn, cap }),
+  biliPlayurlCapped: (bvid: string, cid: number, qn = 127, cap = 0) => invoke<PlayInfo>('bili_playurl_capped', { bvid, cid, qn, cap }),
+  biliBangumiTimeline: () => invoke<BangumiDay[]>('bili_bangumi_timeline'),
+  biliBangumiIndex: (seasonType: number, page = 1, pagesize = 20, order = 2) => invoke<BangumiIndexPage>('bili_bangumi_index', { seasonType, page, pagesize, order }),
+  biliBangumiDetail: (seasonId: number) => invoke<BangumiDetail>('bili_bangumi_detail', { seasonId }),
+  biliBangumiPlayurl: (epId: number, qn = 80, cap = 0) => invoke<PlayInfo>('bili_bangumi_playurl', { epId, qn, cap }),
+  biliBangumiQualities: (epId: number, preferred = 80) => invoke<QualityOption[]>('bili_bangumi_qualities', { epId, preferred }),
   biliRcmd: (limit = 24) => invoke<MediaItem[]>('bili_rcmd', { limit }),
   biliDanmaku: (cid: number, durationMs = 0) => invoke<Danmaku[]>('bili_danmaku', { cid, durationMs }),
   biliSubtitles: (bvid: string, cid: number, aid: number) => invoke<SubtitleInfo[]>('bili_subtitles', { bvid, cid, aid }),
   biliSubtitle: (url: string) => invoke<Lyrics>('bili_subtitle', { url }),
+  biliViewPoints: (bvid: string, cid: number, aid: number) => invoke<BiliViewPoint[]>('bili_view_points', { bvid, cid, aid }),
   biliNav: () => invoke<BiliNav>('bili_nav'),
   biliQrGenerate: () => invoke<BiliQr>('bili_qr_generate'),
   biliQrPoll: (key: string) => invoke<BiliQrPoll>('bili_qr_poll', { key }),
@@ -183,6 +230,7 @@ export const api = {
   biliFavoriteFolderCreate: (title: string, description = '', isPrivate = false) => invoke<FavFolder>('bili_favorite_folder_create', { title, description, private: isPrivate }),
   biliFavoriteFolderDelete: (folderId: number) => invoke<void>('bili_favorite_folder_delete', { folderId }),
   biliFavoriteFolderItems: (folderId: number, page = 1, limit = 24) => invoke<MediaItem[]>('bili_favorite_folder_items', { folderId, page, limit }),
+  biliFavoriteFolderItemsPage: (folderId: number, page = 1, limit = 20) => invoke<BiliFavoriteItemsPage>('bili_favorite_folder_items_page', { folderId, page, limit }),
   biliFolderHasArchive: (mid: number, folderId: number, aid: number) => invoke<boolean>('bili_folder_has_archive', { mid, folderId, aid }),
   biliWatchLaterToggle: (aid: number, remove = false) => invoke<void>('bili_watch_later_toggle', { aid, remove }),
   biliIsInLater: (aid: number) => invoke<boolean>('bili_is_in_later', { aid }),

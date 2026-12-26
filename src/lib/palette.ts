@@ -5,6 +5,16 @@ export interface Palette { a: string; b: string; c: string; dominant: string }
 
 const FALLBACK: Palette = { a: '#3ef0c8', b: '#9d7bff', c: '#ff6fa8', dominant: '#10162e' }
 
+/** Sanitise a persisted or externally supplied palette to valid CSS colors with the fallback for missing slots. */
+export function normalizePalette(raw: unknown): Palette {
+  const r = raw && typeof raw === 'object' ? raw as Record<string, unknown> : {}
+  const color = (v: unknown, fallback: string): string => {
+    const t = typeof v === 'string' ? v.trim() : ''
+    return /^#[0-9a-fA-F]{3,8}$/.test(t) || /^hsla?\(\s*[\d.]+\s*[°,]?\s*[\d.]+%?\s*[°,]?\s*[\d.]+%?\s*(?:,\s*[\d.]+\s*)?\)$/.test(t) ? t : fallback
+  }
+  return { a: color(r.a, FALLBACK.a), b: color(r.b, FALLBACK.b), c: color(r.c, FALLBACK.c), dominant: color(r.dominant, FALLBACK.dominant) }
+}
+
 function rgbToHsl(r: number, g: number, b: number): [number, number, number] {
   r /= 255; g /= 255; b /= 255
   const max = Math.max(r, g, b), min = Math.min(r, g, b)

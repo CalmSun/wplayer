@@ -11,8 +11,9 @@
 //! - FFT plans and scratch buffers are allocated once and reused by the analyser.
 
 use std::fs::File;
-use std::io::BufReader;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -74,6 +75,8 @@ struct Shared {
 pub struct AudioEngine {
     shared: Arc<Shared>,
     tx: Arc<Mutex<Sender<Command>>>,
+    /// Bumped before async work so a slow resolve/download cannot overwrite a newer track or stop.
+    generation: Arc<AtomicU64>,
 }
 
 impl Default for AudioEngine {
@@ -93,9 +96,18 @@ impl AudioEngine {
             .name("wplayer-audio".into())
             .spawn(move || worker_loop(rx, worker_shared))
             .expect("spawn audio worker");
-        Self { shared, tx: Arc::new(Mutex::new(tx)) }
+        Self { shared, tx: Arc::new(Mutex::new(tx)), generation: Arc::new(AtomicU64::new(0)) }
+    }
+    /// Reserve a playback generation before beginning asynchronous work for a track.
+    pub fn next_generation(&self) -> u64 { self.generation.fetch_add(1, Ordering::AcqRel) + 1 }
+    /// Load only if this request is still the newest one; stopping bumps the generation too.
+    pub fn load_if_current(&self, req: AudioLoadRequest, generation: u64) {
+        let send = self.tx.lock().unwrap();
+        if self.generation.load(Ordering::Acquire) == generation { let _ = send.send(Command::Load(req)); }
     }
 
+    /// Latest reserved playback generation. Async loaders use this to avoid resetting state for a newer session.
+    pub fn generation(&self) -> u64 { self.generation.load(Ordering::Acquire) }
     pub fn status(&self) -> AudioStatus { self.shared.status.lock().unwrap().clone() }
     pub fn spectrum(&self) -> Vec<f32> { self.shared.spectrum.lock().unwrap().clone() }
     pub fn spectrum_version(&self) -> u64 { self.shared.spectrum_version.load(Relaxed) }
@@ -106,6 +118,8 @@ impl AudioEngine {
     pub fn pause(&self) { self.send(Command::Pause); }
     pub fn toggle(&self) { self.send(Command::Toggle); }
     pub fn stop(&self) { self.send(Command::Stop); }
+    /// Stops output and invalidates any earlier buffered/network load before it reaches the worker.
+    pub fn stop_and_invalidate(&self) { self.generation.fetch_add(1, Ordering::AcqRel); self.stop(); }
     pub fn seek(&self, ms: u64) { self.send(Command::Seek(ms)); }
     pub fn set_volume(&self, v: f32) { self.send(Command::SetVolume(v.clamp(0.0, 1.0))); }
 }
@@ -155,6 +169,20 @@ fn worker_loop(rx: Receiver<Command>, shared: Arc<Shared>) {
     }
 }
 
+/// Map leading file bytes to the decoder container hint rodio expects. Returns None for unknown magic
+/// so the caller can fall back to the file suffix.
+fn decoder_hint_from_magic(head: &[u8]) -> Option<String> {
+    if head.len() >= 4 && &head[0..4] == b"fLaC" { return Some("flac".into()); }
+    if head.len() >= 4 && &head[0..4] == b"OggS" { return Some("ogg".into()); }
+    if head.len() >= 12 && &head[0..4] == b"RIFF" && &head[8..12] == b"WAVE" { return Some("wav".into()); }
+    if head.len() >= 8 && &head[4..8] == b"ftyp" { return Some("mp4".into()); }
+    if head.len() >= 4 && &head[0..4] == b"FORM" { return Some("aiff".into()); }
+    if head.len() >= 3 && &head[0..3] == b"ID3" { return Some("mp3".into()); }
+    // MPEG audio frame sync (11 set bits) for raw MP3 streams without an ID3 tag.
+    if head.len() >= 2 && head[0] == 0xFF && (head[1] & 0xE0) == 0xE0 { return Some("mp3".into()); }
+    None
+}
+
 impl Worker {
     fn ensure_player(&mut self) -> Result<&Player, String> {
         if self.player.is_none() {
@@ -176,7 +204,7 @@ impl Worker {
             }
             Command::Play => {
                 if let Some(p) = &self.player {
-                    if self.shared.status.lock().unwrap().state == AudioState::Paused { p.play(); self.shared.status.lock().unwrap().state = AudioState::Playing; }
+                    if self.shared.status.lock().unwrap().state == AudioState::Paused && !p.empty() { p.play(); self.shared.status.lock().unwrap().state = AudioState::Playing; }
                 }
             }
             Command::Pause => {
@@ -191,6 +219,7 @@ impl Worker {
             Command::Stop => {
                 if let Some(p) = self.player.take() { p.stop(); }
                 if let Some(s) = self.sink.take() { drop(s); }
+                self.pending_seek_ms = None;
                 self.capture.clear();
                 self.duration_ms = 0;
                 let mut st = self.shared.status.lock().unwrap();
@@ -214,16 +243,27 @@ impl Worker {
     }
 
     fn load(&mut self, req: AudioLoadRequest) -> Result<(), String> {
-        let _ = self.ensure_player()?;
-        if let Some(p) = &self.player { p.stop(); }
+        // A paused/stale Player can keep `stopped` set and make the next append silent. Replace its output graph outright, opening the device once.
+        if let Some(p) = self.player.take() { p.stop(); }
+        if let Some(s) = self.sink.take() { drop(s); }
+        self.ensure_player()?;
+        self.pending_seek_ms = None; *self.shared.spectrum.lock().unwrap() = vec![0.0; SPECTRUM_BINS]; self.shared.spectrum_version.fetch_add(1, Relaxed);
         *self.shared.status.lock().unwrap() = AudioStatus { state: AudioState::Loading, position_ms: 0, duration_ms: req.duration_ms, volume: self.volume, track_id: Some(req.track_id.clone()) };
         self.capture.clear();
-        let file = File::open(&req.path).map_err(|e| format!("无法打开文件 {}: {e}", req.path))?;
+        let mut file = File::open(&req.path).map_err(|e| format!("无法打开文件 {}: {e}", req.path))?;
         let byte_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        let hint = std::path::Path::new(&req.path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
-        let hint = match hint.as_deref() { Some("m4a") => "mp4", Some("aif") => "aiff", Some(h) => h, None => "mp3" };
+        let mut magic = [0u8; 12];
+        let read = file.read(&mut magic).unwrap_or(0);
+        let _ = file.seek(SeekFrom::Start(0));
+        // Sniff the real container first: a cache file may carry a stale suffix (older builds always used .mp3,
+        // and services sometimes deliver FLAC/OGG/M4A bytes under an MP3 URL). The decoder hint must follow the bytes.
+        let hint = decoder_hint_from_magic(&magic[..read]).or_else(|| {
+            let ext = std::path::Path::new(&req.path).extension().and_then(|e| e.to_str()).map(|e| e.to_ascii_lowercase());
+            ext.map(|h| match h.as_str() { "m4a" => "mp4".to_string(), "aif" => "aiff".to_string(), other => other.to_string() }).or_else(|| Some("mp3".to_string()))
+        });
+        let hint_ref = hint.as_deref();
         // rodio 0.23 only seeks reliably when the decoder knows the byte length (MP3/VBR need it for duration and random access).
-        let builder = Decoder::builder().with_data(BufReader::new(file)).with_hint(hint);
+        let builder = Decoder::builder().with_data(BufReader::new(file)).with_hint(hint_ref.unwrap_or("mp3"));
         let builder = if byte_len > 0 { builder.with_byte_len(byte_len).with_seekable(true) } else { builder };
         let decoded = builder.build().map_err(|e| format!("无法解码 {}: {e}", req.path))?;
         let duration_ms = match decoded.total_duration() { Some(d) => d.as_millis() as u64, None => req.duration_ms };
@@ -235,8 +275,9 @@ impl Worker {
         let source = self.capture.wrap(tracked);
         if let Some(p) = &self.player {
             p.set_volume(self.volume);
-            if !req.autoplay { p.pause(); }
             p.append(source);
+            // Set the pause flag after appending; a paused callback may not have observed a pre-append pause.
+            if req.autoplay { p.play(); } else { p.pause(); }
         }
         let mut st = self.shared.status.lock().unwrap();
         st.duration_ms = duration_ms;
@@ -302,7 +343,8 @@ impl Capture {
     fn clear(&self) { if let Ok(mut f) = self.shared.frame.lock() { f.data.fill(0.0); f.seq = f.seq.wrapping_add(1); } }
     fn wrap<S: Source<Item = f32>>(&self, source: S) -> Tap<S> {
         let ch = self.shared.channels.load(Relaxed) as usize;
-        let eq = if eq_enabled() { Some(EqChain::new(self.shared.sample_rate.load(Relaxed) as f32)) } else { None };
+        // Always attach the filter chain. Enabling EQ in the panel must affect the current track, not only the next one.
+        let eq = Some(EqChain::new(self.shared.sample_rate.load(Relaxed) as f32));
         Tap { inner: source, capture: self.clone(), eq, counter: 0, acc: 0.0, pos: 0, ch: ch.max(1) }
     }
 }
@@ -315,11 +357,10 @@ impl<S: Iterator<Item = f32>> Iterator for Tap<S> {
     fn next(&mut self) -> Option<f32> {
         let mut v = self.inner.next()?;
         if let Some(eq) = self.eq.as_mut() {
-            if eq_enabled() {
-                self.counter = self.counter.wrapping_add(1);
-                if self.counter & 0x1ff == 0 { eq.refresh(self.capture.shared.sample_rate.load(Relaxed) as f32); }
-                v = eq.process(v);
-            }
+            self.counter = self.counter.wrapping_add(1);
+            // Refresh even while bypassed, so switching power on starts with current gains from the very first sample.
+            if self.counter & 0x1ff == 0 { eq.refresh(self.capture.shared.sample_rate.load(Relaxed) as f32); }
+            if eq_enabled() { v = eq.process(v); }
         }
         self.acc += v;
         self.pos += 1;
@@ -454,9 +495,152 @@ impl EqChain {
     }
 }
 
+/// A play counts once when the position has genuinely reached the threshold while playing.
+/// Pauses, seeks, loads and stops can never qualify by themselves. This is an explicit product
+/// policy (short files use a lower bar); it is not a codec-completion or scrobbling guarantee.
+#[derive(Debug, Clone)]
+pub struct ListeningMeter {
+    track_id: Option<String>,
+    duration_ms: u64,
+    listened_ms: u128,
+    last_tick: Option<Instant>,
+    qualified: bool,
+    threshold_ms: u64,
+}
+
+impl ListeningMeter {
+    pub fn new() -> Self { Self { track_id: None, duration_ms: 0, listened_ms: 0, last_tick: None, qualified: false, threshold_ms: 0 } }
+
+    /// Minimum foreground playback time for this duration. No credit for unknown/zero-length files.
+    pub fn threshold_for(duration_ms: u64) -> u64 {
+        if duration_ms == 0 { return u64::MAX; }
+        if duration_ms < 15_000 { return (duration_ms / 2).max(1); }
+        if duration_ms < 30_000 { return 10_000; }
+        if duration_ms < 60_000 { return 15_000; }
+        // Normally 30 seconds; longer files need up to 10% but never more than one minute.
+        (duration_ms / 10).max(30_000).min(60_000)
+    }
+
+    /// Start a fresh session for a newly loaded track; never carries a qualification across files.
+    pub fn begin(&mut self, track_id: Option<String>, duration_ms: u64) {
+        self.track_id = track_id; self.duration_ms = duration_ms; self.listened_ms = 0; self.last_tick = None; self.qualified = false;
+        self.threshold_ms = Self::threshold_for(duration_ms);
+    }
+
+    /// Feed real worker ticks with the monotonic clock and observed position/state.
+    /// Returns true exactly once for this session when the accumulated playing time qualifies.
+    pub fn observe(&mut self, now: Instant, position_ms: u64, duration_ms: u64, playing: bool) -> bool {
+        if duration_ms > 0 {
+            // Duration may only be discovered after the decoder opens. Reset only the threshold for the same track.
+            if self.duration_ms == 0 { self.duration_ms = duration_ms; self.threshold_ms = Self::threshold_for(duration_ms); }
+        }
+        if !playing { self.last_tick = None; return false; }
+        if let Some(last) = self.last_tick {
+            let elapsed = now.saturating_duration_since(last).as_millis();
+            // Ignore a stalled worker/clock or a tick arriving after a very long system suspension.
+            if elapsed > 0 && elapsed <= 500 && position_ms > 0 {
+                self.listened_ms = self.listened_ms.saturating_add(elapsed);
+                // Guard against impossible credits from a backend with a clock running far ahead.
+                let span = self.duration_ms.max(duration_ms) as u128;
+                if span > 0 { self.listened_ms = self.listened_ms.min(span); }
+            }
+        }
+        self.last_tick = Some(now);
+        if !self.qualified && self.track_id.is_some() && self.listened_ms >= self.threshold_ms as u128 {
+            self.qualified = true; return true;
+        }
+        false
+    }
+
+    /// Position observed after this session reached its qualification threshold, for a history snapshot.
+    pub fn qualified_position(&self, position_ms: u64) -> Option<u64> { if self.qualified { Some(position_ms.min(self.duration_ms.max(position_ms))) } else { None } }
+    pub fn is_qualified(&self) -> bool { self.qualified }
+}
+
+impl Default for ListeningMeter { fn default() -> Self { Self::new() } }
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn listening_meter_requires_actual_play_time_once_and_resets_per_track() {
+        let t0 = Instant::now();
+        let mut meter = ListeningMeter::new();
+        // Loaded paused: the tick alone never earns listening credit.
+        meter.begin(Some("local:1".into()), 180_000);
+        assert!(!meter.observe(t0 + Duration::from_secs(40), 0, 180_000, false));
+        assert_eq!(meter.listened_ms, 0);
+        // Small ticks while playing accumulate; clock jumps / stalled callbacks do not.
+        assert!(!meter.observe(t0 + Duration::from_millis(100), 100, 180_000, true));
+        assert!(!meter.observe(t0 + Duration::from_millis(200), 200, 180_000, true));
+        assert_eq!(meter.listened_ms, 100);
+        assert!(!meter.observe(t0 + Duration::from_secs(4), 4_000, 180_000, true));
+        assert_eq!(meter.listened_ms, 100);
+        // Paused ticks, even after a long wall-clock gap, add nothing.
+        assert!(!meter.observe(t0 + Duration::from_secs(25), 4_000, 180_000, false));
+        assert_eq!(meter.listened_ms, 100);
+        // Reaching threshold returns true once; subsequent playing does not re-fire. Resume ticks
+        // advance at a realistic 100 ms cadence (no synthetic leap over a long pause).
+        let t1 = t0 + Duration::from_secs(26);
+        let mut fired = false;
+        for i in 1..=310u64 {
+            let pos = 4_000 + i * 100;
+            let hit = meter.observe(t1 + Duration::from_millis(i * 100), pos, 180_000, true);
+            if i < 300 { assert!(!hit, "qualified too early at tick {i}"); } else { fired |= hit; }
+        }
+        assert!(fired, "qualification should fire when 30s of real ticks accumulate");
+        // Initial 100ms + 30.0s of resumed playing intervals + 0.9s in the last measured tick.
+        // The 25.8s paused gap is excluded; no qualification is awarded for merely loading/pausing.
+        assert_eq!(meter.listened_ms, 31_000);
+        assert!(meter.is_qualified()); assert_eq!(meter.qualified_position(35_000), Some(35_000));
+        assert!(!meter.observe(t1 + Duration::from_millis(31_100), 35_100, 180_000, true));
+        // Starting another track clears the qualification, even when it has the same duration.
+        meter.begin(Some("local:2".into()), 180_000);
+        assert!(!meter.is_qualified()); assert_eq!(meter.listened_ms, 0);
+        assert!(!meter.observe(t1 + Duration::from_millis(31_200), 100, 180_000, true));
+        assert!(!meter.is_qualified());
+    }
+
+    #[test]
+    fn listening_meter_short_tracks_and_invalid_durations_follow_policy() {
+        let t0 = Instant::now();
+        // A 2-second clip needs at least 1 second of real playing; a 20-second clip needs 10 seconds.
+        assert_eq!(ListeningMeter::threshold_for(2_000), 1_000);
+        assert_eq!(ListeningMeter::threshold_for(20_000), 10_000);
+        assert_eq!(ListeningMeter::threshold_for(45_000), 15_000);
+        assert_eq!(ListeningMeter::threshold_for(180_000), 30_000);
+        assert_eq!(ListeningMeter::threshold_for(0), u64::MAX);
+        let mut short = ListeningMeter::new(); short.begin(Some("local:short".into()), 2_000);
+        let mut fired = false;
+        for i in 1..=24u64 { fired |= short.observe(t0 + Duration::from_millis(i * 50), i * 50, 2_000, true); }
+        assert!(fired && short.is_qualified());
+        let mut unknown = ListeningMeter::new(); unknown.begin(Some("local:unknown".into()), 0);
+        assert!(!unknown.observe(t0, 1_000, 0, true));
+        assert!(!unknown.is_qualified());
+        // Unknown duration resolved later to a real value can still qualify on real ticks.
+        assert!(!unknown.observe(t0 + Duration::from_millis(100), 1_100, 20_000, true));
+        for i in 1..=100u64 { unknown.observe(t0 + Duration::from_millis(100 + i * 100), 1_100 + i * 100, 20_000, true); }
+        assert!(unknown.is_qualified());
+        // No track id: nothing is credited to an empty identity.
+        let mut empty = ListeningMeter::new(); empty.begin(None, 20_000);
+        for i in 1..=100u64 { assert!(!empty.observe(t0 + Duration::from_millis(i * 100), i * 100, 20_000, true)); }
+        assert!(!empty.is_qualified());
+    }
+
+    #[test]
+    fn decoder_hint_follows_file_magic_over_suffix() {
+        assert_eq!(decoder_hint_from_magic(b"fLaC\0\0\0").as_deref(), Some("flac"));
+        assert_eq!(decoder_hint_from_magic(b"OggS\0\x02").as_deref(), Some("ogg"));
+        assert_eq!(decoder_hint_from_magic(b"RIFF\0\0\0\0WAVEfmt ").as_deref(), Some("wav"));
+        assert_eq!(decoder_hint_from_magic(b"\0\0\0\x18ftypM4A ").as_deref(), Some("mp4"));
+        assert_eq!(decoder_hint_from_magic(b"FORM\0\0\0\0AIFF").as_deref(), Some("aiff"));
+        assert_eq!(decoder_hint_from_magic(b"ID3\x04\0").as_deref(), Some("mp3"));
+        assert_eq!(decoder_hint_from_magic(&[0xFF, 0xFB, 0x90, 0x64]).as_deref(), Some("mp3"));
+        // Unrecognised bytes fall back to the caller's suffix logic instead of being mislabelled.
+        assert_eq!(decoder_hint_from_magic(b"plain text"), None);
+        assert_eq!(decoder_hint_from_magic(&[]), None);
+    }
 
     #[test]
     fn engine_reports_idle_initially() {

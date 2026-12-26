@@ -5,11 +5,18 @@ import { X, Cloud, Tv, RefreshCw, Smartphone, ShieldCheck, LoaderCircle, CheckCi
 import { api } from '@/api'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
+import { modalEscapeAction } from '@/lib/modalKeys'
+import { backdropDismissAllowed, isOpeningRepeatedClick } from '@/lib/pickerBackdrop'
+import { isPlainEnterSubmit } from '@/lib/replySubmit'
 
 const props = defineProps<{ initialProvider: 'netease' | 'bilibili' }>()
 const emit = defineEmits<{ close: [] }>()
 const library = useLibraryStore()
 const player = usePlayerStore()
+// Account buttons mount this dialog under the pointer. Guard only that opening gesture, not ordinary clicks inside.
+const openedAt = performance.now()
+function onLoginBackdropDown() { if (backdropDismissAllowed(openedAt, performance.now())) emit('close') }
+function onOpeningRepeat(e: MouseEvent) { if (isOpeningRepeatedClick(e.detail, openedAt, performance.now())) { e.preventDefault(); e.stopPropagation() } }
 const provider = ref(props.initialProvider)
 const qrDataUrl = ref('')
 const qrKey = ref('')
@@ -101,6 +108,12 @@ async function pollBili() {
     if (pollFailures >= 3) { errorMsg.value = (e as Error).message || '登录状态查询失败'; statusText.value = '轮询登录状态失败，将继续重试' }
   }
 }
+function onPasswordKeydown(e: KeyboardEvent) {
+  // Enter that confirms an IME candidate belongs to text composition, not to submitting credentials.
+  if (!isPlainEnterSubmit(e)) return
+  e.preventDefault()
+  void phoneLogin()
+}
 async function phoneLogin() {
   if (!phone.value.trim() || !password.value) { errorMsg.value = '请输入手机号与密码'; return }
   busy.value = true; errorMsg.value = ''
@@ -115,8 +128,14 @@ async function phoneLogin() {
 function stopPoll() { if (pollTimer) { window.clearInterval(pollTimer); pollTimer = 0 } }
 watch(provider, () => { mode.value = 'qr'; void startQr() })
 watch(mode, (m) => { if (m === 'qr') { void startQr() } else if (m === 'cookie') { stopPoll() } })
-onMounted(() => { void startQr() })
-onBeforeUnmount(() => { generation++; stopPoll() })
+// Escape dismisses the dialog from anywhere inside it, including when focus is in the phone/password/Cookie inputs where the global shortcut handler only blurs the field. Capture phase prevents the app-level Escape handler from also acting on the page underneath.
+function onModalKey(e: KeyboardEvent) {
+  if (modalEscapeAction(e) !== 'close') return
+  e.preventDefault(); e.stopImmediatePropagation()
+  emit('close')
+}
+onMounted(() => { window.addEventListener('keydown', onModalKey, true); void startQr() })
+onBeforeUnmount(() => { generation++; stopPoll(); window.removeEventListener('keydown', onModalKey, true) })
 async function logout() {
   try {
     if (provider.value === 'netease') { await api.neLogout(); await library.refreshNeteaseAccount(); library.likedIds = []; player.toast('已退出网易云音乐，可重新扫码登录其他账号', 'success') }
@@ -130,7 +149,7 @@ const accountName = computed(() => provider.value === 'netease' ? library.neteas
 
 <template>
   <Teleport to="body">
-    <div class="login-backdrop" @pointerdown.self="emit('close')">
+    <div class="login-backdrop" @pointerdown.self="onLoginBackdropDown" @mousedown.capture="onOpeningRepeat" @mouseup.capture="onOpeningRepeat" @click.capture="onOpeningRepeat" @dblclick.capture="onOpeningRepeat">
       <div class="login glass-strong fade-up">
         <button class="icon-btn close-btn" @click="emit('close')"><X :size="18" /></button>
         <div class="login-head">
@@ -190,7 +209,7 @@ const accountName = computed(() => provider.value === 'netease' ? library.neteas
           </div>
           <div v-else class="phone-area">
             <div class="field"><Smartphone :size="16" /><input v-model="phone" class="input" placeholder="手机号" inputmode="numeric" autocomplete="username" /></div>
-            <div class="field"><ShieldCheck :size="16" /><input v-model="password" class="input" type="password" placeholder="密码" autocomplete="current-password" @keydown.enter="phoneLogin" /></div>
+            <div class="field"><ShieldCheck :size="16" /><input v-model="password" class="input" type="password" placeholder="密码" autocomplete="current-password" @keydown.enter="onPasswordKeydown" /></div>
             <button class="btn primary" :disabled="busy" @click="phoneLogin"><LoaderCircle v-if="busy" :size="15" class="spin" /> 登录</button>
             <p class="note muted">密码经 MD5 后加密传输，只发送给网易云官方接口，不会保存在本机。</p>
           </div>

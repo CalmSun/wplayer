@@ -4,6 +4,8 @@ import { SlidersHorizontal, X, RotateCcw, Power, Sparkles, Check } from 'lucide-
 import { api, isTauri } from '@/api'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
+import { normalizeEqGains, normalizeEqPreamp } from '@/lib/equalizer'
+import { backdropDismissAllowed } from '@/lib/pickerBackdrop'
 
 const player = usePlayerStore()
 const nav = useNavStore()
@@ -13,7 +15,14 @@ const gains = ref<number[]>(new Array(10).fill(0))
 const preamp = ref(0)
 const enabled = ref(localStorage.getItem('wplayer.eqEnabled') === '1')
 const preset = ref(localStorage.getItem('wplayer.eqPreset') || 'flat')
+const PREF_KEY = 'wplayer.eqPrefs.v1'
+function savedPrefs(): Partial<{ gains: number[]; preamp: number; enabled: boolean; preset: string }> | null {
+  try { const raw = JSON.parse(localStorage.getItem(PREF_KEY) || 'null'); if (!raw || typeof raw !== 'object') return null; const gains = Array.isArray(raw.gains) && raw.gains.length === 10 ? raw.gains.map(Number) : undefined; return { gains: gains?.every(Number.isFinite) ? gains : undefined, preamp: Number.isFinite(Number(raw.preamp)) ? Number(raw.preamp) : undefined, enabled: typeof raw.enabled === 'boolean' ? raw.enabled : undefined, preset: typeof raw.preset === 'string' ? raw.preset : undefined } } catch { return null }
+}
+function rememberPrefs() { try { localStorage.setItem(PREF_KEY, JSON.stringify({ gains: gains.value, preamp: preamp.value, enabled: enabled.value, preset: preset.value })) } catch { /* storage full */ } }
 let saveTimer = 0
+let syncing = false
+let dirtyWhileSyncing = false
 const presets: Record<string, { label: string; gains: number[]; preamp?: number }> = {
   flat: { label: '原声', gains: [0, 0, 0, 0, 0, 0, 0, 0, 0, 0] },
   pop: { label: '流行', gains: [-1, 1, 3, 4, 2, 0, -1, -1, 1, 2] },
@@ -39,25 +48,34 @@ function curvePath(values: number[], w = 560, h = 120): string {
 }
 const path = computed(() => curvePath(gains.value))
 const area = computed(() => path.value + ' L 560 120 L 0 120 Z')
-function push() { if (!isTauri()) return; window.clearTimeout(saveTimer); saveTimer = window.setTimeout(() => { api.eqSet(gains.value.map((g) => Math.round(g * 10) / 10), preamp.value, enabled.value).catch(() => {}) }, 60); localStorage.setItem('wplayer.eqGains', JSON.stringify(gains.value)); localStorage.setItem('wplayer.eqPreamp', String(preamp.value)); localStorage.setItem('wplayer.eqEnabled', enabled.value ? '1' : '0'); localStorage.setItem('wplayer.eqPreset', preset.value) }
-function onBand(i: number, v: number) { const g = [...gains.value]; g[i] = v; gains.value = g; preset.value = 'custom'; push() }
-function onPreamp(v: number) { preamp.value = v; push() }
+function syncEngine() { if (!isTauri()) return; window.clearTimeout(saveTimer); if (syncing) { dirtyWhileSyncing = true; return }; syncing = true; dirtyWhileSyncing = false; const snapshot = { gains: normalizeEqGains(gains.value), preamp: normalizeEqPreamp(preamp.value), enabled: enabled.value }; return api.eqSet(snapshot.gains, snapshot.preamp, snapshot.enabled).catch(() => {}).finally(() => { syncing = false; if (dirtyWhileSyncing) { dirtyWhileSyncing = false; void syncEngine() } }) }
+function push() { rememberPrefs(); if (!isTauri()) return; window.clearTimeout(saveTimer); saveTimer = window.setTimeout(() => { void syncEngine() }, 45) }
+function onBand(i: number, v: number) { if (i < 0 || i >= gains.value.length) return; const g = [...gains.value]; g[i] = normalizeEqGains(Object.assign(new Array(10).fill(0), g, { [i]: v }))[i]; gains.value = g; preset.value = 'custom'; push() }
+// Presets include their preamp (bass uses -4 dB); editing it produces a custom curve just like editing a band.
+function onPreamp(v: number) { preamp.value = normalizeEqPreamp(v); preset.value = 'custom'; push() }
 function applyPreset(key: string) { const p = presets[key]; if (!p) return; preset.value = key; gains.value = [...p.gains]; preamp.value = p.preamp ?? 0; enabled.value = true; push() }
 function togglePower() { enabled.value = !enabled.value; push() }
-function reset() { preset.value = 'flat'; gains.value = new Array(10).fill(0); preamp.value = 0; push() }
+function reset() { preset.value = 'flat'; gains.value = new Array(10).fill(0); preamp.value = 0; enabled.value = true; push() }
 function fmtDb(v: number) { return (v > 0 ? '+' : '') + v.toFixed(1) + ' dB' }
+// Record each open so the second press of a double-click on a toolbar opener cannot dismiss the panel it just opened.
+let openedAt = 0
+watch(() => player.eqOpen, (open) => { if (open) openedAt = performance.now() }, { immediate: true })
+function onBackdropDown() { if (backdropDismissAllowed(openedAt, performance.now())) { player.eqOpen = false; nav.bumpOverlay() } }
 onMounted(async () => {
-  try { const g = JSON.parse(localStorage.getItem('wplayer.eqGains') || 'null'); if (Array.isArray(g) && g.length === 10) gains.value = g; const p = Number(localStorage.getItem('wplayer.eqPreamp') || '0'); if (Number.isFinite(p)) preamp.value = p } catch { /* ignore */ }
-  if (isTauri()) { try { const st = await api.eqGet(); if (st.freqs?.length) freqs.value = st.freqs; gains.value = st.gains; preamp.value = st.preamp; enabled.value = st.enabled || localStorage.getItem('wplayer.eqEnabled') === '1' } catch { /* ignore */ } }
-  push()
+  // Apply the same persisted snapshot on every start (enabled is a real boolean, not server OR stale storage).
+  const saved = savedPrefs()
+  if (saved) { if (saved.gains) gains.value = normalizeEqGains(saved.gains); if (saved.preamp !== undefined) preamp.value = normalizeEqPreamp(saved.preamp); if (saved.enabled !== undefined) enabled.value = saved.enabled; if (saved.preset) preset.value = saved.preset }
+  else { try { const g = JSON.parse(localStorage.getItem('wplayer.eqGains') || 'null'); if (Array.isArray(g) && g.length === 10) gains.value = normalizeEqGains(g); preamp.value = normalizeEqPreamp(localStorage.getItem('wplayer.eqPreamp')); } catch { /* ignore */ } }
+  if (isTauri()) { try { const st = await api.eqGet(); if (st.freqs?.length) freqs.value = st.freqs; if (!saved) { gains.value = normalizeEqGains(st.gains); preamp.value = normalizeEqPreamp(st.preamp); enabled.value = st.enabled } else await syncEngine() } catch { /* ignore */ } }
+  rememberPrefs()
 })
-onBeforeUnmount(() => { window.clearTimeout(saveTimer) })
+onBeforeUnmount(() => { window.clearTimeout(saveTimer); saveTimer = 0 })
 </script>
 
 <template>
   <Teleport to="body">
     <Transition name="eq-pop">
-      <div v-if="player.eqOpen" class="eq-backdrop" @pointerdown.self="player.eqOpen = false; nav.bumpOverlay()">
+      <div v-if="player.eqOpen" class="eq-backdrop" @pointerdown.self="onBackdropDown">
         <section class="eq glass-strong">
           <header class="eq-head">
             <div class="eq-title"><span class="eq-orb"><SlidersHorizontal :size="17" /></span><div><div class="eyebrow mono">10-BAND GRAPHIC EQUALIZER</div><h3>声场均衡器</h3></div></div>
@@ -90,7 +108,7 @@ onBeforeUnmount(() => { window.clearTimeout(saveTimer) })
           </div>
           <footer class="eq-foot">
             <div class="eq-pre"><span class="muted">前级增益</span><input type="range" min="-12" max="6" step="0.5" :value="preamp" @input="onPreamp(Number(($event.target as HTMLInputElement).value))" /><span class="mono eq-pre-val">{{ fmtDb(preamp) }}</span></div>
-            <div class="muted eq-tip"><Sparkles :size="12" /> 10 段 RBJ 峰值滤波实时作用于 Rust 音频引擎，修改立即生效；重低音等预设自带前级衰减以防削波。</div>
+          <div class="muted eq-tip"><Sparkles :size="12" /> 10 段 RBJ 峰值滤波实时作用于 Rust 音频引擎（当前歌曲同样生效），设置会跨重启保留；预设自带前级衰减以防削波。</div>
           </footer>
         </section>
       </div>

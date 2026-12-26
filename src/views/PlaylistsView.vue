@@ -1,24 +1,58 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue'
+import { computed, onMounted, ref } from 'vue'
 import { Plus, ListMusic, Trash2, ArrowRight, LoaderCircle } from 'lucide-vue-next'
 import { api, isTauri } from '@/api'
 import { useLibraryStore } from '@/stores/library'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
+import { createEditQueue } from '@/lib/editQueue'
+import { isPlainEnterSubmit } from '@/lib/replySubmit'
+import { modalEscapeAction } from '@/lib/modalKeys'
 
 const library = useLibraryStore()
 const player = usePlayerStore()
 const nav = useNavStore()
 const creating = ref(false)
 const name = ref('')
-const busy = ref(false)
-onMounted(() => { if (isTauri()) void library.refresh() })
-async function create() {
-  const n = name.value.trim(); if (!n) return
-  busy.value = true
-  try { await api.playlistCreate(n); await library.refresh(); name.value = ''; creating.value = false; player.toast('歌单已创建', 'success') } catch (e) { player.toast((e as Error).message, 'error') } finally { busy.value = false }
+const edits = createEditQueue()
+const pending = ref(0)
+const busy = computed(() => pending.value > 0)
+async function runEdit<T>(work: () => Promise<T>): Promise<T> {
+  pending.value += 1
+  try { return await edits.run(work) } finally { pending.value -= 1 }
 }
-async function remove(id: string, n: string) { if (!confirm(`删除歌单「${n}」？此操作不会删除本地音乐文件。`)) return; try { await api.playlistDelete(id); await library.refresh(); player.toast('歌单已删除', 'success') } catch (e) { player.toast((e as Error).message, 'error') } }
+onMounted(() => { if (isTauri()) void library.refreshPlaylists() })
+async function create() {
+  const n = name.value.trim(); if (!n || busy.value) return
+  try {
+    await runEdit(async () => {
+      await api.playlistCreate(n)
+      await library.refreshPlaylists()
+    })
+    name.value = ''; creating.value = false; player.toast('歌单已创建', 'success')
+  } catch (e) { player.toast((e as Error).message || '创建歌单失败', 'error') }
+}
+function onCreateKeydown(e: KeyboardEvent) {
+  // Enter that confirms an IME candidate belongs to the text composition, not to playlist creation.
+  if (!isPlainEnterSubmit(e)) return
+  e.preventDefault()
+  void create()
+}
+function onCreateEscape(e: KeyboardEvent) {
+  // Escape while choosing an IME candidate cancels that candidate, not the unsaved creation form.
+  if (modalEscapeAction(e) !== 'close') return
+  if (!busy.value) creating.value = false
+}
+async function remove(id: string, n: string) {
+  if (busy.value || !window.confirm(`删除歌单「${n}」？此操作不会删除本地音乐文件。`)) return
+  try {
+    await runEdit(async () => {
+      await api.playlistDelete(id)
+      await library.refreshPlaylists()
+    })
+    player.toast('歌单已删除', 'success')
+  } catch (e) { player.toast((e as Error).message || '删除歌单失败', 'error') }
+}
 function open(p: any) { nav.go('playlist-detail', { playlistId: p.id, title: p.name }) }
 </script>
 
@@ -30,9 +64,9 @@ function open(p: any) { nav.go('playlist-detail', { playlistId: p.id, title: p.n
     </header>
 
     <div v-if="creating" class="create-bar glass fade-up">
-      <input v-model="name" class="input" placeholder="给歌单起个名字，例如「深夜极光」" maxlength="40" @keydown.enter="create" @keydown.esc="creating = false" />
+      <input v-model="name" class="input" placeholder="给歌单起个名字，例如「深夜极光」" maxlength="40" @keydown.enter="onCreateKeydown" @keydown.esc="onCreateEscape" />
       <button class="btn primary" :disabled="busy || !name.trim()" @click="create"><LoaderCircle v-if="busy" :size="14" class="spin" /><Plus v-else :size="15" /> 创建</button>
-      <button class="btn ghost" @click="creating = false">取消</button>
+      <button class="btn ghost" :disabled="busy" @click="creating = false">取消</button>
     </div>
 
     <div v-if="library.playlists.length" class="pl-grid">
@@ -44,14 +78,14 @@ function open(p: any) { nav.go('playlist-detail', { playlistId: p.id, title: p.n
         </div>
         <div class="pl-foot">
           <div class="grow" style="min-width:0"><div class="pl-name ellipsis">{{ p.name }}</div><div class="muted pl-meta">{{ p.trackCount }} 首 · {{ new Date(p.updatedAt).toLocaleDateString('zh-CN') }}</div></div>
-          <button class="icon-btn del" title="删除歌单" @click.stop="remove(p.id, p.name)"><Trash2 :size="15" /></button>
+          <button class="icon-btn del" title="删除歌单" :disabled="busy" @click.stop="remove(p.id, p.name)"><Trash2 :size="15" /></button>
         </div>
       </div>
     </div>
     <div v-else class="empty big-empty">
       <div class="empty-icon"><ListMusic :size="32" /></div>
       <h3>还没有自己的歌单</h3>
-      <p>新建一张歌单，然后在任意曲目卡片或列表上点击「加入队列 / 加入歌单」旁的菜单，把喜欢的本地曲目和在线歌曲收进来。</p>
+      <p>新建一张歌单，再在本地曲库或网易云歌曲行的操作区点击「加入歌单」，把喜欢的本地曲目和在线歌曲收进来。</p>
       <button class="btn primary" @click="creating = true"><Plus :size="16" /> 新建歌单</button>
     </div>
   </div>

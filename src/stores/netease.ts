@@ -14,6 +14,10 @@ export const useNeteaseStore = defineStore('netease', {
     tracksLoading: false,
     recommendSongs: [] as MediaItem[],
     likeList: [] as number[],
+    // Incremented for every playlist-detail request; an older response may never overwrite a newer selection.
+    detailSeq: 0,
+    chartsLoading: false,
+    chartsError: '',
   }),
   actions: {
     async init(force = false) {
@@ -31,8 +35,36 @@ export const useNeteaseStore = defineStore('netease', {
     },
     async openPlaylist(id: number) {
       if (!isTauri()) return
+      const seq = ++this.detailSeq
       this.tracksLoading = true; this.error = ''
-      try { const [info, tracks] = await api.nePlaylist(id); this.activePlaylist = info; this.activeTracks = tracks } catch (e) { this.error = (e as Error).message } finally { this.tracksLoading = false }
+      try {
+        let [info, tracks] = await api.nePlaylist(id)
+        if (seq !== this.detailSeq) return
+        // The SDK detail omits some chart metadata that the official chart list supplies.
+        // Fill only missing fields so a normal playlist keeps its own creator, description and cadence.
+        const catalog = this.toplists.find((c) => c.id === info.id)
+        if (catalog) {
+          info = {
+            ...info,
+            updateFrequency: info.updateFrequency || catalog.updateFrequency,
+            description: info.description || catalog.description,
+            topTracks: info.topTracks?.length ? info.topTracks : catalog.topTracks,
+          }
+        }
+        this.activePlaylist = info; this.activeTracks = tracks
+      } catch (e) { if (seq === this.detailSeq) this.error = (e as Error).message }
+      finally { if (seq === this.detailSeq) this.tracksLoading = false }
+    },
+    /** Refresh the official chart catalog and previews without discarding the loaded view on failure. */
+    async refreshCharts() {
+      if (!isTauri() || this.chartsLoading) return
+      this.chartsLoading = true; this.chartsError = ''
+      try {
+        const list = await api.neToplist()
+        if (list.length) this.toplists = list
+        else if (!this.toplists.length) this.chartsError = '榜单接口暂时没有返回数据'
+      } catch (e) { this.chartsError = (e as Error).message || '刷新榜单失败' }
+      finally { this.chartsLoading = false }
     },
     async loadRecommendSongs() {
       if (!isTauri()) return

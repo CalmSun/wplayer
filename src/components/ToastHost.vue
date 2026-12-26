@@ -21,6 +21,6 @@ const player = usePlayerStore()
 .toast.success :deep(svg) { color: var(--accent-a); }
 .toast.error :deep(svg) { color: #ff8a9c; }
 .toast.info :deep(svg) { color: var(--accent-b); }
-.toast-enter-active, .toast-leave-active { transition: all 0.3s var(--ease-spring); }
-.toast-enter-from, .toast-leave-to { opacity: 0; transform: translateY(-10px) scale(0.95); }
+.toast-enter-active { transition: opacity 0.2s ease, transform 0.2s ease; }
+.toast-enter-from { opacity: 0; transform: translateY(-10px) scale(0.95); }
 </style>

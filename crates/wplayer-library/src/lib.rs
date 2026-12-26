@@ -22,6 +22,9 @@ fn now_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
+/// Current Unix timestamp in milliseconds (used by host-side playback journaling).
+pub fn unix_ms_now() -> i64 { now_ms() }
+
 /// A local audio track.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -72,6 +75,16 @@ pub struct PlayEntry {
     pub item_json: String,
     pub added_at: i64,
     pub position: i64,
+}
+
+/// One listening entry. Unlike a provider-neutral MediaItem this snapshot survives file moves,
+/// library rescans and online-playback logouts; it is intentionally separate from "liked" or stats.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListeningEntry {
+    pub id: i64, pub item_id: String, pub title: String, pub subtitle: String, pub album: Option<String>,
+    pub cover_url: Option<String>, pub source: String, pub kind: String, pub duration_ms: u64,
+    pub position_ms: u64, pub played_at: i64, pub counted: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -136,8 +149,14 @@ impl Library {
                playlist_id TEXT NOT NULL, position INTEGER NOT NULL, track_id TEXT NOT NULL,
                title TEXT NOT NULL, item_json TEXT NOT NULL, added_at INTEGER NOT NULL,
                PRIMARY KEY (playlist_id, position));
+             CREATE TABLE IF NOT EXISTS play_history (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, item_id TEXT NOT NULL, title TEXT NOT NULL,
+               subtitle TEXT NOT NULL DEFAULT '', album TEXT, cover_url TEXT, source TEXT NOT NULL DEFAULT 'local',
+               kind TEXT NOT NULL DEFAULT 'audio', duration_ms INTEGER NOT NULL DEFAULT 0, position_ms INTEGER NOT NULL DEFAULT 0,
+               played_at INTEGER NOT NULL, counted INTEGER NOT NULL DEFAULT 1);
              CREATE INDEX IF NOT EXISTS idx_tracks_title ON tracks(title);
-             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);").map_err(sql_err)?;
+             CREATE INDEX IF NOT EXISTS idx_tracks_album ON tracks(album);
+             CREATE INDEX IF NOT EXISTS idx_play_history_time ON play_history(played_at DESC, id DESC);").map_err(sql_err)?;
         Ok(Self { conn: Mutex::new(conn) })
     }
 
@@ -304,6 +323,49 @@ impl Library {
         Ok(())
     }
 
+    /// Append a listening event. When `counted` is true the matching local library item's play counter is incremented atomically with the journal insert.
+    /// An entry with counted=false records a resume/checkpoint without claiming a completed or qualified play.
+    pub fn record_listening(&self, item: &wplayer_core::MediaItem, position_ms: u64, played_at: i64, counted: bool) -> Result<i64, WPlayerError> {
+        if item.id.trim().is_empty() { return Err(WPlayerError::InvalidInput("无效的媒体 ID".into())); }
+        let source = match item.source { wplayer_core::Source::Local => "local", wplayer_core::Source::Netease => "netease", wplayer_core::Source::Bilibili => "bilibili" };
+        let kind = match item.kind { wplayer_core::MediaKind::Audio => "audio", wplayer_core::MediaKind::Video => "video" };
+        let at = played_at.max(1);
+        // Embedded covers are already base64 data URIs in the local library (hundreds of KB each).
+        // A history list needs only a thumbnail reference, not a second copy of every cover.
+        let cover: Option<&str> = item.cover_url.as_deref().filter(|u| u.starts_with("http://") || u.starts_with("https://") || u.starts_with("asset:") || u.starts_with("tauri://"));
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_err)?;
+        tx.execute("INSERT INTO play_history (item_id,title,subtitle,album,cover_url,source,kind,duration_ms,position_ms,played_at,counted) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)", params![item.id, item.title, item.subtitle, item.album, cover, source, kind, item.duration_ms as i64, position_ms.min(item.duration_ms.max(position_ms)) as i64, at, if counted { 1 } else { 0 }]).map_err(sql_err)?;
+        let id = tx.last_insert_rowid();
+        if counted {
+            if item.kind == wplayer_core::MediaKind::Video {
+                tx.execute("UPDATE videos SET play_count=play_count+1, last_played_at=?1 WHERE id=?2", params![at, item.id]).map_err(sql_err)?;
+            } else if item.source == wplayer_core::Source::Local {
+                tx.execute("UPDATE tracks SET play_count=play_count+1, last_played_at=?1 WHERE id=?2", params![at, item.id]).map_err(sql_err)?;
+            }
+        }
+        tx.commit().map_err(sql_err)?;
+        Ok(id)
+    }
+
+    /// Most recent listening entries first. limit is clamped to 1..=1000.
+    pub fn listening_history(&self, limit: u32) -> Result<Vec<ListeningEntry>, WPlayerError> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare("SELECT id,item_id,title,subtitle,album,cover_url,source,kind,duration_ms,position_ms,played_at,counted FROM play_history ORDER BY played_at DESC, id DESC LIMIT ?1").map_err(sql_err)?;
+        let rows = stmt.query_map(params![limit.clamp(1, 1000)], |r| Ok(ListeningEntry {
+            id: r.get(0)?, item_id: r.get(1)?, title: r.get(2)?, subtitle: r.get(3)?, album: r.get(4)?, cover_url: r.get(5)?, source: r.get(6)?, kind: r.get(7)?,
+            duration_ms: r.get::<_, i64>(8)? as u64, position_ms: r.get::<_, i64>(9)? as u64, played_at: r.get(10)?, counted: r.get::<_, i64>(11)? != 0,
+        })).map_err(sql_err)?;
+        Ok(rows.filter_map(Result::ok).collect())
+    }
+
+    /// Remove the entire listening journal only; library tracks, play counts and liked state are not changed.
+    pub fn clear_listening_history(&self) -> Result<u32, WPlayerError> {
+        let conn = self.conn.lock().unwrap();
+        let n = conn.execute("DELETE FROM play_history", []).map_err(sql_err)?;
+        Ok(n as u32)
+    }
+
     pub fn recent_tracks(&self, limit: u32) -> Result<Vec<Track>, WPlayerError> {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare("SELECT id,title,artist,album,album_artist,genre,year,track_no,duration_ms,format,sample_rate,bitrate,bit_depth,file_path,file_size,cover,added_at,play_count,last_played_at FROM tracks WHERE last_played_at IS NOT NULL ORDER BY last_played_at DESC LIMIT ?1").map_err(sql_err)?;
@@ -312,9 +374,15 @@ impl Library {
     }
 
     pub fn create_playlist(&self, id: &str, name: &str) -> Result<Playlist, WPlayerError> {
+        let name = name.trim();
+        if id.trim().is_empty() { return Err(WPlayerError::InvalidInput("无效的歌单 ID".into())); }
+        if name.is_empty() { return Err(WPlayerError::InvalidInput("歌单名称不能为空".into())); }
+        if name.chars().count() > 80 { return Err(WPlayerError::InvalidInput("歌单名称过长".into())); }
         let now = now_ms();
         let conn = self.conn.lock().unwrap();
-        conn.execute("INSERT OR REPLACE INTO playlists (id,name,description,cover,created_at,updated_at) VALUES (?1,?2,'',NULL,?3,?4)", params![id, name, now, now]).map_err(sql_err)?;
+        // Plain INSERT: a duplicate id must never replace an existing collection and erase its items.
+        let inserted = conn.execute("INSERT INTO playlists (id,name,description,cover,created_at,updated_at) VALUES (?1,?2,'',NULL,?3,?4)", params![id, name, now, now]).map_err(sql_err)?;
+        if inserted == 0 { return Err(WPlayerError::InvalidInput("歌单 ID 已存在".into())); }
         Ok(Playlist { id: id.to_string(), name: name.to_string(), description: String::new(), cover: None, created_at: now, updated_at: now, track_count: 0 })
     }
 
@@ -337,23 +405,83 @@ impl Library {
     }
 
     pub fn add_playlist_item(&self, playlist_id: &str, track_id: &str, title: &str, item_json: &str) -> Result<(), WPlayerError> {
-        let conn = self.conn.lock().unwrap();
-        let next: i64 = conn.query_row("SELECT COALESCE(MAX(position),-1)+1 FROM playlist_items WHERE playlist_id=?1", params![playlist_id], |r| r.get(0)).unwrap_or(0);
-        conn.execute("INSERT OR REPLACE INTO playlist_items (playlist_id,position,track_id,title,item_json,added_at) VALUES (?1,?2,?3,?4,?5,?6)", params![playlist_id, next, track_id, title, item_json, now_ms()]).map_err(sql_err)?;
-        conn.execute("UPDATE playlists SET updated_at=?1 WHERE id=?2", params![now_ms(), playlist_id]).map_err(sql_err)?;
+        if track_id.trim().is_empty() { return Err(WPlayerError::InvalidInput("无效的媒体 ID".into())); }
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_err)?;
+        // Validate the parent and append inside one transaction. A missing/deleted playlist must not
+        // leave an orphan row that could attach to a later collection. Do not use OR REPLACE: it
+        // silently overwrites an existing position on conflict and loses an item.
+        let exists: i64 = tx.query_row("SELECT COUNT(*) FROM playlists WHERE id=?1", params![playlist_id], |r| r.get(0)).map_err(sql_err)?;
+        if exists == 0 { return Err(WPlayerError::InvalidInput("歌单不存在或已被删除".into())); }
+        let next: i64 = tx.query_row("SELECT COALESCE(MAX(position),-1)+1 FROM playlist_items WHERE playlist_id=?1", params![playlist_id], |r| r.get(0)).map_err(sql_err)?;
+        let now = now_ms();
+        tx.execute("INSERT INTO playlist_items (playlist_id,position,track_id,title,item_json,added_at) VALUES (?1,?2,?3,?4,?5,?6)", params![playlist_id, next, track_id, title, item_json, now]).map_err(sql_err)?;
+        tx.execute("UPDATE playlists SET updated_at=?1 WHERE id=?2", params![now, playlist_id]).map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 
+    /// Remove one row from a playlist and compact the remaining positions. If the row no longer
+    /// exists (for example a stale UI button), report it instead of claiming a successful delete.
     pub fn remove_playlist_item(&self, playlist_id: &str, position: i64) -> Result<(), WPlayerError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_err)?;
+        let deleted = tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1 AND position=?2", params![playlist_id, position]).map_err(sql_err)?;
+        if deleted == 0 { return Err(WPlayerError::InvalidInput("曲目已不在歌单中，请刷新后重试".into())); }
+        let remaining: Vec<(String, String, String, i64)> = {
+            let mut stmt = tx.prepare("SELECT track_id,title,item_json,added_at FROM playlist_items WHERE playlist_id=?1 ORDER BY position").map_err(sql_err)?;
+            let rows = stmt.query_map(params![playlist_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).map_err(sql_err)?;
+            rows.filter_map(Result::ok).collect()
+        };
+        tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", params![playlist_id]).map_err(sql_err)?;
+        for (i, (track_id, title, item_json, added_at)) in remaining.into_iter().enumerate() {
+            tx.execute("INSERT INTO playlist_items (playlist_id,position,track_id,title,item_json,added_at) VALUES (?1,?2,?3,?4,?5,?6)", params![playlist_id, i as i64, track_id, title, item_json, added_at]).map_err(sql_err)?;
+        }
+        tx.execute("UPDATE playlists SET updated_at=?1 WHERE id=?2", params![now_ms(), playlist_id]).map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+    /// Move one custom-playlist row, renumbering contiguous positions inside one SQLite transaction.
+    pub fn reorder_playlist_item(&self, playlist_id: &str, from: i64, to: i64) -> Result<(), WPlayerError> {
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_err)?;
+        let mut entries: Vec<(i64, String, String, String, i64)> = {
+            let mut stmt = tx.prepare("SELECT position,track_id,title,item_json,added_at FROM playlist_items WHERE playlist_id=?1 ORDER BY position").map_err(sql_err)?;
+            let rows = stmt.query_map(params![playlist_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))).map_err(sql_err)?;
+            rows.filter_map(Result::ok).collect()
+        };
+        if from == to { return Ok(()); }
+        // A stale position must fail visibly rather than report a successful reorder with no change.
+        let Some(index) = entries.iter().position(|e| e.0 == from) else { return Err(WPlayerError::InvalidInput("曲目已变动，请刷新歌单后重试".into())); };
+        let Some(target) = entries.iter().position(|e| e.0 == to) else { return Err(WPlayerError::InvalidInput("目标位置已变动，请刷新歌单后重试".into())); };
+        let moved = entries.remove(index);
+        entries.insert(target, moved);
+        tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", params![playlist_id]).map_err(sql_err)?;
+        for (position, (_, track_id, title, item_json, added_at)) in entries.into_iter().enumerate() {
+            tx.execute("INSERT INTO playlist_items (playlist_id,position,track_id,title,item_json,added_at) VALUES (?1,?2,?3,?4,?5,?6)", params![playlist_id, position as i64, track_id, title, item_json, added_at]).map_err(sql_err)?;
+        }
+        tx.execute("UPDATE playlists SET updated_at=?1 WHERE id=?2", params![now_ms(), playlist_id]).map_err(sql_err)?;
+        tx.commit().map_err(sql_err)?;
+        Ok(())
+    }
+    pub fn rename_playlist(&self, playlist_id: &str, name: &str) -> Result<(), WPlayerError> {
+        let name = name.trim();
+        if name.is_empty() { return Err(WPlayerError::InvalidInput("歌单名称不能为空".into())); }
+        if name.chars().count() > 80 { return Err(WPlayerError::InvalidInput("歌单名称过长".into())); }
         let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1 AND position=?2", params![playlist_id, position]).map_err(sql_err)?;
+        let changed = conn.execute("UPDATE playlists SET name=?1, updated_at=?2 WHERE id=?3", params![name, now_ms(), playlist_id]).map_err(sql_err)?;
+        if changed == 0 { return Err(WPlayerError::InvalidInput("歌单不存在或已被删除".into())); }
         Ok(())
     }
 
     pub fn delete_playlist(&self, playlist_id: &str) -> Result<(), WPlayerError> {
-        let conn = self.conn.lock().unwrap();
-        conn.execute("DELETE FROM playlist_items WHERE playlist_id=?1", params![playlist_id]).map_err(sql_err)?;
-        conn.execute("DELETE FROM playlists WHERE id=?1", params![playlist_id]).map_err(sql_err)?;
+        let mut conn = self.conn.lock().unwrap();
+        let tx = conn.transaction().map_err(sql_err)?;
+        // Delete parent and items atomically so a failure cannot leave an unopenable collection.
+        tx.execute("DELETE FROM playlist_items WHERE playlist_id=?1", params![playlist_id]).map_err(sql_err)?;
+        let removed = tx.execute("DELETE FROM playlists WHERE id=?1", params![playlist_id]).map_err(sql_err)?;
+        if removed == 0 { return Err(WPlayerError::InvalidInput("歌单不存在或已被删除".into())); }
+        tx.commit().map_err(sql_err)?;
         Ok(())
     }
 }
@@ -431,6 +559,29 @@ fn infer_from_stem(stem: &str) -> (Option<String>, String) {
         if !a.trim().is_empty() && !t.trim().is_empty() { return (Some(a.trim().to_string()), prettify_name(t.trim())); }
     }
     (None, prettify_name(stem))
+}
+
+/// Read lyrics embedded in an audio file's existing tags without modifying the file.
+///
+/// Lofty maps ID3 `USLT` to `ItemKey::UnsyncLyrics`; Vorbis/FLAC/MP4 lyrics use `LYRICS` or
+/// `UNSYNCEDLYRICS` (mapped to `ItemKey::Lyrics`). We inspect every tag, preferring the primary
+/// tag and non-empty entries. Timed LRC text stays line-synced; text-only tags remain static.
+/// No network, file writing or sidecar I/O happens here, and unknown/corrupt tags return None.
+pub fn read_embedded_lyrics(path: &Path) -> Option<wplayer_core::Lyrics> {
+    const MAX_TAG_TEXT: usize = 512 * 1024;
+    let tagged = lofty::read_from_path(path).ok()?;
+    let mut tags = Vec::with_capacity(tagged.tags().len());
+    if let Some(primary) = tagged.primary_tag() { tags.push(primary); }
+    for tag in tagged.tags() { if !tags.iter().any(|t| std::ptr::eq(*t, tag)) { tags.push(tag); } }
+    for tag in tags {
+        for key in [ItemKey::UnsyncLyrics, ItemKey::Lyrics] {
+            for value in tag.get_strings(key) {
+                if value.len() > MAX_TAG_TEXT { continue; }
+                if let Some(lyrics) = wplayer_core::lyrics::parse_text(value, "embedded") { return Some(lyrics); }
+            }
+        }
+    }
+    None
 }
 
 /// Read tags and audio properties for one path, falling back to the file name.
@@ -536,6 +687,35 @@ mod tests {
     }
 
     #[test]
+    fn listening_history_records_qualified_plays_once_and_keeps_snapshots() {
+        let td = TempDir::new("history");
+        write_wav(&td.0.join("aurora.wav"), 0.3, 440.0);
+        let lib = Library::open(td.0.join("lib.sqlite")).unwrap();
+        lib.scan_folders(&[td.0.to_string_lossy().to_string()]).unwrap();
+        let track = lib.tracks().unwrap().into_iter().next().unwrap();
+        let item = wplayer_core::MediaItem { id: track.id.clone(), source: wplayer_core::Source::Local, kind: wplayer_core::MediaKind::Audio, title: track.title.clone(), subtitle: track.artist.clone(), artists: vec![], album: Some(track.album.clone()), cover_url: None, duration_ms: track.duration_ms, badges: vec![], native_id: Some(track.id.clone()), cid: None, web_url: None, local_path: Some(track.file_path.clone()) };
+        let first = lib.record_listening(&item, 6000, 1_800_000_000_000, true).unwrap();
+        let resumed = lib.record_listening(&item, 7000, 1_800_000_010_000, false).unwrap();
+        let second = lib.record_listening(&item, 12000, 1_800_000_020_000, true).unwrap();
+        assert!(second > resumed && resumed > first);
+        let rows = lib.listening_history(100).unwrap();
+        assert_eq!(rows.iter().map(|r| r.id).collect::<Vec<_>>(), vec![second, resumed, first]);
+        assert_eq!(rows.iter().map(|r| r.counted).collect::<Vec<_>>(), vec![true, false, true]);
+        assert_eq!(rows[0].position_ms, 12000); assert_eq!(rows[1].position_ms, 7000);
+        let after = lib.track(&track.id).unwrap().unwrap();
+        assert_eq!(after.play_count, 2); assert_eq!(after.last_played_at, Some(1_800_000_020_000));
+        // A history entry is a snapshot: library changes or rescans do not erase it, and clearing history does not erase play counts.
+        fs::remove_file(&track.file_path).unwrap(); lib.scan_folders(&[td.0.to_string_lossy().to_string()]).unwrap();
+        assert!(lib.tracks().unwrap().is_empty()); assert_eq!(lib.listening_history(2).unwrap().len(), 2);
+        assert_eq!(lib.clear_listening_history().unwrap(), 3); assert!(lib.listening_history(100).unwrap().is_empty());
+        assert_eq!(lib.clear_listening_history().unwrap(), 0);
+        // Online audio/video is journaled but never changes local play counters.
+        let remote = wplayer_core::MediaItem { id: "ne:123".into(), source: wplayer_core::Source::Netease, kind: wplayer_core::MediaKind::Audio, title: "两 难".into(), subtitle: "加木".into(), artists: vec![], album: Some("两 难".into()), cover_url: None, duration_ms: 170000, badges: vec![], native_id: Some("123".into()), cid: None, web_url: None, local_path: None };
+        lib.record_listening(&remote, 10000, 1_800_000_100_000, true).unwrap();
+        let one = lib.listening_history(100).unwrap(); assert_eq!(one.len(), 1); assert_eq!((one[0].item_id.as_str(), one[0].source.as_str(), one[0].subtitle.as_str()), ("ne:123", "netease", "加木"));
+    }
+
+    #[test]
     fn scan_search_and_rescan_are_idempotent() {
         let td = TempDir::new("scan");
         write_wav(&td.0.join("周杰伦 - 晴天.wav"), 1.0, 440.0);
@@ -571,5 +751,105 @@ mod tests {
         assert_eq!(lists.len(), 1); assert_eq!(lists[0].track_count, 2);
         let items = lib.playlist_items("p1").unwrap();
         assert_eq!(items[0].track_id, "ne:123"); assert_eq!(items[1].title, "晴天 (live)");
+    }
+    #[test]
+    fn reorders_and_renames_custom_playlist_with_stable_rows() {
+        let lib = Library::open_in_memory().unwrap();
+        lib.create_playlist("p1", "旧名称").unwrap();
+        for i in 0..4 { lib.add_playlist_item("p1", &format!("id:{i}"), &format!("Song {i}"), "{}").unwrap(); }
+        lib.remove_playlist_item("p1", 1).unwrap();
+        let rows = lib.playlist_items("p1").unwrap();
+        let added: Vec<i64> = rows.iter().map(|r| r.added_at).collect();
+        // Removal compacts positions so the next append cannot collide with a gap.
+        assert_eq!(rows.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1, 2]);
+        lib.reorder_playlist_item("p1", 0, 2).unwrap();
+        let rows = lib.playlist_items("p1").unwrap();
+        assert_eq!(rows.iter().map(|r| r.track_id.as_str()).collect::<Vec<_>>(), vec!["id:2", "id:3", "id:0"]);
+        assert_eq!(rows.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1, 2]);
+        // Row timestamps are preserved when renumbered and the deleted id:1 never returns.
+        assert_eq!(added.len(), 3);
+        assert!(rows.iter().all(|r| { let original: usize = r.track_id.strip_prefix("id:").unwrap().parse().unwrap(); let sample = if original == 0 { 0 } else { original - 1 }; r.added_at == added[sample] }));
+        lib.reorder_playlist_item("p1", 2, 0).unwrap();
+        assert_eq!(lib.playlist_items("p1").unwrap()[0].track_id, "id:0");
+        assert!(lib.reorder_playlist_item("p1", 99, 0).is_err());
+        assert!(lib.remove_playlist_item("p1", 99).is_err());
+        lib.rename_playlist("p1", "新名称").unwrap();
+        assert_eq!(lib.playlists().unwrap()[0].name, "新名称");
+        assert!(lib.rename_playlist("p1", "   ").is_err());
+    }
+
+    #[test]
+    fn playlist_edits_are_atomic_and_reject_stale_or_orphaned_mutations() {
+        let lib = Library::open_in_memory().unwrap();
+        assert!(lib.create_playlist("p1", "  ").is_err());
+        assert!(lib.add_playlist_item("missing", "id:a", "A", "{}").is_err());
+        let made = lib.create_playlist("p1", " 原歌单 ").unwrap();
+        assert_eq!(made.name, "原歌单");
+        assert!(lib.create_playlist("p1", "不应覆盖").is_err());
+        assert_eq!(lib.playlists().unwrap()[0].name, "原歌单");
+        for i in 0..3 { lib.add_playlist_item("p1", &format!("id:{i}"), &format!("Song {i}"), "{}").unwrap(); }
+        assert!(lib.add_playlist_item("p1", "", "empty", "{}").is_err());
+        let before = lib.playlist_items("p1").unwrap();
+        assert_eq!(before.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1, 2]);
+        // A stale position must not claim success or alter the list.
+        assert!(lib.remove_playlist_item("p1", 9).is_err());
+        assert!(lib.reorder_playlist_item("p1", 0, 9).is_err());
+        assert_eq!(lib.playlist_items("p1").unwrap().iter().map(|r| r.track_id.clone()).collect::<Vec<_>>(), before.iter().map(|r| r.track_id.clone()).collect::<Vec<_>>());
+        // Removing a middle row compacts positions and the next add uses exactly the first free slot.
+        lib.remove_playlist_item("p1", 1).unwrap();
+        let after = lib.playlist_items("p1").unwrap();
+        assert_eq!(after.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1]);
+        lib.add_playlist_item("p1", "id:3", "Song 3", "{}").unwrap();
+        let appended = lib.playlist_items("p1").unwrap();
+        assert_eq!(appended.iter().map(|r| r.track_id.as_str()).collect::<Vec<_>>(), vec!["id:0", "id:2", "id:3"]);
+        assert_eq!(appended.iter().map(|r| r.position).collect::<Vec<_>>(), vec![0, 1, 2]);
+        // Deleting removes both the collection and its rows. An old add/rename cannot resurrect them.
+        lib.delete_playlist("p1").unwrap();
+        assert!(lib.playlists().unwrap().is_empty() && lib.playlist_items("p1").unwrap().is_empty());
+        assert!(lib.add_playlist_item("p1", "orphan", "Orphan", "{}").is_err());
+        assert!(lib.rename_playlist("p1", "幽灵").is_err());
+        assert!(lib.delete_playlist("p1").is_err());
+        assert!(lib.playlists().unwrap().is_empty() && lib.playlist_items("p1").unwrap().is_empty());
+    }
+
+    #[test]
+    fn reads_embedded_synced_and_plain_lyrics_without_sidecars_or_modification() {
+        use lofty::config::WriteOptions;
+        use lofty::tag::{Accessor, ItemValue, Tag, TagItem, TagType};
+        let td = TempDir::new("embedded-lyrics");
+        // Real MP3 container copied from the repo fixture, with only the copied file's ID3 modified.
+        let mp3 = td.0.join("tagged.mp3");
+        let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo-media/library/city-rain.mp3");
+        fs::copy(&src, &mp3).unwrap();
+        let mut tag = Tag::new(TagType::Id3v2);
+        tag.set_title("Embedded Sync".into()); tag.set_artist("Tag Artist".into());
+        assert!(tag.insert(TagItem::new(ItemKey::UnsyncLyrics, ItemValue::Text("[00:01.20]Embedded first\n[00:03.40]Embedded second".into()))));
+        // Save only to the temporary copy and read back through Lofty to prove the fixture is a genuine USLT tag.
+        let mut tagged = lofty::read_from_path(&mp3).unwrap(); tagged.insert_tag(tag); tagged.save_to_path(&mp3, WriteOptions::default()).unwrap();
+        let reread = lofty::read_from_path(&mp3).unwrap(); let t = reread.primary_tag().unwrap();
+        assert_eq!(t.get_string(ItemKey::UnsyncLyrics), Some("[00:01.20]Embedded first\n[00:03.40]Embedded second"));
+        let before = fs::read(&mp3).unwrap();
+        let timed = read_embedded_lyrics(&mp3).unwrap();
+        assert!(timed.synced); assert_eq!(timed.provider.as_deref(), Some("embedded"));
+        assert_eq!(timed.lines.iter().map(|l| (l.start_ms, l.text.as_str())).collect::<Vec<_>>(), vec![(1200, "Embedded first"), (3400, "Embedded second")]);
+        assert_eq!(fs::read(&mp3).unwrap(), before, "reading lyrics must not alter the audio file");
+        // A text-only USLT stays static; metadata headers are removed and a BOM is not displayed.
+        let plain = td.0.join("plain.mp3"); fs::copy(&src, &plain).unwrap();
+        let mut tag = Tag::new(TagType::Id3v2); tag.insert_text(ItemKey::UnsyncLyrics, "\u{feff}[ar:Artist]\n作词：某人\n\n第一句\n第二句".into());
+        let mut tagged = lofty::read_from_path(&plain).unwrap(); tagged.insert_tag(tag); tagged.save_to_path(&plain, WriteOptions::default()).unwrap();
+        let l = read_embedded_lyrics(&plain).unwrap(); assert!(!l.synced); assert_eq!(l.lines.iter().map(|l| l.text.as_str()).collect::<Vec<_>>(), vec!["作词：某人", "第一句", "第二句"]);
+        assert!(l.lines.iter().all(|l| l.start_ms == 0 && l.words.is_empty()));
+        // FLAC Vorbis comments use LYRICS rather than ID3 USLT. Round-trip on a copy of the demo FLAC.
+        let flac = td.0.join("tagged.flac");
+        fs::copy(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../demo-media/library/aurora-overture.flac"), &flac).unwrap();
+        let mut tag = Tag::new(TagType::VorbisComments); tag.insert_text(ItemKey::Lyrics, "[00:02.00]Vorbis timed line\n[00:05.50]Vorbis next".into());
+        let mut tagged = lofty::read_from_path(&flac).unwrap(); tagged.insert_tag(tag); tagged.save_to_path(&flac, WriteOptions::default()).unwrap();
+        let l = read_embedded_lyrics(&flac).unwrap(); assert!(l.synced); assert_eq!(l.lines.iter().map(|l| (l.start_ms, l.text.as_str())).collect::<Vec<_>>(), vec![(2000, "Vorbis timed line"), (5500, "Vorbis next")]);
+        // An existing external sidecar must never be confused with the embedded tags by this reader.
+        fs::write(td.0.join("plain.lrc"), "[00:00.10]sidecar only").unwrap();
+        assert_eq!(read_embedded_lyrics(&plain).unwrap().lines[1].text, "第一句");
+        // A file without any lyric tag (WAV) and a missing file return None without inventing lyrics.
+        let wav = td.0.join("no-lyrics.wav"); write_wav(&wav, 0.3, 440.0); assert!(read_embedded_lyrics(&wav).is_none());
+        assert!(read_embedded_lyrics(&td.0.join("missing.mp3")).is_none());
     }
 }

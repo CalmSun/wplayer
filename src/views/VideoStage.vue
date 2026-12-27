@@ -1192,7 +1192,7 @@ function removeDmRule(rule: string) {
 </script>
 
 <template>
-  <section v-if="current" ref="wrap" class="video-stage fade-up" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen && !rateOpen && !subOpen && !chaptersOpen && !heatOpen, 'native-active': player.mpvActive, 'native-live': player.mpvActive, 'native-opaque': snapshotShown || blockingOverlayOpen, 'has-rail': railPanelOpen }" :style="{ '--vs-top-inset': canvasInsets.top + 'px', '--vs-bottom-inset': canvasInsets.bottom + 'px', '--vs-rail-top': railTop + 'px' }" @pointerdown="gestureStart" @pointermove="onStagePointerMove" @pointerup="gestureEnd" @pointercancel="gestureCancel">
+  <section v-if="current" ref="wrap" class="video-stage" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen && !rateOpen && !subOpen && !chaptersOpen && !heatOpen, 'native-active': player.mpvActive, 'native-live': player.mpvActive, 'native-opaque': snapshotShown || blockingOverlayOpen, 'has-rail': railPanelOpen }" :style="{ '--vs-top-inset': canvasInsets.top + 'px', '--vs-bottom-inset': canvasInsets.bottom + 'px', '--vs-rail-top': railTop + 'px' }" @pointerdown="gestureStart" @pointermove="onStagePointerMove" @pointerup="gestureEnd" @pointercancel="gestureCancel">
         <div class="vs-win-strip" data-tauri-drag-region @pointerdown="vsWinStartDrag">
       <div class="vs-win-space"></div>
       <div class="vs-win-btns">
@@ -1439,9 +1439,7 @@ function removeDmRule(rule: string) {
 .vs-win-btn:hover { color: #fff; background: rgba(255,255,255,.16); }
 .vs-win-btn.close:hover { background: rgba(210,50,70,.78); }
 .video-stage.native-live { background: transparent !important; }
-.video-stage.native-live .vs-backdrop { display: none; }
-.video-stage.native-live .vs-top { padding: 6px 14px 10px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); }
-.video-stage.native-live .vs-bottom { padding: 10px 16px 4px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); }
+.vs-backdrop { display: none !important; }
 .video-stage.native-live .vs-video { object-fit: cover; }
 /* While a modal overlay hides the native child or shows a paused frame, keep the stage opaque so desktop never shows through. */
 .video-stage.native-live.native-opaque { background: #03040a !important; }
@@ -1462,9 +1460,9 @@ function removeDmRule(rule: string) {
 /* Canvas fallback danmaku: exactly the video region between the DOM top/bottom insets measured from the real bars. */
 .dm-canvas { position: absolute; z-index: 2; left: 0; right: 0; top: var(--vs-top-inset, 72px); width: 100%; height: calc(100% - var(--vs-top-inset, 72px) - var(--vs-bottom-inset, 104px)); pointer-events: none; }
 /* Floating info strip: hugs the top edge with a gradient scrim instead of taking layout height from the picture. */
-.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px; padding: 4px 14px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
-.video-stage.idle .vs-top { opacity: 0; transform: translateY(-10px); pointer-events: none; }
-.video-stage.idle .vs-bottom { opacity: 0; transform: translateY(10px); pointer-events: none; }
+.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px; padding: 6px 14px 10px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); transition: opacity 0.22s ease; }
+.video-stage.idle .vs-top { opacity: 0; pointer-events: none; }
+.video-stage.idle .vs-bottom { opacity: 0; pointer-events: none; }
 .video-stage.idle { cursor: none; }
 .video-stage.idle .vs-hit { cursor: none; }
 .glass-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: #fff; background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(16px); transition: background var(--dur-fast); white-space: nowrap; }
@@ -1505,7 +1503,7 @@ function removeDmRule(rule: string) {
 .vs-bigplay { position: absolute; z-index: 4; left: 50%; top: 50%; width: 84px; height: 84px; transform: translate(-50%, -50%); border-radius: 50%; display: grid; place-items: center; color: #050a14; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); box-shadow: 0 16px 50px -8px color-mix(in srgb, var(--accent-b) 80%, transparent); transition: transform var(--dur-fast) var(--ease-spring); }
 .vs-bigplay:hover { transform: translate(-50%, -50%) scale(1.08); }
 /* Floating transport bar: overlays the bottom edge of the stage with a translucent scrim. */
-.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 6px 16px 2px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
+.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 10px 16px 4px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); transition: opacity 0.22s ease; }
 .vs-progress { position: relative; height: 14px; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
 .vs-progress::before { content: ''; position: absolute; left: 0; right: 0; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.18); }
 .vs-progress-fill { position: relative; height: 4px; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); box-shadow: 0 0 12px color-mix(in srgb, var(--accent-b) 60%, transparent); pointer-events: none; }

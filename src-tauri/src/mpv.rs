@@ -193,12 +193,14 @@ mod win {
     pub const HWND_TOP: isize = 0;
     pub const HWND_BOTTOM: isize = 1;
     pub const SWP_NOACTIVATE: u32 = 0x0010;
+    pub const SWP_NOZORDER: u32 = 0x0004;
     pub const SWP_SHOWWINDOW: u32 = 0x0040;
     pub const SWP_HIDEWINDOW: u32 = 0x0080;
     pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     pub static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
     pub static HOST_POS: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
     pub static HOST_VISIBLE: AtomicBool = AtomicBool::new(false);
+    pub static HOST_SHOWN: AtomicBool = AtomicBool::new(false);
     /// Video aspect ratio (width / height) reported by the engine; 0 means unknown.
     pub static HOST_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
     /// 30 Hz sync timer owned by the Win32 message loop: keeps the native video rectangle glued to
@@ -206,40 +208,29 @@ mod win {
     pub unsafe extern "system" fn sync_timer(_hwnd: isize, _msg: u32, _id: usize, _time: u32) {
         let host = HOST_HWND.load(Ordering::Relaxed);
         if host == 0 || IsWindow(host) == 0 { return; }
-        let main = MAIN_HWND.load(Ordering::Relaxed);
         let visible = HOST_VISIBLE.load(Ordering::Relaxed);
-        if !visible { ShowWindow(host, 0); return; }
-        let (mut x, mut y, mut w, mut h) = *HOST_POS.lock().unwrap();
-        if w < 8 || h < 8 { ShowWindow(host, 0); return; }
-        // Keep the native video surface at the video's own aspect ratio inside the placeholder rectangle.
-        let aspect_bits = HOST_ASPECT.load(Ordering::Relaxed);
-        let aspect = f32::from_bits(aspect_bits);
-        if aspect > 0.2 && aspect < 5.0 {
-            let target_w = ((h as f32) * aspect).round() as i32;
-            if target_w < w { x += (w - target_w) / 2; w = target_w.max(8); }
-            else { let target_h = ((w as f32) / aspect).round() as i32; if target_h < h { y += (h - target_h) / 2; h = target_h.max(8); } }
+        if !visible {
+            if HOST_SHOWN.load(Ordering::Relaxed) { ShowWindow(host, 0); HOST_SHOWN.store(false, Ordering::Relaxed); }
+            return;
         }
-        // Convert the desired client-rect to screen coordinates relative to the main window.
-        let mut origin = POINT { x: 0, y: 0 };
-        let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        GetClientRect(main, &mut wr);
-        // Screen position of main client origin:
-        let mut mr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
-        GetWindowRect(main, &mut mr);
-        let _ = ScreenToClient;
-        let _ = origin;
-        // Child coordinates are relative to the parent's client area. HWND_BOTTOM keeps the native video behind the transparent WebView.
-        // Child below WebView for DOM overlay.
+        let (x, y, w, h) = *HOST_POS.lock().unwrap();
+        if w < 8 || h < 8 {
+            if HOST_SHOWN.load(Ordering::Relaxed) { ShowWindow(host, 0); HOST_SHOWN.store(false, Ordering::Relaxed); }
+            return;
+        }
+        // mpv fills its host using panscan/keepaspect; do not re-crop the host rectangle here.
         let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetWindowRect(host, &mut cr);
         let cur_w = cr.right - cr.left; let cur_h = cr.bottom - cr.top;
-        if cur_w != w || cur_h != h { MoveWindow(host, x, y, w, h, 1); }
-        else {
-            // MoveWindow with repaint=0 avoids flicker when only position changed.
-            let _ = SetWindowPos(host, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let cur_x = cr.left; let cur_y = cr.top;
+        let was_shown = HOST_SHOWN.load(Ordering::Relaxed);
+        // Keep the native host behind the transparent WebView (HWND_BOTTOM). Reposition only on geometry change and never
+        // call SWP_SHOWWINDOW every 30 Hz tick: that re-raised the host and caused picture loss/flicker.
+        if !was_shown || cur_w != w || cur_h != h || cur_x != x || cur_y != y {
+            let _ = SetWindowPos(host, if was_shown { 0 } else { HWND_BOTTOM }, x, y, w, h, SWP_NOACTIVATE | (if was_shown { SWP_NOZORDER } else { 0 }));
         }
-        if !(cur_w == w && cur_h == h) { SetWindowPos(host, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
-        ShowWindow(host, 5);
+        // SW_SHOWNOACTIVATE (4) shows the child without stealing focus from the WebView.
+        if !was_shown { ShowWindow(host, 4); HOST_SHOWN.store(true, Ordering::Relaxed); }
     }
 }
 
@@ -581,6 +572,8 @@ pub fn stop() {
     if let Some(eng) = eng {
         { let mut g = eng.inner.lock().unwrap(); g.active = false; g.tracks.clear(); }
         let _ = command(&["stop"]);
+        // Keep HOST_SHOWN until the UI-thread sync timer observes HOST_VISIBLE=false and hides the child;
+        // calling ShowWindow from this worker thread could block on the window owner's message loop.
         #[cfg(windows)] { win::HOST_VISIBLE.store(false, Ordering::SeqCst); if let Ok(mut pos) = win::HOST_POS.lock() { *pos = (0, 0, 0, 0); } }
     }
 }

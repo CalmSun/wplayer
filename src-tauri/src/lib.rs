@@ -43,6 +43,9 @@ fn default_player_register() -> Result<default_player::DefaultPlayerStatus, Stri
 fn default_player_unregister() -> Result<default_player::DefaultPlayerStatus, String> { default_player::unregister_default_player() }
 
 #[tauri::command]
+async fn default_player_set_default() -> Result<default_player::DefaultPlayerStatus, String> { tauri::async_runtime::spawn_blocking(default_player::set_default_player).await.map_err(|e| e.to_string())? }
+
+#[tauri::command]
 fn default_player_open_settings() -> Result<(), String> { default_player::launch_default_apps_settings() }
 
 #[tauri::command]
@@ -1037,7 +1040,7 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            ping, app_info, pick_folder, save_prefs, check_update, updater_download_start, updater_download_status, updater_download_cancel, updater_open_downloaded, default_player_status, default_player_register, default_player_unregister, default_player_open_settings, default_player_take_open_files, library_import_files,
+            ping, app_info, pick_folder, save_prefs, check_update, updater_download_start, updater_download_status, updater_download_cancel, updater_open_downloaded, default_player_status, default_player_register, default_player_unregister, default_player_set_default, default_player_open_settings, default_player_take_open_files, library_import_files,
             mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_load_subtitle, mpv_snapshot, mpv_audio_add, mpv_set_option, mpv_set_hwdec, mpv_get_hwdec, mpv_set_video_sync, mpv_get_video_sync, mpv_diag, mpv_stop,
             lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_locked, lyrics_window_get_locked, lyrics_window_save_state, lyrics_window_read_state, lyrics_broadcast, lyrics_window_set_passthrough, lyrics_window_debug, tray_set_title,
             eq_get, eq_set,

@@ -19,6 +19,7 @@ const info = ref<{ version: string; dataDir: string; platform: string; arch: str
 const defaultPlayer = ref<import('@/api').DefaultPlayerStatus | null>(null)
 const defaultPlayerBusy = ref(false)
 async function loadDefaultPlayer() { if (!isTauri()) return; try { defaultPlayer.value = await api.defaultPlayerStatus() } catch { defaultPlayer.value = null } }
+async function setDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerSetDefault(); player.toast(defaultPlayer.value?.message || '已打开 Windows 默认应用确认页面', defaultPlayer.value?.needsUserConfirm ? 'info' : 'success') } catch (e) { player.toast((e as Error).message || '设置默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function registerDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerRegister(); player.toast(defaultPlayer.value?.message || '已注册为可选播放器', 'success') } catch (e) { player.toast((e as Error).message || '注册默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function unregisterDefaultPlayer() { if (defaultPlayerBusy.value) return; const cur = defaultPlayer.value; if (cur && cur.defaultAudioCount + cur.defaultVideoCount > 0) { player.toast('当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器，再取消注册', 'info'); return } defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerUnregister(); player.toast('已移除 WPlayer 的默认播放器注册', 'info') } catch (e) { player.toast((e as Error).message || '取消注册失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function openDefaultAppSettings() { try { await api.defaultPlayerOpenSettings() } catch (e) { player.toast((e as Error).message || '无法打开 Windows 默认应用设置', 'error') } }
@@ -276,10 +277,11 @@ async function clearAudioCache() {
                 <span v-if="defaultPlayer.registered">当前打开命令：<code class="mono">{{ defaultPlayer.exe }}</code></span>
                 <span>已是默认打开方式：音频 {{ defaultPlayer.defaultAudioCount }}/{{ defaultPlayer.audioTotal }} · 视频 {{ defaultPlayer.defaultVideoCount }}/{{ defaultPlayer.videoTotal }}</span>
               </div>
-              <div class="muted small dp-note">WPlayer 只写入当前用户的可选播放器信息与打开命令，不修改系统受保护的默认应用哈希；是否设为默认由你在 Windows 设置中确认。</div>
+              <div class="muted small dp-note">点击「一键设为默认播放器」会自动注册并修正 WPlayer 的 ProgId 与打开命令，再打开 Windows 默认应用中 WPlayer 的专属页面。Windows 10/11 禁止应用静默改写受保护的默认应用哈希，因此首次设置需要在系统页面点击「设为默认」确认；确认后这里会显示已是默认的扩展数量。</div>
             </div>
             <div class="dp-actions">
-              <button class="btn sm primary" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="registerDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Save v-else :size="14" /> {{ defaultPlayer?.registered ? '重新注册 / 更新命令' : '注册为可选播放器' }}</button>
+              <button class="btn sm primary" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="setDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Sparkles v-else :size="14" /> 一键设为默认播放器</button>
+              <button class="btn sm" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="registerDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Save v-else :size="14" /> {{ defaultPlayer?.registered ? '重新注册 / 更新命令' : '注册为可选播放器' }}</button>
               <button class="btn sm" :disabled="!defaultPlayer?.supported" @click="openDefaultAppSettings"><ExternalLink :size="14" /> 打开 Windows 默认应用设置</button>
               <button v-if="defaultPlayer?.registered" class="btn sm" :disabled="defaultPlayerBusy || (defaultPlayer.defaultAudioCount + defaultPlayer.defaultVideoCount > 0)" :title="(defaultPlayer.defaultAudioCount + defaultPlayer.defaultVideoCount > 0) ? '当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器' : '移除 WPlayer 的可选播放器注册'" @click="unregisterDefaultPlayer"><Trash2 :size="14" /> 取消注册</button>
             </div>
@@ -438,7 +440,7 @@ async function clearAudioCache() {
           <div ref="updateCardRef" class="update-card glass">
             <div class="update-head">
               <div class="grow">
-                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.0' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
+                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.1' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
                 <div class="muted acct-desc">{{ updateStatusDetail(updater.info, updater.checking) }}</div>
                 <div v-if="updater.info?.latest" class="update-meta muted small">
                   <span v-if="updater.info.publishedAt">发布时间：{{ updatePublishedText(updater.info) }}</span>

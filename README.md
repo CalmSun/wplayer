@@ -13,6 +13,18 @@
 
 ![首页 · 极光声场](docs/shots/real-03-home-local.png)
 
+> **当前版本：0.2.1（2026-12-27）** · 本版本修复视频舞台画面丢失与悬浮栏旧样式闪烁，并重做「一键设为默认播放器」的注册与系统确认引导。
+
+### 第 266 轮：视频画面与悬浮栏稳定、默认播放器一键设置、版本 0.2.1
+
+- **视频画面丢失的根因与修复。** [mpv.rs](src-tauri/src/mpv.rs) 的 Win32 同步定时器原先每 33ms 无条件调用 `ShowWindow(host, 5)` 与 `SetWindowPos(..., HWND_BOTTOM, ..., SWP_SHOWWINDOW)`，并用 `HOST_ASPECT` 在占位矩形内再次按比例裁剪宿主；在透明无重定向（`WS_EX_NOREDIRECTIONBITMAP`）WebView 合成下，这会在切换视频、改变窗口尺寸/全屏或弹层开合时反复重排 z-order 与尺寸，导致原生画面被遮挡或出现黑屏/旧帧。现在同步定时器只在首次显示或几何位置/尺寸真正变化时调用 `SetWindowPos`，已显示时不再每帧 `SWP_SHOWWINDOW` 或重复 `ShowWindow`，改用 `ShowWindow(host, 4)`（SW_SHOWNOACTIVATE）避免抢走 WebView 焦点；隐藏统一由 UI 线程定时器在 `HOST_VISIBLE=false` 时执行，`stop()` 只清位置与可见标记，避免工作线程跨线程调用 `ShowWindow` 阻塞；宿主矩形不再二次裁剪，画面比例由 mpv 的 `panscan=1.0` / `keepaspect=yes` 处理。
+- **上下悬浮栏旧样式闪烁修复。** [VideoStage.vue](src/views/VideoStage.vue) 移除了视频舞台根节点挂载时的 `.fade-up` 320ms 透明度/位移动画；`.vs-top` 与 `.vs-bottom` 合并为唯一一套基础悬浮样式（`6px 14px 10px` / `10px 16px 4px`、相同的半透明渐变遮罩与 `opacity 0.22s ease` 过渡），删除重复的 `.native-live` 旧覆盖规则，`.idle` 状态只淡出透明度、不再位移；`.vs-backdrop` 在舞台内始终隐藏，避免切档时透出旧背景。`native-video-stage` 与 `native-live` 仍以 `mpvActive` 为准确开关：原生硬解时舞台透明、上下栏悬浮在画面上，DOM 回退时保留不透明舞台底色，不引入新的透明桌面穿透。
+- **一键设为系统默认播放器的修复。** [default_player.rs](src-tauri/src/default_player.rs) 改为写入与安装器 `tauri.conf.json` 一致的 `WPlayer 视频文件` / `WPlayer 音频文件` 两个 ProgId：修复 0.2.0 把完整注册表路径 `Software\Classes\WPlayer.MediaFile` 误写成 ProgId 值的问题，`Capabilities\FileAssociations` 与各扩展 `OpenWithProgids` 现在写入正确的裸 ProgId；注册/更新 `Applications\wplayer.exe` 的 FriendlyAppName 与打开命令，清理旧错误值名，并保留旧 `WPlayer.MediaFile` 键的命令兼容。注册后广播 `SHChangeNotify(SHCNE_ASSOCCHANGED)` 让资源管理器立即刷新；`is_default` 同时识别两种中文 ProgId 与旧 ProgId。
+- **一键动作与 Windows 11 事实边界。** 新增 Tauri 命令 `default_player_set_default` 与设置页主按钮「一键设为默认播放器」：先完成上述注册，再通过 `windows` crate 调用 `IApplicationAssociationRegistration::SetAppAsDefault` 尝试为 12 种音频与 10 种视频扩展设置默认（旧版 Windows 可生效）；若系统仍不采纳，自动打开 WPlayer 专属的 `ms-settings:defaultapps?registeredAppUser=WPlayer`（Windows 11 21H2+；旧系统退回 `ms-settings:defaultapps`）并提示用户在系统页面点击「设为默认」。微软官方文档明确 Windows 11 通过 `UserChoice` 哈希与 UCPD 保护默认应用，不允许应用绕过用户在系统 UI 中确认，因此本版本不篡改受保护哈希，也不声称在 Windows 11 上可完全静默改写默认关联；设置卡片保留「重新注册 / 更新命令」「打开 Windows 默认应用设置」「取消注册」，并显示已是默认的音频/视频扩展数量。
+- **版本同步。** `package.json`、根 `Cargo.toml` 的 `[workspace.package] version`、`src-tauri/Cargo.toml`、`src-tauri/tauri.conf.json`、`Cargo.lock` 中六个 workspace 包均同步为 **0.2.1**；侧边栏 [SideNav.vue](src/components/SideNav.vue) 与设置页回退版本改为 `v0.2.1`。
+- **验证记录。** `pnpm exec vue-tsc --noEmit` 退出码 0；Vitest **73 个测试文件、364 项全部通过**；`cargo test -p wplayer --lib --offline` **14 项通过**（含 `default_player::tests` 3 项，覆盖裸 ProgId 写入与一键命令的隔离测试根往返）、`wplayer-library` 7 项、`wplayer-bilibili` 26 项、`wplayer-netease` 14 项全部通过。`cargo check --workspace --offline` 通过。隔离匿名 release 实测：本地 MP4 以 1280×720 / d3d11va / gpu-next 播放；B 站样片起播并切档后原生仍 active、画面尺寸与帧率恢复、切档全程 `native-video-stage`/`native-live`/透明舞台背景稳定且无快照替代；计算样式确认上下栏仅一套渐变与 padding。测试仅使用隔离 `WPLAYER_DATA_DIR` 与独立 WebView2 配置，未读取或修改用户 Cookie/曲库，未触碰正在运行的 `D:\WPlayer` 实例；本轮未提交、未推送、未发布安装包。
+
+
 ### 第 260 轮补充：B 站视频侧栏不再以静态截帧替换原生画面；尝试修复弹幕/字幕丢失与 4K 请求路径，重整顶栏并新增自动连播推荐
 
 - **用户反馈与旧 0.1.8 实测复现。** 用户报告 B 站 4K 视频最高只到 1080P、弹幕/字幕丢失、点击播放上方相关按钮会让当前视频画面丢失或停帧，并要求重整顶栏和增加自动连播推荐视频。隔离匿名旧版（0.1.8，20:44 前）播放公开视频《电影里的菜都是真的吗？国宴大厨点评美食电影》（`BV1ocUQzVEa3`）得到 1920×1080、d3d11va、29.97 FPS、1556 条弹幕。真实点击「推荐视频」或底部「高清1080P」面板时，旧代码把所有 `overlayOpen` 面板当成会遮挡原生 Win32 mpv 子窗，立即隐藏原生窗口并抓一张静态 PNG（实测 `snap.srcLen=8822230` 字节）顶替；此后视频视觉上变成一张静帧。真实点击 720P 后原生 `loadSeq` 1→2、重建 ASS 轨、约数秒过渡内 `audioReady/hwdec/fps` 尚未恢复，再恢复。B 站在线字幕仅渲染在 DOM `.vs-subtitle`，硬解时被原生 mpv 子窗口盖住不可见；每次 `mpv_load_danmaku` 都用 `sub-add ... select` 新加一条生成轨，旧轨不删除，轨道会累积（实测出现 `sub:1:WPlayer 弹幕:false`、`sub:2:WPlayer 弹幕:true` 等重复）。

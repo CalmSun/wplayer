@@ -1,6 +1,6 @@
 [package]
 name = "wplayer"
-version = "0.2.0"
+version = "0.2.1"
 description = "WPlayer — 极光声场：本地与在线音乐、视频的统一播放器"
 authors = ["WPlayer Contributors"]
 license = "MIT OR Apache-2.0"
@@ -35,3 +35,4 @@ libloading = "0.9"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.56"
+windows = { version = "0.62", features = ["Win32_System_Com", "Win32_UI_Shell", "Win32_Foundation"] }

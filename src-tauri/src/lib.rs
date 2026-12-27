@@ -1,9 +1,11 @@
 //! WPlayer desktop host: wires the Rust providers to the Vue UI over Tauri IPC.
 
+mod default_player;
 mod downloads;
 mod extras;
 mod mpv;
 mod state;
+mod updater;
 
 use state::AppState;
 use std::sync::Arc;
@@ -32,6 +34,27 @@ fn app_info(app: tauri::AppHandle, state: St<'_>) -> serde_json::Value {
 }
 
 #[tauri::command]
+fn default_player_status() -> default_player::DefaultPlayerStatus { default_player::build_status() }
+
+#[tauri::command]
+fn default_player_register() -> Result<default_player::DefaultPlayerStatus, String> { default_player::register_default_player() }
+
+#[tauri::command]
+fn default_player_unregister() -> Result<default_player::DefaultPlayerStatus, String> { default_player::unregister_default_player() }
+
+#[tauri::command]
+fn default_player_open_settings() -> Result<(), String> { default_player::launch_default_apps_settings() }
+
+#[tauri::command]
+fn default_player_take_open_files() -> Vec<String> { default_player::take_open_files() }
+
+#[tauri::command]
+async fn library_import_files(state: St<'_>, paths: Vec<String>) -> Result<wplayer_library::OpenedMedia, String> {
+    let library = state.library.clone();
+    tauri::async_runtime::spawn_blocking(move || library.import_media_files(&paths)).await.map_err(|e| e.to_string())?.map_err(err)
+}
+
+#[tauri::command]
 async fn pick_folder(app: tauri::AppHandle) -> Result<String, String> {
     use tauri_plugin_dialog::DialogExt;
     let picked = tauri::async_runtime::spawn_blocking(move || app.dialog().file().blocking_pick_folder()).await.map_err(|e| e.to_string())?;
@@ -45,6 +68,22 @@ async fn check_update(app: tauri::AppHandle, state: St<'_>) -> Result<serde_json
     let current = app.package_info().version.to_string();
     Ok(extras::check_update(&state, &current).await)
 }
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdaterDownloadArgs { url: String, asset_name: Option<String>, asset_size: Option<u64> }
+
+#[tauri::command]
+async fn updater_download_start(app: tauri::AppHandle, state: St<'_>, args: UpdaterDownloadArgs) -> Result<updater::DownloadStatus, String> {
+    let state = state.inner().clone();
+    updater::start_download(app, state, args.url, args.asset_name, args.asset_size).await
+}
+#[tauri::command]
+fn updater_download_status(state: St<'_>) -> updater::DownloadStatus { updater::download_status(&state) }
+#[tauri::command]
+fn updater_download_cancel(state: St<'_>) { updater::cancel_download(&state); }
+#[tauri::command]
+fn updater_open_downloaded(state: St<'_>, reveal: Option<bool>) -> Result<(), String> { updater::open_downloaded(&state, reveal.unwrap_or(false)) }
 
 // ── Tray / desktop lyrics / global keys ─────────────────────────────────
 #[tauri::command]
@@ -853,9 +892,14 @@ async fn mpv_set_rate(rate: f64) -> Result<(), String> { tauri::async_runtime::s
 #[tauri::command]
 async fn mpv_set_sub_visibility(on: bool) -> Result<(), String> { tauri::async_runtime::spawn_blocking(move || mpv::set_flag("sub-visibility", on)).await.map_err(|e| e.to_string())? }
 #[tauri::command]
-async fn mpv_load_danmaku(state: St<'_>, ass: String) -> Result<(), String> {
+async fn mpv_load_danmaku(state: St<'_>, ass: String, seq: Option<u64>) -> Result<(), String> {
     let dir = state.data_dir.join("danmaku-cache");
-    tauri::async_runtime::spawn_blocking(move || mpv::load_danmaku(&dir, &ass)).await.map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || mpv::load_danmaku(&dir, &ass, seq)).await.map_err(|e| e.to_string())?
+}
+#[tauri::command]
+async fn mpv_load_subtitle(state: St<'_>, ass: Option<String>) -> Result<(), String> {
+    let dir = state.data_dir.join("subtitle-cache");
+    tauri::async_runtime::spawn_blocking(move || mpv::load_subtitle(&dir, ass.as_deref())).await.map_err(|e| e.to_string())?
 }
 #[tauri::command]
 async fn mpv_snapshot(state: St<'_>) -> Result<String, String> {
@@ -892,7 +936,14 @@ fn create_main_window(app: &tauri::App, isolated_data_dir: Option<std::path::Pat
     let url = tauri::WebviewUrl::App("index.html".into());
     let mut builder = tauri::WebviewWindowBuilder::new(app, "main", url)
         .title("WPlayer").inner_size(1480.0, 920.0).min_inner_size(1120.0, 700.0).center()
-        .decorations(false).transparent(false).shadow(true).resizable(true).visible(true);
+        .decorations(false).shadow(true).resizable(true).visible(true);
+    // Windows: transparent WebView + WS_EX_NOREDIRECTIONBITMAP (no DWM blur) lets the native mpv child sit below
+    // DOM, so top/bottom overlays float over the actual picture. Other platforms keep the opaque window.
+    #[cfg(windows)]
+    { builder = builder.transparent(true).no_redirection_bitmap(true); }
+    #[cfg(not(windows))]
+    { builder = builder.transparent(false); }
+    builder = builder;
     if let Some(dir) = isolated_data_dir {
         let _ = std::fs::create_dir_all(&dir);
         builder = builder.data_directory(dir);
@@ -905,7 +956,20 @@ fn main_window(app: &tauri::App) -> Option<tauri::WebviewWindow> { app.get_webvi
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let isolated_profile_start = std::env::var_os("WPLAYER_DATA_DIR").map(std::path::PathBuf::from).filter(|p| p.is_absolute()).is_some();
+    let mut builder = tauri::Builder::default();
+    // Isolated QA profiles must not steal files from the normal user instance (the plugin mutex id is app-wide).
+    // WPLAYER_SINGLE_INSTANCE_TEST lets an isolated QA profile opt into the lock to verify forwarding without touching real user data.
+    if !isolated_profile_start || std::env::var_os("WPLAYER_SINGLE_INSTANCE_TEST").is_some() {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, args, cwd| {
+            let files = default_player::media_args(args, Some(std::path::Path::new(&cwd)));
+            if !files.is_empty() { default_player::push_open_files(files.clone()); }
+            if let Some(win) = app.get_webview_window("main") { let _ = win.show(); let _ = win.unminimize(); let _ = win.set_focus(); }
+            if !files.is_empty() { let _ = app.emit("wplayer://open-files", files); }
+        }));
+    }
+    builder
+        .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
@@ -924,6 +988,9 @@ pub fn run() {
             }
             let (state, _) = AppState::init(&data_dir, app.handle().clone());
             app.manage(Arc::new(state));
+            // Files passed by Explorer/Open With or a second launch. Isolated QA profiles accept CLI files but
+            // never register as the default or receive WM_COPYDATA from the normal instance.
+            default_player::push_open_files(default_player::media_args(std::env::args(), std::env::current_dir().ok().as_deref()));
             // Tray + global media shortcuts (non-fatal on failure).
             if let Err(e) = extras::setup_tray(app) { eprintln!("[wplayer] tray unavailable: {e}"); }
             extras::setup_global_shortcuts(app);
@@ -970,8 +1037,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
-            ping, app_info, pick_folder, save_prefs, check_update,
-            mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_snapshot, mpv_audio_add, mpv_set_option, mpv_set_hwdec, mpv_get_hwdec, mpv_set_video_sync, mpv_get_video_sync, mpv_diag, mpv_stop,
+            ping, app_info, pick_folder, save_prefs, check_update, updater_download_start, updater_download_status, updater_download_cancel, updater_open_downloaded, default_player_status, default_player_register, default_player_unregister, default_player_open_settings, default_player_take_open_files, library_import_files,
+            mpv_available, mpv_open, mpv_state, mpv_set_pause, mpv_seek, mpv_set_bounds, mpv_set_volume, mpv_set_rate, mpv_set_sub_visibility, mpv_add_subtitle, mpv_load_danmaku, mpv_load_subtitle, mpv_snapshot, mpv_audio_add, mpv_set_option, mpv_set_hwdec, mpv_get_hwdec, mpv_set_video_sync, mpv_get_video_sync, mpv_diag, mpv_stop,
             lyrics_window_set, lyrics_window_state, lyrics_window_drag, lyrics_window_set_locked, lyrics_window_get_locked, lyrics_window_save_state, lyrics_window_read_state, lyrics_broadcast, lyrics_window_set_passthrough, lyrics_window_debug, tray_set_title,
             eq_get, eq_set,
             library_tracks, library_embedded_lyrics, library_videos, library_albums, library_artists, library_scan, library_scan_configured, library_mark_played, library_set_video_duration, history_note_playback, history_note_video, listening_history, listening_clear,

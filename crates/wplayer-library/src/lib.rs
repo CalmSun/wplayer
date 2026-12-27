@@ -87,6 +87,11 @@ pub struct ListeningEntry {
     pub position_ms: u64, pub played_at: i64, pub counted: bool,
 }
 
+/// Result of registering explicitly opened files in the local library.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenedMedia { pub tracks: Vec<Track>, pub videos: Vec<VideoItem> }
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ScanReport {
@@ -200,6 +205,39 @@ impl Library {
         }
         for p in &gone_v { conn.execute("DELETE FROM videos WHERE file_path=?1", params![p]).map_err(sql_err)?; report.removed += 1; }
         Ok(report)
+    }
+
+    /// Register explicitly opened media files (OS file association / Open With) in the library without rescanning folders.
+    /// Existing records keep their id and counters; metadata is refreshed only when the file size changed.
+    pub fn import_media_files(&self, paths: &[String]) -> Result<OpenedMedia, WPlayerError> {
+        let mut tracks: Vec<Track> = Vec::new();
+        let mut videos: Vec<VideoItem> = Vec::new();
+        for raw in paths {
+            let path = Path::new(raw);
+            let Ok(meta) = fs::metadata(path) else { continue; };
+            if !meta.is_file() { continue; }
+            let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let key = path.to_string_lossy().to_string();
+            if AUDIO_EXTS.contains(&ext.as_str()) {
+                let unchanged = self.audio_unchanged(&key, meta.len())?;
+                if !unchanged { self.insert_audio_file(path, meta.len() as u64)?; }
+                if let Some(t) = self.track_by_path(&key)? { tracks.push(t); }
+            } else if VIDEO_EXTS.contains(&ext.as_str()) {
+                if !self.video_exists(&key)? { self.upsert_video(path, meta.len() as u64, 0)?; }
+                if let Some(v) = self.video_by_path(&key)? { videos.push(v); }
+            }
+        }
+        Ok(OpenedMedia { tracks, videos })
+    }
+
+    fn track_by_path(&self, path: &str) -> Result<Option<Track>, WPlayerError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT id,title,artist,album,album_artist,genre,year,track_no,duration_ms,format,sample_rate,bitrate,bit_depth,file_path,file_size,cover,added_at,play_count,last_played_at FROM tracks WHERE file_path=?1", params![path], row_to_track).optional().map_err(sql_err)
+    }
+
+    fn video_by_path(&self, path: &str) -> Result<Option<VideoItem>, WPlayerError> {
+        let conn = self.conn.lock().unwrap();
+        conn.query_row("SELECT id,title,file_path,file_size,duration_ms,format,added_at,play_count,last_played_at FROM videos WHERE file_path=?1", params![path], row_to_video).optional().map_err(sql_err)
     }
 
     fn audio_unchanged(&self, path: &str, size: u64) -> Result<bool, WPlayerError> {
@@ -667,7 +705,9 @@ mod tests {
     struct TempDir(PathBuf);
     impl TempDir {
         fn new(tag: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("wplayer-lib-test-{tag}-{}", now_ms()));
+            static TEST_DIR_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let seq = TEST_DIR_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("wplayer-lib-test-{tag}-{}-{seq}", std::process::id()));
             fs::create_dir_all(&dir).unwrap();
             Self(dir)
         }
@@ -715,6 +755,23 @@ mod tests {
         let one = lib.listening_history(100).unwrap(); assert_eq!(one.len(), 1); assert_eq!((one[0].item_id.as_str(), one[0].source.as_str(), one[0].subtitle.as_str()), ("ne:123", "netease", "加木"));
     }
 
+    #[test]
+    fn import_media_files_registers_opened_files_without_rescan() {
+        let td = TempDir::new("import-files");
+        let video = td.0.join("Opened Sample.MKV"); fs::write(&video, b"not-a-real-mkv").unwrap();
+        let track = td.0.join("opened-song.wav"); write_wav(&track, 0.4, 440.0);
+        let ignored = td.0.join("readme.txt"); fs::write(&ignored, b"x").unwrap();
+        let lib = Library::open_in_memory().unwrap();
+        let paths = vec![video.to_string_lossy().to_string(), track.to_string_lossy().to_string(), ignored.to_string_lossy().to_string(), td.0.join("missing.mp4").to_string_lossy().to_string()];
+        let opened = lib.import_media_files(&paths).unwrap();
+        assert_eq!(opened.videos.len(), 1); assert_eq!(opened.videos[0].format, "MKV");
+        assert_eq!(opened.tracks.len(), 1);
+        assert_eq!(lib.videos().unwrap().len(), 1); assert_eq!(lib.tracks().unwrap().len(), 1);
+        // Re-import is idempotent and returns the same rows (same ids/counters).
+        let again = lib.import_media_files(&paths[..2]).unwrap();
+        assert_eq!(again.videos[0].id, opened.videos[0].id); assert_eq!(again.tracks[0].id, opened.tracks[0].id);
+        assert_eq!(lib.videos().unwrap().len(), 1);
+    }
     #[test]
     fn scan_search_and_rescan_are_idempotent() {
         let td = TempDir::new("scan");

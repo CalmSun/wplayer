@@ -11,6 +11,7 @@ use wplayer_bilibili::{BilibiliClient, MediaProxy};
 use wplayer_library::Library;
 use wplayer_netease::NeteaseClient;
 use crate::downloads::DownloadCoordinator;
+use crate::updater::UpdaterState;
 
 pub struct AppState {
     pub data_dir: PathBuf,
@@ -29,6 +30,8 @@ pub struct AppState {
     /// Host-side playback journal shared with blocking writers. Only real engine status ticks
     /// (audio worker) or decoded native frames (local video) feed it.
     pub listening_shared: Arc<Mutex<ListeningRecorder>>,
+    /// In-app updater cache and installer download state.
+    pub updater: UpdaterState,
 }
 
 /// Last rendered playable item per playback engine. Metadata is written by the UI only for display;
@@ -102,7 +105,7 @@ impl AppState {
         let proxy = tauri::async_runtime::block_on(wplayer_bilibili::start_media_proxy()).expect("start media proxy");
         let http = reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build().expect("http client");
         let recorder = Arc::new(Mutex::new(ListeningRecorder::new()));
-        let state = Self { data_dir: data_dir.to_path_buf(), app_handle, audio: AudioEngine::new(), library, netease, bilibili, proxy, http, config: Mutex::new(config), downloads: Arc::new(DownloadCoordinator::default()), listening_shared: recorder };
+        let state = Self { data_dir: data_dir.to_path_buf(), app_handle, audio: AudioEngine::new(), library, netease, bilibili, proxy, http, config: Mutex::new(config), downloads: Arc::new(DownloadCoordinator::default()), listening_shared: recorder, updater: UpdaterState::new() };
         (state, ())
     }
 

@@ -13,7 +13,7 @@ describe('danmaku ASS builder (libmpv / libass)', () => {
     // 50% opacity -> alpha byte 0x80 (ASS alpha 00 is opaque).
     const half = buildDanmakuAss([item(0, 'x')], { opacity: 0.5 })
     expect(half).toContain('\\alpha&H80&')
-    expect(half).toMatch(/Style: Scroll,Microsoft YaHei,42,&H80FFFFFF/)
+    expect(half).toMatch(/Style: Scroll,Microsoft YaHei UI,42,&H80FFFFFF/)
   })
 
   it('formats and parses ASS timestamps without rounding seconds to 60', () => {

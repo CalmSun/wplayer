@@ -1,6 +1,6 @@
 [package]
 name = "wplayer"
-version = "0.1.8"
+version = "0.2.0"
 description = "WPlayer — 极光声场：本地与在线音乐、视频的统一播放器"
 authors = ["WPlayer Contributors"]
 license = "MIT OR Apache-2.0"
@@ -19,6 +19,7 @@ tauri = { version = "2", features = ["protocol-asset", "tray-icon", "image-png"]
 tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 tauri-plugin-global-shortcut = "2"
+tauri-plugin-single-instance = "2"
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
@@ -31,3 +32,6 @@ wplayer-bilibili = { path = "../crates/wplayer-bilibili" }
 keyring = { version = "3", features = ["windows-native"] }
 base64 = "0.22"
 libloading = "0.9"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+winreg = "0.56"

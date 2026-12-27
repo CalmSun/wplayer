@@ -24,6 +24,12 @@ export interface ArtistSummary { name: string; trackCount: number; albumCount: n
 export interface Playlist { id: string; name: string; description: string; cover?: string | null; createdAt: number; updatedAt: number; trackCount: number }
 export interface PlayEntry { trackId: string; title: string; itemJson: string; addedAt: number; position: number }
 export interface ScanReport { audioAdded: number; videoAdded: number; removed: number; skipped: number }
+export interface DefaultPlayerStatus {
+  supported: boolean; platform: string; exe: string; registered: boolean; pointsToCurrent: boolean;
+  audioExts: string[]; videoExts: string[]; audioTotal: number; videoTotal: number;
+  defaultAudioCount: number; defaultVideoCount: number; registeredApps: boolean; message: string;
+}
+export interface OpenedMedia { tracks: Track[]; videos: VideoItem[] }
 export interface AudioStatus { state: 'idle' | 'loading' | 'playing' | 'paused' | 'stopped' | 'ended' | 'error'; positionMs: number; durationMs: number; volume: number; trackId?: string | null }
 export interface LyricWord { startMs: number; endMs: number; text: string }
 export interface LyricLine { startMs: number; endMs?: number | null; text: string; translation?: string | null; romanization?: string | null; words: LyricWord[]; /** True when `words` were spread across characters from line timestamps (LRC) rather than real YRC word timings. */ wordsEstimated?: boolean }
@@ -70,7 +76,8 @@ export interface BiliViewPoint { kind: number; fromSec: number; toSec: number; c
 export interface BiliUserVideosPage { items: MediaItem[]; page: number; pageSize: number; total: number; totalPages: number; nextPage: number | null }
 export interface FavFolder { id: number; title: string; mediaCount: number }
 export interface UserSummary { mid: number; uname: string; face: string; sign: string }
-export interface UpdateInfo { current: string; latest?: string; hasUpdate?: boolean; url?: string; assetUrl?: string; notes?: string; publishedAt?: string; error?: string }
+export interface UpdateInfo { current: string; latest?: string; hasUpdate?: boolean; url?: string; assetUrl?: string; assetName?: string | null; assetSize?: number | null; notes?: string; publishedAt?: string; source?: string; error?: string; checkedAt?: number; cached?: boolean }
+export interface UpdateDownloadStatus { active: boolean; done: boolean; cancelled: boolean; downloaded: number; total: number; percent: number; path?: string | null; fileName: string; error?: string | null }
 export interface EqState { freqs: number[]; gains: number[]; preamp: number; enabled: boolean }
 export interface MpvState { available: boolean; active: boolean; positionMs: number; durationMs: number; paused: boolean; ended: boolean; hwdec: string; vo: string; videoW: number; videoH: number; fps: number; droppedFrames: number; voDroppedFrames?: number; displaySyncActive?: boolean; displayFps?: number; subtitle: string; tracks: { id: number; kind: string; title: string; lang: string; selected: boolean; external: boolean; codec: string }[]; loadSeq?: number; fileLoaded?: boolean; audioReady?: boolean }
 export const isTauri = (): boolean => typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window
@@ -144,7 +151,8 @@ export const api = {
   mpvSetSubVisibility: (on: boolean) => invoke<void>('mpv_set_sub_visibility', { on }),
   mpvAddSubtitle: (path: string) => invoke<void>('mpv_add_subtitle', { path }),
   mpvAudioAdd: (url: string) => invoke<void>('mpv_audio_add', { url }),
-  mpvLoadDanmaku: (ass: string) => invoke<void>('mpv_load_danmaku', { ass }),
+  mpvLoadDanmaku: (ass: string, seq?: number) => invoke<void>('mpv_load_danmaku', { ass, seq: seq ?? null }),
+  mpvLoadSubtitle: (ass: string | null) => invoke<void>('mpv_load_subtitle', { ass }),
   mpvSetOption: (name: string, value: string) => invoke<void>('mpv_set_option', { name, value }),
   mpvSetHwdec: (mode: string) => invoke<void>('mpv_set_hwdec', { mode }),
   mpvGetHwdec: () => invoke<string>('mpv_get_hwdec'),
@@ -242,6 +250,10 @@ export const api = {
   biliVideoShot: (url: string) => invoke<string>('bili_video_shot', { url }),
   // desktop extras
   checkUpdate: () => invoke<UpdateInfo>('check_update'),
+  updateDownloadStart: (args: { url: string; assetName?: string | null; assetSize?: number | null }) => invoke<UpdateDownloadStatus>('updater_download_start', { args }),
+  updateDownloadStatus: () => invoke<UpdateDownloadStatus>('updater_download_status'),
+  updateDownloadCancel: () => invoke<void>('updater_download_cancel'),
+  updateOpenDownloaded: (reveal = false) => invoke<void>('updater_open_downloaded', { reveal }),
   lyricsWindowSet: (open: boolean) => invoke<void>('lyrics_window_set', { open }),
   lyricsWindowState: () => invoke<boolean>('lyrics_window_state'),
   lyricsWindowDrag: () => invoke<void>('lyrics_window_drag'),
@@ -257,6 +269,13 @@ export const api = {
   traySetTitle: (title: string) => invoke<void>('tray_set_title', { title }),
   eqGet: () => invoke<EqState>('eq_get'),
   eqSet: (gains: number[], preamp: number, enabled: boolean) => invoke<EqState>('eq_set', { gains, preamp, enabled }),
+  // default media player
+  defaultPlayerStatus: () => invoke<DefaultPlayerStatus>('default_player_status'),
+  defaultPlayerRegister: () => invoke<DefaultPlayerStatus>('default_player_register'),
+  defaultPlayerUnregister: () => invoke<DefaultPlayerStatus>('default_player_unregister'),
+  defaultPlayerOpenSettings: () => invoke<void>('default_player_open_settings'),
+  takeOpenFiles: () => invoke<string[]>('default_player_take_open_files'),
+  importMediaFiles: (paths: string[]) => invoke<OpenedMedia>('library_import_files', { paths }),
 }
 
 export async function listen<T>(event: string, handler: (payload: T) => void): Promise<() => void> {

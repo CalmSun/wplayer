@@ -25,6 +25,9 @@ export const useLibraryStore = defineStore('library', {
     historyError: '',
     historyLoaded: false,
     historySeq: 0,
+    /** Files handed over by OS "Open With"/default player; consumed once the shell and player are ready. */
+    pendingOpenedFiles: [] as string[],
+    openedFilesHandled: false,
   }),
   getters: {
     hasLocal(state): boolean { return state.tracks.length > 0 || state.videos.length > 0 },
@@ -119,6 +122,10 @@ export const useLibraryStore = defineStore('library', {
       const token = biliNavEpoch.next()
       try { const nav = await api.biliNav(); if (biliNavEpoch.isCurrent(token)) this.biliNav = nav } catch { if (biliNavEpoch.isCurrent(token)) this.biliNav = null }
     },
+    /** Queue OS-opened files (module invocation, second instance or bare CLI arguments). */
+    noteOpenedFiles(paths: string[]) { if (paths.length) this.pendingOpenedFiles = Array.from(new Set([...this.pendingOpenedFiles, ...paths])) },
+    trackFromOpened(t: Track): MediaItem { return this.trackToItem(t) },
+    videoFromOpened(v: VideoItem): MediaItem { return this.videoToItem(v) },
     trackToItem(t: Track): MediaItem {
       return { id: t.id, source: 'local', kind: 'audio', title: t.title, subtitle: t.artist, artists: [{ name: t.artist }], album: t.album || null, coverUrl: t.cover ?? null, durationMs: t.durationMs, badges: [t.format, ...(t.bitDepth >= 24 ? ['Hi-Res'] : [])].filter(Boolean), nativeId: t.id, localPath: t.filePath, webUrl: null }
     },

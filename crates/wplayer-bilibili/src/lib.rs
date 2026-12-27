@@ -47,6 +47,12 @@ pub struct BilibiliClient {
     cookies: Arc<Mutex<HashMap<String, String>>>,
 }
 
+/// Web-equivalent DASH playurl request. Omits `try_look=1`: with a real logged-in VIP cookie that preview flag
+/// made Bilibili answer qn=120/127 with only <=1080P even though the account could open 4K via a normal web playurl.
+fn playurl_url(bvid: &str, cid: i64, qn: u32) -> String {
+    format!("https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&qn={qn}&fnval=4048&fnver=0&fourk=1&platform=pc", urlencoding::encode(bvid))
+}
+
 impl BilibiliClient {
     pub fn new() -> Self {
         let jar = Arc::new(Jar::default());
@@ -293,7 +299,11 @@ impl BilibiliClient {
     }
     /// Playback info. Tries DASH (fnval=4048) first, then progressive durl.
     pub async fn playurl(&self, bvid: &str, cid: i64, qn: u32) -> Result<PlayInfo> {
-        let url = format!("https://api.bilibili.com/x/player/playurl?bvid={}&cid={cid}&qn={qn}&fnval=4048&fnver=0&fourk=1&try_look=1", urlencoding::encode(bvid));
+        // Browser-equivalent request: a fresh session has no buvid fingerprint yet, and Bilibili may withhold
+        // high tiers (4K/HDR) or challenge an un-fingerprinted web request. prime_buvid only asks Bilibili for
+        // its public buvid3/4 cookies; it never fabricates membership or bypasses the account's real entitlement.
+        if self.cookies.lock().unwrap().get("buvid3").map(|s| s.is_empty()).unwrap_or(true) { self.prime_buvid().await; }
+        let url = playurl_url(bvid, cid, qn);
         let v = self.get_json(&url).await?;
         let code = v.get("code").and_then(Value::as_i64).unwrap_or(-1);
         if code != 0 { return Err(api_err(code, v.get("message").and_then(Value::as_str).unwrap_or(""))); }
@@ -374,6 +384,8 @@ impl BilibiliClient {
     pub async fn playurl_capped(&self, bvid: &str, cid: i64, preferred_qn: u32, cap_qn: u32) -> Result<PlayInfo> {
         let mut qn = preferred_qn.max(16);
         if cap_qn > 0 && qn > cap_qn { qn = cap_qn; }
+        // A single web-equivalent request (fourk=1, no try_look) returns the full ladder the account is
+        // actually entitled to; no extra 120-tier probe is needed and anonymous playback stays fast.
         let mut info = self.playurl(bvid, cid, qn).await?;
         if cap_qn > 0 {
             info.videos.retain(|v| v.id <= cap_qn);
@@ -742,16 +754,41 @@ impl BilibiliClient {
 
     // ── Danmaku & subtitles ───────────────────────────────────────────
     /// Fetch all danmaku segments for a cid and return sorted by time.
+    ///
+    /// Bilibili serves historical danmaku in 6-minute segments (`seg.so`). The previous formula capped at 12
+    /// segments (72 min), and an unknown/zero duration requested only segment 1, silently dropping every later
+    /// comment on long videos or cards whose duration had not arrived yet. Use the real duration to size the
+    /// request, never exceed 200 segments (20 hours), and when duration is unknown keep advancing until the
+    /// server returns an empty/missing segment. Known-duration requests are fetched concurrently in bounded batches.
     pub async fn danmaku(&self, cid: i64, duration_ms: u64) -> Result<Vec<Danmaku>> {
-        let segments = ((duration_ms / 1000 / 360) + 1).clamp(1, 12) as i64;
+        const SEGMENT_MS: u64 = 360_000;
+        const MAX_SEGMENTS: usize = 200;
+        let seg_url = |seg: usize| format!("https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&pid={cid}&segment_index={seg}");
         let mut all: Vec<Danmaku> = Vec::new();
-        for seg in 1..=segments {
-            let url = format!("https://api.bilibili.com/x/v2/dm/web/seg.so?type=1&oid={cid}&pid={cid}&segment_index={seg}");
-            let resp = match self.http.get(&url).header("Referer", REFERER).send().await { Ok(r) => r, Err(_) => continue };
-            let bytes = match resp.bytes().await { Ok(b) => b, Err(_) => continue };
-            if bytes.is_empty() { continue; }
-            let mut parsed = parse_danmaku_proto(&bytes);
-            all.append(&mut parsed);
+        if duration_ms > 0 {
+            let segments = (((duration_ms + SEGMENT_MS - 1) / SEGMENT_MS) as usize).clamp(1, MAX_SEGMENTS);
+            // Bounded concurrent batches: long videos no longer become N sequential round trips.
+            for start in (0..segments).step_by(6) {
+                let end = (start + 6).min(segments);
+                let parts: Vec<Vec<Danmaku>> = futures_util::future::join_all((start + 1..=end).map(|seg| {
+                    let url = seg_url(seg);
+                    async move {
+                        let resp = match self.http.get(&url).header("Referer", REFERER).send().await { Ok(r) => r, Err(_) => return Vec::new() };
+                        match resp.bytes().await { Ok(b) if !b.is_empty() => parse_danmaku_proto(&b), _ => Vec::new() }
+                    }
+                })).await;
+                for mut part in parts { all.append(&mut part); }
+            }
+        } else {
+            // Unknown duration: probe sequentially until an empty segment (or the hard ceiling) so late comments are not lost.
+            for seg in 1..=MAX_SEGMENTS {
+                let resp = match self.http.get(&seg_url(seg)).header("Referer", REFERER).send().await { Ok(r) => r, Err(_) => break };
+                let bytes = match resp.bytes().await { Ok(b) => b, Err(_) => break };
+                if bytes.is_empty() { break; }
+                let mut parsed = parse_danmaku_proto(&bytes);
+                if parsed.is_empty() { break; }
+                all.append(&mut parsed);
+            }
         }
         all.sort_by_key(|d| d.time_ms);
         Ok(all)
@@ -1567,6 +1604,13 @@ mod tests {
     }
 
     fn stream(id: u32, mime: &str) -> StreamInfo { StreamInfo { url: format!("https://cdn/{id}.m4s"), backup_urls: vec![], codecs: "avc1".into(), codecid: 7, mime_type: mime.into(), width: 0, height: 0, bandwidth: 1, id, frame_rate: "30".into() } }
+
+    #[test]
+    fn playurl_requests_full_web_ladder_without_preview_flag() {
+        let url = playurl_url("BV1test", 123, 127);
+        assert!(url.contains("fnval=4048") && url.contains("fourk=1") && url.contains("platform=pc"));
+        assert!(!url.contains("try_look=1"));
+    }
 
     #[test]
     fn quality_is_only_the_streams_actually_served() {

@@ -5,11 +5,14 @@ import { isTauri } from '@/api'
 import { useNavStore } from '@/stores/nav'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
+import { useUpdaterStore } from '@/stores/updater'
+import { DownloadCloud } from 'lucide-vue-next'
 
 const emit = defineEmits<{ login: [provider: 'netease' | 'bilibili'] }>()
 const nav = useNavStore()
 const player = usePlayerStore()
 const library = useLibraryStore()
+const updater = useUpdaterStore()
 const maximized = ref(false)
 let win: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>> | null = null
 let unlisten: (() => void) | null = null
@@ -72,6 +75,7 @@ onBeforeUnmount(() => unlisten?.())
         <Moon v-if="nav.theme === 'dark'" :size="16" /><Sun v-else :size="16" />
       </button>
       <button class="icon-btn" title="播放队列" :class="{ active: nav.queueOpen }" @click="nav.toggleQueue()"><ListMusic :size="16" /></button>
+      <button v-if="updater.available" class="icon-btn update-badge" :title="'发现新版本 ' + updater.latestLabel + '，点击查看更新'" @click="nav.openSettingsSection('about')"><DownloadCloud :size="15" /><i></i></button>
       <button class="icon-btn" title="设置" :class="{ active: nav.view === 'settings' }" @click="nav.go('settings')"><Settings :size="16" /></button>
       <div class="win-controls">
         <button class="win-btn" title="沉浸模式 F" @click="toggleFull"><Minimize2 v-if="nav.isFullscreen" :size="14" /><Maximize2 v-else :size="14" /></button>
@@ -84,6 +88,8 @@ onBeforeUnmount(() => unlisten?.())
 </template>
 
 <style scoped>
+.update-badge { position: relative; color: var(--accent-a); }
+.update-badge i { position: absolute; top: 5px; right: 5px; width: 6px; height: 6px; border-radius: 50%; background: #ff5d73; box-shadow: 0 0 0 2px rgba(8,12,24,.8); }
 .titlebar { position: relative; z-index: 30; height: var(--titlebar-h); display: flex; align-items: center; gap: 12px; padding: 0 8px 0 12px; -webkit-app-region: drag; flex-shrink: 0; }
 .brand { display: flex; align-items: center; gap: 10px; min-width: 190px; }
 .icon-btn.small { width: 30px; height: 30px; -webkit-app-region: no-drag; }

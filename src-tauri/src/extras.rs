@@ -79,21 +79,7 @@ pub fn setup_global_shortcuts(app: &tauri::App) {
 
 /// Check GitHub Releases for a newer version. Returns { current, latest, hasUpdate, url, notes, publishedAt, error? }.
 pub async fn check_update(state: &AppState, current: &str) -> serde_json::Value {
-    let req = state.http.get("https://api.github.com/repos/CalmSun/wplayer/releases/latest")
-        .header("User-Agent", "WPlayer-Updater").header("Accept", "application/vnd.github+json");
-    match req.send().await {
-        Ok(resp) if resp.status().is_success() => match resp.json::<serde_json::Value>().await {
-            Ok(v) => {
-                let latest = v.get("tag_name").and_then(|t| t.as_str()).unwrap_or("").trim_start_matches('v').to_string();
-                let has_update = !latest.is_empty() && version_gt(&latest, current);
-                let asset_url = v.get("assets").and_then(|a| a.as_array()).and_then(|arr| arr.iter().find(|a| a.get("name").and_then(|n| n.as_str()).map(|n| n.ends_with("-setup.exe")).unwrap_or(false))).and_then(|a| a.get("browser_download_url")).and_then(|u| u.as_str()).unwrap_or("").to_string();
-                serde_json::json!({ "current": current, "latest": latest, "hasUpdate": has_update, "url": v.get("html_url").and_then(|u| u.as_str()).unwrap_or("https://github.com/CalmSun/wplayer/releases"), "assetUrl": asset_url, "notes": v.get("body").and_then(|b| b.as_str()).unwrap_or("").chars().take(1200).collect::<String>(), "publishedAt": v.get("published_at").and_then(|p| p.as_str()).unwrap_or("") })
-            }
-            Err(e) => serde_json::json!({ "current": current, "error": format!("更新信息解析失败: {e}") }),
-        },
-        Ok(resp) => serde_json::json!({ "current": current, "error": format!("GitHub 返回 HTTP {}", resp.status()) }),
-        Err(e) => serde_json::json!({ "current": current, "error": format!("检查更新失败: {e}") }),
-    }
+    serde_json::to_value(crate::updater::check_update(state, current).await).unwrap_or_default()
 }
 
 fn parse_ver(s: &str) -> Vec<u64> { s.split(['.', '-', '+']).take(3).map(|p| p.parse::<u64>().unwrap_or(0)).collect() }

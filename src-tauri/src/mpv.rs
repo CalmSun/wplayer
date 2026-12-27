@@ -191,6 +191,7 @@ mod win {
     pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
     pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     pub const HWND_TOP: isize = 0;
+    pub const HWND_BOTTOM: isize = 1;
     pub const SWP_NOACTIVATE: u32 = 0x0010;
     pub const SWP_SHOWWINDOW: u32 = 0x0040;
     pub const SWP_HIDEWINDOW: u32 = 0x0080;
@@ -227,16 +228,17 @@ mod win {
         GetWindowRect(main, &mut mr);
         let _ = ScreenToClient;
         let _ = origin;
-        // Child coordinates are relative to the parent's client area. Use SetWindowPos with HWND_TOP.
+        // Child coordinates are relative to the parent's client area. HWND_BOTTOM keeps the native video behind the transparent WebView.
+        // Child below WebView for DOM overlay.
         let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetWindowRect(host, &mut cr);
         let cur_w = cr.right - cr.left; let cur_h = cr.bottom - cr.top;
         if cur_w != w || cur_h != h { MoveWindow(host, x, y, w, h, 1); }
         else {
             // MoveWindow with repaint=0 avoids flicker when only position changed.
-            let _ = SetWindowPos(host, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            let _ = SetWindowPos(host, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW);
         }
-        if !(cur_w == w && cur_h == h) { SetWindowPos(host, HWND_TOP, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
+        if !(cur_w == w && cur_h == h) { SetWindowPos(host, HWND_BOTTOM, x, y, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW); }
         ShowWindow(host, 5);
     }
 }
@@ -324,6 +326,13 @@ impl MpvEngine {
         set_opt("input-default-bindings", "no"); set_opt("input-vo-keyboard", "no"); set_opt("input-media-keys", "no");
         set_opt("terminal", "no"); set_opt("msg-level", "all=info,vo=info,vd=info");
         set_opt("hwdec", "auto-safe"); set_opt("vo", "gpu-next"); set_opt("gpu-api", "d3d11");
+        // Bilibili 126 streams are HEVC Main10 profile 8 with HLG/BT.2020 and Dolby Vision RPU.
+        // Without a tone-mapping chain gpu-next renders them as dark/washed-out SDR. Respect the display's
+        // HDR capability via target-colorspace-hint and apply a colour-preserving HDR->SDR mapping otherwise;
+        // hdr-compute-peak follows scene brightness. Local SDR files are unaffected.
+        set_opt("target-colorspace-hint", "yes"); set_opt("tone-mapping", "bt.2446a"); set_opt("hdr-compute-peak", "yes");
+        // Overlay video stage: fill the full native rectangle proportionally (cover), cropping any excess edge instead of letterboxing.
+        set_opt("panscan", "1.0"); set_opt("keepaspect", "yes");
         set_opt("keep-open", "yes"); set_opt("force-window", "yes"); set_opt("sub-auto", "fuzzy"); set_opt("sub-codepage", "utf8");
         set_opt("volume", "85"); set_opt("audio-file-auto", "no"); set_opt("resume-playback", "no");
         set_opt("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");
@@ -615,12 +624,48 @@ fn prune_danmaku_dir(dir: &Path) {
     for (_, p) in files.into_iter().take(remove) { let _ = std::fs::remove_file(p); }
 }
 
+/// Serialize generated subtitle-track writes. A late older danmaku request must not attach its stale ASS
+/// after a newer settings/quality change has already installed the current one.
+static SUBTITLE_TRACK_LOCK: Mutex<()> = Mutex::new(());
+/// Highest frontend danmaku request generation already applied; an out-of-order older push must not overwrite it.
+static LATEST_DANMAKU_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Latest user-requested danmaku visibility. New generated tracks are only data carriers; this flag controls whether mpv draws subtitles.
+pub fn set_sub_visibility(on: bool) -> Result<(), String> { set_flag("sub-visibility", on) }
+/// Add an ASS track under a stable title and remove every earlier generated track of the same family.
+/// mpv's `sub-add` always appends a new external track; without this cleanup every danmaku setting or
+/// quality switch accumulated dead tracks and could leave the stale/old one selected.
+fn replace_generated_track(p: &str, title: &str, prefix: &str) -> Result<(), String> {
+    command(&["sub-add", p, "select", title])?;
+    let Some(api) = api() else { return Ok(()); };
+    let Some(eng) = ENGINE.lock().unwrap().clone() else { return Ok(()); };
+    let h = { eng.inner.lock().unwrap().mpv };
+    let Some(h) = h else { return Ok(()); };
+    if let Some(tracks) = read_track_list(api, h) {
+        let subs: Vec<&MpvTrack> = tracks.iter().filter(|t| t.kind == "sub" && t.external).collect();
+        let mut generated = subs.iter().filter(|t| t.title == title || (t.codec == "ass" && t.title.starts_with(prefix) && t.id > 0)).map(|t| t.id).collect::<Vec<_>>();
+        generated.sort_unstable();
+        let keep = generated.pop();
+        if let Some(keep) = keep {
+            // Update our cached list immediately so the UI sees only the newly selected real family track.
+            if let Ok(mut g) = eng.inner.lock() { if let Some(list) = read_track_list(api, h) { g.tracks = list; } }
+            for id in generated {
+                let _ = command(&["sub-remove", &id.to_string()]);
+            }
+            let _ = keep;
+        }
+    }
+    Ok(())
+}
 /// Write the ASS danmaku script under a fresh file name and select it in mpv via "sub-add".
 /// Never overwrites a script mpv may still have open, so switching quality or changing danmaku
-/// settings always attaches a clean, current track for the playing file.
-pub fn load_danmaku(dir: &Path, ass: &str) -> Result<(), String> {
+/// settings always attaches a clean, current track for the playing file. The previous generated
+/// WPlayer danmaku track is removed so stale comments cannot survive a quality/settings switch.
+pub fn load_danmaku(dir: &Path, ass: &str, seq: Option<u64>) -> Result<(), String> {
+    if let Some(seq) = seq { LATEST_DANMAKU_SEQ.fetch_max(seq, Ordering::SeqCst); }
     if api().is_none() { return Err("libmpv 不可用".into()); }
     if ENGINE.lock().unwrap().is_none() { return Err("播放器尚未创建".into()); }
+    let _guard = SUBTITLE_TRACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(seq) = seq { if seq < LATEST_DANMAKU_SEQ.load(Ordering::SeqCst) { return Ok(()); } }
     std::fs::create_dir_all(dir).map_err(|e| format!("创建弹幕目录失败: {e}"))?;
     let gen = DANMAKU_GEN.fetch_add(1, Ordering::Relaxed);
     let name = format!("danmaku-{gen:05}.ass");
@@ -628,12 +673,47 @@ pub fn load_danmaku(dir: &Path, ass: &str) -> Result<(), String> {
     std::fs::write(&path, ass.as_bytes()).map_err(|e| format!("写入弹幕脚本失败: {e}"))?;
     let p = path.to_string_lossy().to_string();
     // Give the generated track a stable title: the video stage uses it to exclude danmaku from "字幕轨" cycling.
-    if let Err(e) = command(&["sub-add", &p, "select", "WPlayer 弹幕"]) {
+    if let Err(e) = replace_generated_track(&p, "WPlayer 弹幕", "danmaku-") {
         let _ = std::fs::remove_file(&path);
         return Err(e);
     }
     prune_danmaku_dir(dir);
     Ok(())
+}
+/// Load an ASS subtitle (Bilibili CC / translated captions) into the native video surface.
+/// The DOM `.vs-subtitle` overlay is hidden beneath the mpv child window during hardware playback,
+/// so Bilibili's online captions must be rendered by libass as a real native track like local subtitles.
+/// An empty script/selection removes the generated track. Stable title `WPlayer 字幕` keeps it separate
+/// from danmaku (`WPlayer 弹幕`) and from user-embedded/external subtitle tracks.
+pub fn load_subtitle(dir: &Path, ass: Option<&str>) -> Result<(), String> {
+    if api().is_none() { return Err("libmpv 不可用".into()); }
+    if ENGINE.lock().unwrap().is_none() { return Err("播放器尚未创建".into()); }
+    let _guard = SUBTITLE_TRACK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(ass) = ass.filter(|s| !s.trim().is_empty()) {
+        std::fs::create_dir_all(dir).map_err(|e| format!("创建字幕目录失败: {e}"))?;
+        let gen = DANMAKU_GEN.fetch_add(1, Ordering::Relaxed);
+        let name = format!("subtitle-{gen:05}.ass");
+        let path = dir.join(&name);
+        std::fs::write(&path, ass.as_bytes()).map_err(|e| format!("写入字幕脚本失败: {e}"))?;
+        let p = path.to_string_lossy().to_string();
+        if let Err(e) = replace_generated_track(&p, "WPlayer 字幕", "subtitle-") {
+            let _ = std::fs::remove_file(&path);
+            return Err(e);
+        }
+        Ok(())
+    } else {
+        // No subtitle chosen: remove only previously generated `WPlayer 字幕` tracks, keep user tracks.
+        let Some(api) = api() else { return Ok(()); };
+        let Some(eng) = ENGINE.lock().unwrap().clone() else { return Ok(()); };
+        let h = { eng.inner.lock().unwrap().mpv };
+        let Some(h) = h else { return Ok(()); };
+        if let Some(tracks) = read_track_list(api, h) {
+            let ids: Vec<i64> = tracks.iter().filter(|t| t.kind == "sub" && t.external && t.title == "WPlayer 字幕").map(|t| t.id).collect();
+            for id in ids { let _ = command(&["sub-remove", &id.to_string()]); }
+            if let Ok(mut g) = eng.inner.lock() { if let Some(list) = read_track_list(api, h) { g.tracks = list; } }
+        }
+        Ok(())
+    }
 }
 
 /// Ask mpv for a freeze frame (libass subtitles included) and return it as a data URL.

@@ -1,9 +1,12 @@
 <script setup lang="ts">
 import { onBeforeUnmount, onMounted, ref, watch, watchEffect } from 'vue'
 import { useRoute } from 'vue-router'
+import { api, listen } from '@/api'
+import { firstOpenedItem, openedFilesToast } from '@/lib/openedFiles'
 import { usePlayerStore } from '@/stores/player'
 import { useLibraryStore } from '@/stores/library'
 import { useNavStore } from '@/stores/nav'
+import { useUpdaterStore } from '@/stores/updater'
 import TitleBar from '@/components/TitleBar.vue'
 import SideNav from '@/components/SideNav.vue'
 import PlayerBar from '@/components/PlayerBar.vue'
@@ -23,6 +26,7 @@ import { isUnmodifiedShortcut } from '@/lib/keyboardShortcuts'
 const player = usePlayerStore()
 const library = useLibraryStore()
 const nav = useNavStore()
+const updater = useUpdaterStore()
 const route = useRoute()
 const comments = ref<{ target: string; provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string; mode?: 'hot' | 'time' }>({ target: '', provider: 'netease', id: 0, title: '' })
 function openComments(payload: typeof comments.value) { comments.value = payload; nav.commentsOpen = true; nav.bumpOverlay() }
@@ -68,6 +72,28 @@ function onKey(e: KeyboardEvent) {
   }
 }
 
+// ── Default player / OS-opened files ────────────────────────────────────
+let offOpenFiles: (() => void) | null = null
+let openingFiles = false
+async function flushOpenedFiles(paths?: string[]) {
+  if (openingFiles) { if (paths?.length) library.noteOpenedFiles(paths); return }
+  if (paths?.length) library.noteOpenedFiles(paths)
+  if (!library.pendingOpenedFiles.length) return
+  openingFiles = true
+  const files = [...library.pendingOpenedFiles]; library.pendingOpenedFiles = []
+  try {
+    if (!files.length) return
+    const imported = await api.importMediaFiles(files)
+    if (imported.tracks.length || imported.videos.length) await library.refresh()
+    const item = firstOpenedItem(imported, library.videoFromOpened.bind(library), library.trackFromOpened.bind(library))
+    const hint = openedFilesToast(imported)
+    if (!item) { player.toast(hint.text, 'error'); return }
+    if (hint.text) player.toast(hint.text, hint.kind)
+    await player.playItem(item, { startMs: 0, autoplay: true })
+  } catch (e) { player.toast('打开文件失败：' + ((e as Error).message || ''), 'error') }
+  finally { openingFiles = false; if (library.pendingOpenedFiles.length) window.setTimeout(() => void flushOpenedFiles(), 80) }
+}
+async function pollOpenedFiles() { try { const files = await api.takeOpenFiles(); if (files.length) await flushOpenedFiles(files) } catch { /* browser preview */ } }
 let offFullscreen: (() => void) | null = null
 onMounted(async () => {
   window.addEventListener('keydown', onKey)
@@ -77,6 +103,9 @@ onMounted(async () => {
   player.restoreHistory()
   void player.init()
   await Promise.allSettled([library.init(), nav.init()])
+  try { offOpenFiles = await listen<string[]>('wplayer://open-files', (files) => { void flushOpenedFiles(files) }) } catch { /* older host */ }
+  await pollOpenedFiles()
+  void updater.init()
   try {
     if ('__TAURI_INTERNALS__' in window) {
       const { getCurrentWindow } = await import('@tauri-apps/api/window')
@@ -89,7 +118,7 @@ onMounted(async () => {
 async function syncFullscreen(win: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>>) {
   try { const fs = await win.isFullscreen(); nav.isFullscreen = fs } catch { /* ignore */ }
 }
-onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); offFullscreen?.() })
+onBeforeUnmount(() => { window.removeEventListener('keydown', onKey); offFullscreen?.(); offOpenFiles?.() })
 
 watchEffect(() => {
   const p = player.palette
@@ -104,10 +133,10 @@ watchEffect(() => {
 <template>
   <div class="app-shell" :class="{ 'is-video': player.stage === 'video' && player.isVideo }">
     <AuroraBackground />
-    <TitleBar @login="openLogin" />
+    <TitleBar v-if="!(player.stage === 'video' && player.isVideo)" @login="openLogin" />
 
     <div class="app-body">
-      <SideNav v-if="nav.sidebarVisible" @login="openLogin" />
+      <SideNav v-if="nav.sidebarVisible && !(player.stage === 'video' && player.isVideo)" @login="openLogin" />
       <main class="app-main">
         <!-- Routed pages stay mounted (and keep scroll/filter state) while overlays are shown. -->
         <div class="pages-layer" v-show="player.stage === 'pages'">
@@ -126,7 +155,7 @@ watchEffect(() => {
       </Transition>
     </div>
 
-    <PlayerBar v-if="player.current || nav.playerAlwaysVisible" />
+    <PlayerBar v-if="(player.current || nav.playerAlwaysVisible) && !(player.stage === 'video' && player.isVideo)" />
     <CommandPalette />
     <PlaylistPicker />
     <EqualizerPanel />

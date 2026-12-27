@@ -169,7 +169,13 @@ watch(() => route.query.id, (id) => { if (id && account.value && Number(id) > 0 
 watch(() => ne.activePlaylist?.id, () => { dlClear(); visibleCount.value = 30; pageSize.value = 50 })
 function playAll() { const list = ne.activeTracks; if (list.length) void player.playQueue(list, 0) }
 function shufflePlay() { const list = ne.activeTracks; if (!list.length) return; void player.playQueue(list, Math.floor(Math.random() * list.length)); player.shuffle = true }
-function playItem(item: MediaItem) { void player.playItem(item) }
+/** Clicking one song in a visible NetEase list plays that list from the chosen row, so next/previous keep working in-context. */
+function playFromList(items: MediaItem[], item: MediaItem) {
+  const index = items.findIndex((x) => x.id === item.id)
+  if (index >= 0) void player.playQueue(items, index)
+  else void player.playItem(item)
+}
+function playItem(item: MediaItem) { playFromList(ne.activeTracks, item) }
 function addItem(item: MediaItem) { player.enqueue([item], true) }
 function openComments(item: MediaItem, mode: 'hot' | 'time' = 'hot') {
   if (item.source !== 'netease') return
@@ -573,7 +579,7 @@ onBeforeUnmount(() => { unmounted = true; stopDownloadProgress?.(); stopDownload
         <div v-else-if="searchError" class="empty"><div class="empty-icon"><Search :size="28" /></div><h3>没有找到结果</h3><p>{{ searchError }}</p></div>
         <div v-else class="glass list-card">
           <div class="list-bar-inline"><button class="btn primary sm" @click="results.length && player.playQueue(results, 0)"><Play :size="14" fill="currentColor" /> 播放全部 {{ results.length }} 首</button><button class="btn sm" @click="player.enqueue(results)"><ListPlus :size="14" /> 加入队列</button><button class="btn sm" :disabled="batchBusy" @click="openBatchDialog(results, searchQuery)"><Download :size="14" /> 选择歌曲下载</button></div>
-          <TrackRow v-for="(t, i) in results" :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="playItem" @add="addItem" />
+          <TrackRow v-for="(t, i) in results" :key="t.id + i" :item="t" :index="i" show-index show-cover show-album @play="t => playFromList(results, t)" @add="addItem" />
           <div class="similar-entry"><button class="btn sm" :disabled="!results.length || similarLoading" @click="results[0] && loadSimilar(results[0])"><Sparkles :size="13" /> 与「{{ results[0]?.title ?? '' }}」相似歌曲</button></div>
           <div v-if="searchMoreError" class="search-more-error glass"><span>{{ searchMoreError }}</span><button class="btn sm" :disabled="searchingMore" @click="loadMoreSearch"><RefreshCw :size="13" /> 重试加载更多</button></div>
           <div v-else-if="!searchCursor.done" class="load-more-row"><span class="muted">已显示 {{ results.length }} 首</span><button class="btn sm" :disabled="searchingMore" @click="loadMoreSearch"><LoaderCircle v-if="searchingMore" :size="14" class="spin" /><ChevronDown v-else :size="14" /> 加载更多结果</button></div>
@@ -588,7 +594,7 @@ onBeforeUnmount(() => { unmounted = true; stopDownloadProgress?.(); stopDownload
         <div v-if="similarLoading" class="loading-row"><LoaderCircle :size="22" class="spin" /><span>正在发现相似歌曲…</span></div>
         <template v-else-if="similarSongs.length">
           <div class="glass list-card"><div class="list-bar-inline"><button class="btn primary sm" @click="player.playQueue(similarSongs, 0)"><Play :size="14" fill="currentColor" /> 播放全部 {{ similarSongs.length }} 首</button><button class="btn sm" @click="player.enqueue(similarSongs)"><ListPlus :size="14" /> 加入队列</button><button class="btn sm" @click="openBatchDialog(similarSongs, similarFor)"><Download :size="14" /> 选择歌曲下载</button></div>
-          <TrackRow v-for="(t, i) in similarSongs" :key="t.id" :item="t" :index="i" show-index show-cover show-album :download-mode="true" @play="playItem" @add="addItem" /></div>
+          <TrackRow v-for="(t, i) in similarSongs" :key="t.id" :item="t" :index="i" show-index show-cover show-album :download-mode="true" @play="t => playFromList(similarSongs, t)" @add="addItem" /></div>
         </template>
         <div v-else class="empty small"><div class="empty-icon"><Music2 :size="28" /></div><h3>听听相似的旋律</h3><p>先在网易云搜索结果中打开一首歌，再点击「相似歌曲」；也可以选择当前正在播放的歌曲作种子。</p><button v-if="searchSeedSong" class="btn primary sm" :disabled="similarLoading" @click="loadSimilar(searchSeedSong)"><Sparkles :size="13" /> 发现当前歌曲的相似曲目</button></div>
       </template>
@@ -627,7 +633,7 @@ onBeforeUnmount(() => { unmounted = true; stopDownloadProgress?.(); stopDownload
           </div>
           <div v-if="cloudShown.length" class="glass list-card">
             <div v-for="(c, i) in cloudShown" :key="c.songId" class="cloud-row-wrap">
-              <TrackRow :item="c.item" :index="i" :download-mode="true" show-index show-cover show-album @play="playItem" @add="addItem" />
+              <TrackRow :item="c.item" :index="i" :download-mode="true" show-index show-cover show-album @play="t => playFromList(cloudShown.map(x => x.item), t)" @add="addItem" />
               <div class="cloud-meta" :title="'云盘文件：' + c.fileName + ' · 添加日期：' + formatCloudAdded(c.addedAt ?? 0)"><span v-if="c.item.badges?.includes('SQ')" class="cloud-badge">SQ</span><span class="mono">{{ formatCloudSize(c.fileSize) }}</span><span v-if="cloudSort === 'recent' || cloudSort === 'oldest'" class="mono">{{ formatCloudAdded(c.addedAt ?? 0) }}</span></div>
             </div>
             <div v-if="cloudFiltered.length > cloudVisible" class="load-more-row"><span class="muted">已显示 {{ cloudShown.length }} / {{ cloudFiltered.length }} 首</span><button class="btn sm" @click="cloudVisible += 50"><ChevronDown :size="14" /> 显示更多 50 首</button></div>
@@ -665,11 +671,11 @@ onBeforeUnmount(() => { unmounted = true; stopDownloadProgress?.(); stopDownload
           <div v-if="downloadMsg" class="muted small" style="margin:8px 4px">{{ downloadMsg }}</div>
           <section v-if="recommendedSongs.length" class="block">
             <div class="section-head"><div><div class="eyebrow">DAILY MIX</div><h2><Sparkles :size="19" /> 每日推荐歌曲</h2></div><div class="row gap-8"><button class="btn sm primary" @click="player.playQueue(recommendedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部</button><button class="btn sm" :disabled="batchBusy" @click="openBatchDialog(recommendedSongs, '每日推荐')"><Download :size="13" /> 选择歌曲下载</button></div></div>
-            <div class="glass list-card"><TrackRow v-for="(t, i) in visibleRecommended" :key="t.id" :item="t" :index="i" show-cover :download-mode="true" @play="playItem" @add="addItem" /><div v-if="recommendedSongs.length > visibleRecommended.length" class="load-more-row"><button class="btn sm" @click="visibleCount += 50"><ChevronDown :size="14" /> 显示更多</button></div></div>
+            <div class="glass list-card"><TrackRow v-for="(t, i) in visibleRecommended" :key="t.id" :item="t" :index="i" show-cover :download-mode="true" @play="t => playFromList(recommendedSongs, t)" @add="addItem" /><div v-if="recommendedSongs.length > visibleRecommended.length" class="load-more-row"><button class="btn sm" @click="visibleCount += 50"><ChevronDown :size="14" /> 显示更多</button></div></div>
           </section>
           <section v-if="likedSongs.length" class="block">
             <div class="section-head"><div><div class="eyebrow">LIKED SONGS</div><h2><Heart :size="19" /> 我喜欢的音乐</h2></div><div class="row gap-8"><button class="btn sm primary" @click="player.playQueue(likedSongs, 0)"><Play :size="13" fill="currentColor" /> 播放全部 {{ likedSongs.length }} 首</button><button class="btn sm" :disabled="batchBusy" @click="openBatchDialog(likedSongs, '我喜欢的音乐')"><Download :size="13" /> 选择歌曲下载</button></div></div>
-            <div class="glass list-card"><TrackRow v-for="(t, i) in visibleLiked" :key="t.id + i" :item="t" :index="i" show-cover :download-mode="true" @play="playItem" @add="addItem" /><div v-if="likedSongs.length > visibleLiked.length" class="load-more-row"><span class="muted">已显示 {{ visibleLiked.length }} / {{ likedSongs.length }} 首</span><button class="btn sm" @click="showMoreLiked"><ChevronDown :size="14" /> 加载更多 50 首</button></div></div>
+            <div class="glass list-card"><TrackRow v-for="(t, i) in visibleLiked" :key="t.id + i" :item="t" :index="i" show-cover :download-mode="true" @play="t => playFromList(likedSongs, t)" @add="addItem" /><div v-if="likedSongs.length > visibleLiked.length" class="load-more-row"><span class="muted">已显示 {{ visibleLiked.length }} / {{ likedSongs.length }} 首</span><button class="btn sm" @click="showMoreLiked"><ChevronDown :size="14" /> 加载更多 50 首</button></div></div>
           </section>
           <section class="block">
             <div class="section-head"><div><div class="eyebrow">MY PLAYLISTS</div><h2><ListMusic :size="19" /> 我的歌单</h2></div><span class="muted sub">已获取 {{ myPlaylists.length }} 个</span></div>

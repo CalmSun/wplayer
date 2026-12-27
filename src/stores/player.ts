@@ -108,6 +108,8 @@ export const usePlayerStore = defineStore('player', {
     /** Pending audio seek target: native status can be emitted while a seek command is still queued. */
     _audioSeekGuard: null as null | { trackId: string; targetMs: number; choice: number; until: number },
     _audioSeekChoiceId: 0,
+    /** Quality-preference edit token for NetEase reloads; older async stream lookups must not load stale quality after a newer edit. */
+    _neteaseQualityChoiceId: 0,
     _decodeNoticeId: 0,
     _biliCapPlanId: 0,
     _biliAutoCapRequestId: 0,
@@ -119,6 +121,8 @@ export const usePlayerStore = defineStore('player', {
     _biliAutoCapNativePending: 0,
     /** Request id of any non-automatic (manual) native open still awaiting its mpvOpen reply, so a cap edit can invalidate and recover it instead of letting a stale higher tier finish. */
     _biliManualNativePending: 0,
+    /** Item id whose danmaku list is currently loaded; keeps comments across quality switches and transient fetch failures. */
+    _biliDanmakuItem: '',
     /** Request id of a manual native open invalidated by a cap edit. Its late reply is allowed to enter reconciliation despite the newer request identity. */
     _biliCapInvalidatedManualRequest: 0,
     /** Non-zero while a settled abandoned automatic or manual open is being reconciled to the newest ceiling. Cap edits during this recovery keep this owner alive; manual selection, stop or new playback clear it. */
@@ -579,7 +583,10 @@ export const usePlayerStore = defineStore('player', {
       await this.playVideoElement(el, startMs, autoplay)
     },
     async applyMpvPrefs() {
-      const subOn = readSubVisible(localStorage.getItem('wplayer.subVisible'))
+      // Bilibili danmaku and online captions share one generated ASS track. A remembered local-video
+      // subtitle toggle must never hide them (Bilibili has no visible caption-visibility switch); its
+      // danmaku button clears/rebuilds the ASS content instead. Local videos keep their own preference.
+      const subOn = this.current?.source === 'bilibili' ? true : readSubVisible(localStorage.getItem('wplayer.subVisible'))
       await api.mpvSetSubVisibility(subOn).catch(() => {})
       // Always send the saved rate, including 1x. mpv keeps `speed` across loadfile calls, so
       // skipping 1x left a previous 2x video's speed active on the next video. Use the shared rate writer so a delayed preference call cannot leave a stale speed after a newer user choice.
@@ -597,6 +604,11 @@ export const usePlayerStore = defineStore('player', {
       // Repair stale/unknown persisted values so the UI, the stored preference and mpv agree on the frame-pacing mode.
       if (storedSync !== sync) { try { localStorage.setItem(VIDEO_SYNC_STORAGE_KEY, sync) } catch { /* ignore */ } }
       await this.applyNativeSync(sync)
+      // Apply HDR/Dolby Vision processing for every native video; harmless for SDR sources.
+      await api.mpvSetOption('target-colorspace-hint', 'yes').catch(() => {})
+      await api.mpvSetOption('tone-mapping', 'bt.2446a').catch(() => {})
+      await api.mpvSetOption('hdr-compute-peak', 'yes').catch(() => {})
+      await api.mpvSetOption('panscan', '1.0').catch(() => {})
     },
     /** Shared decode-pref application: capture the current edit token; if a newer user choice exists before the delayed native success replies, re-assert the newest saved mode; never roll the visible preference back over a newer choice. */
     async applyNativeDecode(mode: string) {
@@ -763,7 +775,26 @@ export const usePlayerStore = defineStore('player', {
     /** Change the NetEase audio quality from any page; playback, downloads and both selectors share this reactive value. */
     setNeteaseQuality(value: string): NeteaseQuality {
       const next = writeNeteaseQuality(value)
+      const previous = this.neteaseQuality
       this.neteaseQuality = next
+      // A playing NetEase song was fetched/opened using the old quality-scoped cache key. Changing the
+      // preference must not silently keep claiming the old stream is the new quality; reload from the saved
+      // position with the new preference (the cache key separates streams per quality/account).
+      if (previous !== next && this.current?.source === 'netease' && !this.isVideo && (this.engineState === 'playing' || this.engineState === 'paused' || this.engineState === 'loading')) {
+        const item = this.current
+        const resumeAt = Math.max(0, Math.round(this.positionMs))
+        const wasPlaying = this.engineState === 'playing' || this.engineState === 'loading'
+        const choice = ++this._neteaseQualityChoiceId
+        const stillCurrent = () => this.current?.id === item.id && this._neteaseQualityChoiceId === choice && this.neteaseQuality === next
+        void (async () => {
+          try {
+            await this.startRustAudio(item, resumeAt, wasPlaying, '', item.durationMs || 0, stillCurrent)
+            if (stillCurrent()) this.toast('已按新音质偏好重新加载当前歌曲', 'info')
+          } catch (e) {
+            if (stillCurrent()) this.toast('切换音质后重新加载失败：' + ((e as Error)?.message || '请重试'), 'error')
+          }
+        })()
+      }
       return next
     },
 
@@ -995,7 +1026,16 @@ export const usePlayerStore = defineStore('player', {
         // For bangumi (and regular videos) probe with the highest tier so every served quality (including 4K/8K) is listed in the dropdown.
         const qualityProbe = epId ? api.biliBangumiQualities(epId, 127) : api.biliQualitiesFull(bvid, cid, 127).catch(() => api.biliQualities(bvid, cid, this.qualityQn))
         qualityProbe.then((list) => { if (activeRequest()) this.qualities = markRaw(list) }).catch(() => {})
-        api.biliDanmaku(cid, duration).then((list) => { if (activeRequest()) this.danmaku = markRaw(list) }).catch(() => { if (activeRequest()) this.danmaku = [] })
+        const dmDuration = Math.max(Number(duration) || 0, Number(item.durationMs) || 0, Number(this.durationMs) || 0)
+        api.biliDanmaku(cid, dmDuration).then((list) => {
+          if (!activeRequest()) return
+          // A newer response for the same item supersedes the old list; an empty list is authoritative only for an item
+          // that has not previously reported comments, so a transient empty reply cannot erase an already-loaded video.
+          if (list.length || this._biliDanmakuItem !== item.id) { this.danmaku = markRaw(list); this._biliDanmakuItem = item.id }
+        }).catch(() => {
+          // Keep already-loaded comments for this exact item on a transient network failure; a new item clears stale comments.
+          if (activeRequest() && this._biliDanmakuItem !== item.id) this.danmaku = []
+        })
       } finally {
         if (this._biliAutoCapNativePending === requestId) this._biliAutoCapNativePending = 0
         if (this._biliManualNativePending === requestId) this._biliManualNativePending = 0
@@ -1116,7 +1156,7 @@ export const usePlayerStore = defineStore('player', {
       if (this.mpvActive) this.mpvActive = false
       const el = this.videoEl
       if (el) { try { el.pause(); el.removeAttribute('src'); el.load() } catch { /* ignore */ } }
-      if (clearDanmaku) { this.danmaku = []; this.qualities = []; this.biliStreamDiag = null }
+      if (clearDanmaku) { this.danmaku = []; this._biliDanmakuItem = ''; this.qualities = []; this.biliStreamDiag = null }
     },
 
     async applyPalette(item: MediaItem) {

@@ -17,6 +17,14 @@ import { backdropDismissAllowed, isOpeningRepeatedClick } from '@/lib/pickerBack
 import { isReplySubmitKey, replySendDecision } from '@/lib/replySubmit'
 
 const props = defineProps<{ provider: 'netease' | 'bilibili'; id: number; aid?: number; bvid?: string; title: string; subtitle?: string; initialMode?: 'hot' | 'time' }>()
+// The drawer was teleported to <body>, which is outside a fullscreen VideoStage element, so the browser's
+// top layer hid it whenever the user watched video in fullscreen. Teleport into the fullscreen element when
+// present and keep the target reactive across enter/leave. Modals/backdrop still cover the whole stage.
+const overlayTarget = ref<string | HTMLElement>('body')
+const fsActive = ref(false)
+function syncOverlayTarget() { const el = document.fullscreenElement as HTMLElement | null; fsActive.value = !!el; overlayTarget.value = el || 'body' }
+syncOverlayTarget()
+const onFsChange = () => { syncOverlayTarget(); nav.bumpOverlay() }
 const emit = defineEmits<{ close: [] }>()
 const player = usePlayerStore()
 const nav = useNavStore()
@@ -152,7 +160,12 @@ async function load(reset = true) {
       // the offset-paged ordinary rows. Keep them in their own section; append regular comments
       // by id and advance by raw returned rows so a repeated/deleted row cannot skip a later page.
       if (reset) { hot.value = p.hot ?? []; total.value = p.total ?? 0 }
-      const raw = p.comments ?? []
+      let raw = p.comments ?? []
+      // The public NetEase resource endpoint currently ignores sortType=2 and may still return its default
+      // pinned/hot-first order. In the explicit 最新 mode keep only ordinary rows and sort them newest-first
+      // so the tab always shows genuinely recent comments instead of duplicating the hot view.
+      if (mode.value === 'time') raw = raw.filter((x: any) => !x.hot).slice().sort((a: any, b: any) => Number(b.timeMs || 0) - Number(a.timeMs || 0))
+      else if (props.provider === 'netease') raw = raw
       const merged = mergeCommentPage(reset ? [] : list.value, raw)
       list.value = merged.rows
       commentOffset.value = advanceCommentOffset(offset, raw.length)
@@ -172,6 +185,7 @@ async function load(reset = true) {
     }
   } catch (e) { if (alive && gen === loadGeneration) error.value = (e as Error).message || '评论加载失败' } finally { if (alive && gen === loadGeneration) { loading.value = false; loadingMore.value = false } }
 }
+const showHotSection = computed(() => mode.value === 'hot' || props.provider === 'bilibili')
 async function switchMode(m: 'hot' | 'time') { if (mode.value === m) return; mode.value = m; await load(true) }
 async function likeComment(c: any, fromHot = false) {
   if (!isTauri()) return
@@ -268,14 +282,14 @@ function onReplyKeydown(e: KeyboardEvent) {
 }
 function openUser(mid?: number, name?: string) { player.toast('用户：' + (name ?? ''), 'info') }
 watch(() => [props.id, props.provider, props.bvid, props.initialMode], () => { resolvedAid.value = 0; mode.value = props.initialMode === 'time' ? 'time' : 'hot'; void load(true) })
-onMounted(() => { alive = true; nav.bumpOverlay(); void load(true) })
-onBeforeUnmount(() => { viewerReturnFocus = null; releaseViewerContainment(); alive = false; drawerEpoch += 1; window.removeEventListener('keydown', onViewerKey, true); viewer.value = null; loadGeneration += 1; replyEpoch += 1; nav.bumpOverlay() })
+onMounted(() => { alive = true; document.addEventListener('fullscreenchange', onFsChange); document.addEventListener('webkitfullscreenchange', onFsChange as EventListener); nav.bumpOverlay(); void load(true) })
+onBeforeUnmount(() => { document.removeEventListener('fullscreenchange', onFsChange); document.removeEventListener('webkitfullscreenchange', onFsChange as EventListener); viewerReturnFocus = null; releaseViewerContainment(); alive = false; drawerEpoch += 1; window.removeEventListener('keydown', onViewerKey, true); viewer.value = null; loadGeneration += 1; replyEpoch += 1; nav.bumpOverlay() })
 </script>
 
 <template>
-  <Teleport to="body">
+  <Teleport :to="overlayTarget">
     <Transition name="cm-drawer">
-      <div class="cmb-backdrop" @pointerdown.self="onDrawerBackdropDown" @mousedown.capture="onOpeningRepeat" @mouseup.capture="onOpeningRepeat" @click.capture="onOpeningRepeat" @dblclick.capture="onOpeningRepeat">
+      <div class="cmb-backdrop" :class="{ 'fullscreen-rail': fsActive }" @pointerdown.self="onDrawerBackdropDown" @mousedown.capture="onOpeningRepeat" @mouseup.capture="onOpeningRepeat" @click.capture="onOpeningRepeat" @dblclick.capture="onOpeningRepeat">
         <aside class="cmb glass-strong">
           <header class="cmb-head">
             <div class="grow" style="min-width:0">
@@ -296,7 +310,7 @@ onBeforeUnmount(() => { viewerReturnFocus = null; releaseViewerContainment(); al
             <div v-if="loading" class="cmb-state"><LoaderCircle :size="22" class="spin" /><span>正在加载评论…</span></div>
             <div v-else-if="error" class="cmb-state error"><span>{{ error }}</span><button class="btn sm" @click="load(true)">重试</button></div>
             <template v-else>
-              <template v-if="hot.length">
+              <template v-if="hot.length && showHotSection">
                 <div class="cmb-section"><Flame :size="13" /> 热门评论</div>
                 <div v-for="c in hot" :key="'hot' + c.id" class="cmb-item hot">
                   <img v-if="c.avatar" class="cmb-ava" :src="c.avatar" alt="" loading="lazy" referrerpolicy="no-referrer" />
@@ -381,6 +395,9 @@ onBeforeUnmount(() => { viewerReturnFocus = null; releaseViewerContainment(); al
 
 <style scoped>
 .cmb-backdrop { position: fixed; inset: 0; z-index: var(--z-comments, 145); background: rgba(3,5,12,0.5); backdrop-filter: blur(5px); display: flex; justify-content: flex-end; }
+/* In stage fullscreen the drawer becomes a live right rail: no full-screen backdrop, and the native video keeps playing in the left region. */
+.cmb-backdrop.fullscreen-rail { position: absolute; background: transparent; backdrop-filter: none; pointer-events: none; align-items: stretch; }
+.cmb-backdrop.fullscreen-rail .cmb { width: min(440px, 30vw); max-width: 440px; min-width: 320px; pointer-events: auto; border-radius: 22px 0 0 22px; background: rgba(9,13,24,0.92); backdrop-filter: blur(18px); }
 .cmb { width: min(500px, 94vw); height: 100%; display: flex; flex-direction: column; border-radius: 28px 0 0 28px; border-left: 1px solid var(--glass-stroke); box-shadow: var(--shadow-deep); overflow: hidden; }
 .cmb-head { display: flex; align-items: flex-start; gap: 8px; padding: 20px 14px 12px 24px; border-bottom: 1px solid var(--glass-stroke); }
 .eyebrow { font-family: var(--font-mono); font-size: 10px; letter-spacing: 0.22em; color: var(--accent-a); margin-bottom: 4px; }

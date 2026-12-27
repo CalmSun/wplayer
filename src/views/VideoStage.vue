@@ -1,14 +1,14 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, Cpu, MonitorPlay, X, MessageSquareText, Star, ThumbsUp, Share2, Radio, Coins, Bookmark, BookmarkCheck, Sparkles, ListVideo, RefreshCw, CircleAlert, ChevronDown } from 'lucide-vue-next'
+import { Play, Pause, SkipBack, SkipForward, Volume2, VolumeX, Maximize, PictureInPicture2, Captions, CaptionsOff, MessageSquare, ArrowLeft, Heart, LoaderCircle, RotateCcw, Settings2, Check, Gauge, Cpu, MonitorPlay, X, MessageSquareText, Star, ThumbsUp, Share2, Radio, Coins, Bookmark, BookmarkCheck, Sparkles, ListVideo, RefreshCw, CircleAlert, ChevronDown , Minus, Copy} from 'lucide-vue-next'
 import { usePlayerStore } from '@/stores/player'
 import { useNavStore } from '@/stores/nav'
 import { useLibraryStore } from '@/stores/library'
-import { api, type Danmaku, type BiliViewPoint } from '@/api'
+import { isTauri, api, type Danmaku, type BiliViewPoint } from '@/api'
 import { activeChapterIndex, chapterNavigationTarget, chapterSpanPercent, extractChapters, fmtChapterTime, progressPercent } from '@/lib/chapters'
 import { doubleTapSeekSeconds, formatSeekHud, gestureZone, previewSeekMs, swipeSeekSeconds, swipeVolumeDelta, type GestureZone } from '@/lib/videoGestures'
 import { videoStageKeyAction } from '@/lib/keyboardShortcuts'
-import { DanmakuRenderer, DEFAULT_DANMAKU_OPTIONS, buildDanmakuAss, type DanmakuOptions, type DanmakuClock } from '@/lib/danmaku'
+import { DanmakuRenderer, DEFAULT_DANMAKU_OPTIONS, buildDanmakuAndCaptionsAss, type DanmakuOptions, type DanmakuClock } from '@/lib/danmaku'
 import { countBlockedDanmaku, parseDanmakuBlockRules, readSuspendedDanmakuRules, removeDanmakuBlockRule, restoreDanmakuBlockRules, saveSuspendedDanmakuRules, suspendDanmakuBlockRules } from '@/lib/danmakuBlock'
 import { shouldRetryDanmakuPush, danmakuPushRetryDelay } from '@/lib/danmakuPushRetry'
 import { buildDanmakuHeatCurve, extractHighlights, heatCurvePath, topHeatBuckets } from '@/lib/videoHeat'
@@ -21,11 +21,27 @@ import { backdropDismissAllowed } from '@/lib/pickerBackdrop'
 import { clampVideoRate, readPersistedVideoRate } from '@/lib/videoRate'
 import { isPlainEnterSubmit } from '@/lib/replySubmit'
 import { isTextEntryTarget, videoStageEscapeAction } from '@/lib/modalKeys'
+import { nextAutoPlayRecommendation, readBiliAutoPlay, writeBiliAutoPlay } from '@/lib/biliAutoPlay'
 
 const player = usePlayerStore()
 const nav = useNavStore()
 // Any drawer/modal opened above the video stage hides the native child window (the webview cannot draw over it), while playback keeps running.
 const library = useLibraryStore()
+// Minimal window chrome while the transparent video stage hides TitleBar: a draggable top strip keeps
+// minimize / maximize / close reachable without taking any picture space from the native mpv surface.
+const vsWinMax = ref(false)
+let vsWin: Awaited<ReturnType<typeof import('@tauri-apps/api/window').getCurrentWindow>> | null = null
+let vsWinOffResize: (() => void) | null = null
+// Logical inner size captured before maximizing so 'restore' returns to the same large window on high-DPI displays.
+let vsWinRestoreSize: { width: number; height: number } | null = null
+async function getVsWin() { if (!vsWin) { const { getCurrentWindow } = await import('@tauri-apps/api/window'); vsWin = getCurrentWindow() } return vsWin }
+async function vsWinMin() { try { (await getVsWin()).minimize() } catch { /* browser preview */ } }
+async function vsWinMaxToggle() { try { const w = await getVsWin(); const wasMax = await w.isMaximized(); const scale = await w.scaleFactor(); if (!wasMax) { const sz = await w.innerSize(); vsWinRestoreSize = { width: sz.width / scale, height: sz.height / scale } } await w.toggleMaximize(); const nowMax = await w.isMaximized(); if (wasMax && vsWinRestoreSize) { const target = vsWinRestoreSize; vsWinRestoreSize = null; const cur = await w.innerSize(); if (Math.abs(cur.width - target.width * scale) > 4 || Math.abs(cur.height - target.height * scale) > 4) { const { LogicalSize } = await import('@tauri-apps/api/window'); await w.setSize(new LogicalSize(Math.round(target.width), Math.round(target.height))).catch(() => {}) } } vsWinMax.value = nowMax } catch { /* browser preview */ } }
+async function vsWinClose() { try { (await getVsWin()).close() } catch { /* browser preview */ } }
+async function vsWinStartDrag(e: PointerEvent) { if (e.button !== 0) return; if ((e.target as HTMLElement)?.closest('button,.vs-top,.vs-top-actions')) return; try { (await getVsWin()).startDragging() } catch { /* not Tauri */ } }
+async function initVsWinWatch() { if (!isTauri()) return; try { const w = await getVsWin(); vsWinMax.value = await w.isMaximized(); vsWinOffResize = await w.onResized(async () => { try { vsWinMax.value = await w!.isMaximized() } catch { /* ignore */ } }) } catch { /* ignore */ } }
+initVsWinWatch()
+
 const wrap = ref<HTMLElement | null>(null)
 const topRef = ref<HTMLElement | null>(null)
 const bottomRef = ref<HTMLElement | null>(null)
@@ -55,6 +71,7 @@ const activeSub = ref<string>('')
 const subText = ref('')
 const subLines = ref<{ startMs: number; endMs?: number | null; text: string }[]>([])
 const subOpen = ref(false)
+const subLoading = ref(false)
 const chaptersOpen = ref(false)
 /** Saved resume bookmark for the video on stage, or 0 when there is none / it is too near the end to resume. */
 const resumeBookmarkMs = computed(() => { const item = player.current; if (!item || item.kind !== 'video') return 0; return videoResumePositionMs(player.videoProgress[item.id], player.durationMs || item.durationMs || 0) })
@@ -92,6 +109,31 @@ const activeSubDoc = computed(() => subtitles.value.find(s => s.url === activeSu
 const viewPoints = ref<BiliViewPoint[]>([])
 const chapters = computed(() => extractChapters(viewPoints.value))
 const heatOpen = ref(false)
+const autoPlayRcmd = ref(readBiliAutoPlay())
+let autoRecommendGuard = ''
+function toggleAutoPlayRcmd() { autoPlayRcmd.value = writeBiliAutoPlay(!autoPlayRcmd.value); player.toast(autoPlayRcmd.value ? '已开启自动连播推荐视频：队列结束后将继续播放相关推荐' : '已关闭自动连播推荐视频', 'info') }
+async function maybeAutoPlayRecommendation(endedId: string, endedSeq: number) {
+  if (!autoPlayRcmd.value || !isBili.value) return
+  if (!endedId) return
+  const guard = endedId + '|' + endedSeq
+  if (autoRecommendGuard === guard) return
+  // Player.onEnded()/next(true) is async (native pause + queue-end bookkeeping). Wait for it to settle while
+  // confirming the user has not started another item or replayed manually in the meantime.
+  for (let attempt = 0; attempt < 8; attempt++) {
+    await new Promise<void>((r) => window.setTimeout(r, attempt === 0 ? 180 : 220))
+    if (!autoPlayRcmd.value || !isBili.value || player.current?.id !== endedId) return
+    const stillEnded = player.engineState === 'ended' || player.engineState === 'stopped' || (!player.playing && !player.loading)
+    if (!stillEnded) continue
+    if (!rcmdVideos.value.length && !rcmdLoading.value) await loadRcmd()
+    if (!autoPlayRcmd.value || player.current?.id !== endedId) return
+    const next = nextAutoPlayRecommendation(endedId, relatedVideos.value, rcmdVideos.value, player.queue)
+    if (!next) return
+    autoRecommendGuard = guard
+    player.toast('已自动连播推荐：' + (next.title || next.subtitle || '下一条推荐视频'), 'info')
+    await player.playItem(next)
+    return
+  }
+}
 // Official highlight thumbnails (if a kind=1 row carries imgUrl) are fetched through the existing image proxy only when the high-energy panel is opened.
 const heatThumbs = ref<Record<string, string>>({})
 const heatThumbBusy = ref(false)
@@ -190,8 +232,17 @@ function loadDmOptions(): Partial<DanmakuOptions> { try { return JSON.parse(loca
 function saveDmOptions() { try { localStorage.setItem('wplayer.danmakuOpts', JSON.stringify(dmOpts.value)); } catch { /* ignore */ } }
 function applyDmOptions() { renderer?.setOptions(dmOpts.value); saveDmOptions(); queueDanmakuPush() }
 
-// Any drawer/modal opened above the video hides the native mpv child window (WebView cannot paint over it); playback keeps running behind.
-const overlayOpen = computed(() => !!(nav.commentsOpen || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen || descOpen.value || favOpen.value || coinOpen.value || qualityOpen.value || dmSettingsOpen.value || rateOpen.value || chaptersOpen.value || heatOpen.value || subOpen.value || showPages.value))
+// Full-screen modals/drawers cover the native mpv child window (WebView cannot paint over it); only those use the snapshot fallback.
+// Non-modal controls (recommendations, quality, rate, danmaku settings, chapters, captions, favorites) stay live by shrinking
+// the native video rectangle to leave a right-hand rail for the panel, instead of hiding the video behind a frozen PNG.
+// In fullscreen the comments drawer is a live right rail beside the native picture, so it must not hide
+// the mpv surface (and thereby trigger the freeze-frame PNG). Outside fullscreen it stays a blocking modal.
+const commentsFullscreenRail = ref(false)
+function syncCommentsFullscreenRail() { commentsFullscreenRail.value = !!document.fullscreenElement && !!nav.commentsOpen }
+const blockingOverlayOpen = computed(() => !!((nav.commentsOpen && !commentsFullscreenRail.value) || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen || showPages.value))
+const railPanelOpen = computed(() => !!(descOpen.value || favOpen.value || qualityOpen.value || dmSettingsOpen.value || rateOpen.value || chaptersOpen.value || heatOpen.value || subOpen.value || commentsFullscreenRail.value))
+const overlayOpen = computed(() => !!(blockingOverlayOpen.value || railPanelOpen.value || coinOpen.value))
+const railTop = ref(116)
 const current = computed(() => player.current)
 const isBili = computed(() => current.value?.source === 'bilibili')
 // PGC bangumi episodes do not support the archive-only like/coin/favorite/watch-later/comments/tags APIs.
@@ -216,7 +267,7 @@ const canvasInsets = ref({ top: 72, bottom: 104, height: 600 })
 // not a crop of the stage: fit it inside the same video rectangle the native surface occupies.
 const snapshotStyle = computed(() => { const b = snapshotBox.value; const ratio = stats.value.width > 0 && stats.value.height > 0 ? stats.value.width / stats.value.height : 16 / 9; let w = b.width, h = w / ratio; if (h > b.height) { h = b.height; w = h * ratio } return { left: (b.left + (b.width - w) / 2) + 'px', top: (b.top + (b.height - h) / 2) + 'px', width: w + 'px', height: h + 'px' } })
 // The native surface stays mapped whenever the video stage owns the picture; only DOM popovers/drawers (which cannot be drawn over it) and leaving the stage hide it. Pausing keeps the frozen native frame visible.
-const mpvNativeWanted = computed(() => player.mpvActive && player.stage === 'video' && !overlayOpen.value)
+const mpvNativeWanted = computed(() => player.mpvActive && player.stage === 'video' && !blockingOverlayOpen.value)
 
 onMounted(() => {
   if (videoRef.value) player.attachVideo(videoRef.value)
@@ -251,7 +302,10 @@ onMounted(() => {
   startFpsMeter()
   startMpvSync()
   window.addEventListener('resize', onWindowResize)
-  watch(overlayOpen, (open) => { player.mpvSurfaceHidden = open; syncMpvBounds() })
+  watch(() => [player.mpvActive, player.stage, player.isVideo], () => { document.documentElement.classList.toggle('native-video-stage', player.mpvActive && player.stage === 'video' && player.isVideo) }, { immediate: true })
+  watch(blockingOverlayOpen, (open) => { player.mpvSurfaceHidden = open; syncMpvBounds() })
+  watch(() => [nav.commentsOpen, commentsFullscreenRail.value], () => { syncCommentsFullscreenRail(); syncMpvBounds(); requestAnimationFrame(syncMpvBounds) })
+  watch(railPanelOpen, () => { wake(); syncMpvBounds(); requestAnimationFrame(syncMpvBounds) })
   if (current.value) void initExtras()
 })
 onBeforeUnmount(() => {
@@ -265,8 +319,10 @@ onBeforeUnmount(() => {
   window.clearTimeout(hideTimer); window.clearTimeout(gestureHudTimer); window.clearTimeout(lastTapTimer); cancelAnimationFrame(fpsRaf); window.clearInterval(statsTimer); window.clearInterval(mpvTimer); window.clearTimeout(dmPushTimer); window.clearTimeout(dmPushRetryTimer)
   ro?.disconnect()
   if (document.fullscreenElement === wrap.value) void document.exitFullscreen().catch(() => {})
+  document.documentElement.classList.remove('native-video-stage')
   // Never leave the native child mapped above the main window's other pages after the stage is gone.
   void api.mpvSetBounds(0, 0, 0, 0, false).catch(() => {})
+  vsWinOffResize?.(); vsWinOffResize = null
   renderer?.stop(); renderer = null
   if (player.videoEl === videoRef.value) player.attachVideo(null)
 })
@@ -274,6 +330,7 @@ onBeforeUnmount(() => {
 function onWindowResize() { syncMpvBounds(); requestAnimationFrame(() => { renderer?.resize(); syncMpvBounds() }); window.setTimeout(syncMpvBounds, 120); window.setTimeout(syncMpvBounds, 360) }
 function onFullscreenChange() {
   // Layout of the stage changes after the fullscreen transition (and again once the window resizes): resync repeatedly.
+  syncCommentsFullscreenRail()
   requestAnimationFrame(() => { renderer?.resize(); syncMpvBounds() })
   window.setTimeout(() => { renderer?.resize(); syncMpvBounds() }, 120)
   window.setTimeout(() => { renderer?.resize(); syncMpvBounds() }, 400)
@@ -301,7 +358,7 @@ function resetExtras() {
 
   stalledTicks.value = 0; nativeStalled.value = false
   extrasToken++
-  detailDesc.value = ''; aid.value = 0; tags.value = []; relatedVideos.value = []; rcmdVideos.value = []; pageList.value = []; activeCid.value = 0; subtitles.value = []; activeSub.value = ''; subLines.value = []; subText.value = ''; subOpen.value = false; viewPoints.value = []; favSelected.value = []; isFav.value = false; isLikedVideo.value = false; inLater.value = false; favOpen.value = false; closeOtherPopovers('none')
+  detailDesc.value = ''; aid.value = 0; subtitles.value = []; subLoading.value = false; tags.value = []; relatedVideos.value = []; rcmdVideos.value = []; pageList.value = []; activeCid.value = 0; activeSub.value = ''; subLines.value = []; subText.value = ''; subOpen.value = false; viewPoints.value = []; favSelected.value = []; isFav.value = false; isLikedVideo.value = false; inLater.value = false; favOpen.value = false; closeOtherPopovers('none')
 }
 async function initExtras() {
   const c = current.value
@@ -358,9 +415,11 @@ async function initExtras() {
       activeSub.value = ''
       subLines.value = []
       subText.value = ''
-      // Only auto-select subtitle when exactly one track exists so multiple-language videos do not
-      // silently force Chinese on top of embedded subtitles. User can cycle via 在线字幕 button.
-      if (subs.length === 1) await selectSub(subs[0].url, token)
+      // Online captions are explicit opt-in. Bilibili often exposes a single machine-generated ai-zh
+      // track with no punctuation and recognition errors; auto-selecting it made ordinary videos look
+      // like they had broken subtitles and covered the picture. The top-bar 在线字幕 button lists and
+      // enables the available tracks when the viewer asks for them.
+
     }
   }
 }
@@ -400,6 +459,23 @@ function closeOtherPopovers(except: 'quality' | 'rate' | 'dm' | 'sub' | 'desc' |
   if (except !== 'desc') descOpen.value = false
   if (except !== 'coin') coinOpen.value = false
   if (except !== 'fav') favOpen.value = false
+}
+async function toggleSubPanel() {
+  const next = !subOpen.value; closeOtherPopovers('sub'); subOpen.value = next; wake()
+  if (next && !subtitles.value.length && !subLoading.value) await refreshSubtitles()
+}
+async function refreshSubtitles() {
+  const c = current.value; if (!c || c.source !== 'bilibili' || subLoading.value) return
+  const b = bvidOf(c); const cid = activeCid.value || Number(c.cid || 0) || 0
+  if (!b || !cid) return
+  subLoading.value = true
+  try {
+    const token = extrasToken
+    const fresh = await api.biliSubtitles(b, cid, aid.value || 0).catch(() => [])
+    if (token !== extrasToken) return
+    if (fresh.length) subtitles.value = fresh
+    else if (subtitles.value.length) subtitles.value = []
+  } finally { subLoading.value = false }
 }
 function toggleQuality() { const next = !qualityOpen.value; closeOtherPopovers('quality'); qualityOpen.value = next; wake() }
 function toggleChapters() { if (!chapters.value.length) return; const next = !chaptersOpen.value; closeOtherPopovers('chapters'); chaptersOpen.value = next; wake() }
@@ -465,6 +541,9 @@ async function changeVideoSync(mode: string) {
   player.toast('显示同步已设为「' + (labels[mode] ?? mode) + '」', 'success')
 }
 function openComments() {
+  // The fullscreen comments drawer is teleported into this stage element, so close a non-modal rail
+  // first to give the drawer room; playback and native subtitle track stay live behind it.
+  closeOtherPopovers('none')
   const c = current.value; if (!c || c.source !== 'bilibili') return
   const bvid = bvidOf(c)
   const knownAid = aid.value || Number((c as any).aid || 0) || 0
@@ -516,38 +595,13 @@ function measureVideoRegion(): { x: number; y: number; w: number; h: number; top
   if (!el) return null
   const r = el.getBoundingClientRect()
   if (r.width < 16 || r.height < 16) return null
-  // Top inset: bottom edge of the visible title/actions content plus a small breathing gap. Wrapping action buttons grow this automatically.
-  let topInset = Math.min(80, r.height * 0.12)
-  const top = topRef.value
-  if (top) {
-    const tr = top.getBoundingClientRect()
-    let contentBottom = tr.top + 10
-    for (const sel of ['.vs-title', '.vs-top-actions']) {
-      const ce = top.querySelector(sel) as HTMLElement | null
-      if (ce) { const cr = ce.getBoundingClientRect(); if (cr.height > 0) contentBottom = Math.max(contentBottom, cr.bottom) }
-    }
-    if (contentBottom > r.top) topInset = Math.max(8, Math.min(r.height * 0.3, contentBottom - r.top + 8))
-  }
-  // Bottom inset: keep the progress bar and every control row clear of the native child window.
-  let bottomInset = Math.min(110, r.height * 0.16)
-  const bottom = bottomRef.value
-  if (bottom) {
-    const pr = (progressRef.value || bottom).getBoundingClientRect()
-    if (pr.top > r.top && pr.top < r.bottom) bottomInset = Math.max(8, Math.min(r.height * 0.4, r.bottom - pr.top + 8))
-  }
-  const x = r.left
-  const y = r.top + topInset
-  const w = r.width
-  const h = Math.max(1, r.height - topInset - bottomInset)
-  if (h < 40) return null
-  // Fit the video aspect (mpv reports the real display aspect via width/height once loaded; rotation aware in Rust).
-  let vw = w, vh = h
-  const aspect = stats.value.width > 0 && stats.value.height > 0 ? stats.value.width / stats.value.height : 0
-  if (aspect > 0.2 && aspect < 5) {
-    const tw = h * aspect
-    if (tw < w) { vw = tw; vh = h } else { vw = w; vh = w / aspect }
-  }
-  return { x: x + (w - vw) / 2, y: y + (h - vh) / 2, w: vw, h: vh, topInset, bottomInset, stageLeft: r.left, stageTop: r.top, stageW: r.width, stageH: r.height }
+  // True overlay layout: the native video fills the whole stage, while the translucent top/bottom bars float
+  // above it. Keep an optional right rail only for live non-modal panels; controls remain hit-testable.
+  const railWidth = commentsFullscreenRail.value ? 440 : 356
+  const rail = railPanelOpen.value ? Math.min(railWidth, Math.max(0, r.width - 520)) : 0
+  railTop.value = Math.round(r.top + 62)
+  const w = Math.max(1, r.width - rail), h = Math.max(1, r.height)
+  return { x: r.left, y: r.top, w, h, topInset: 0, bottomInset: 0, stageLeft: r.left, stageTop: r.top, stageW: r.width, stageH: r.height }
 }
 function syncMpvBounds() {
   if (!player.mpvActive) {
@@ -611,7 +665,11 @@ function startMpvSync() {
       // mpv (re)loaded a file (first play, quality switch, page switch): previous external subtitle tracks were discarded, re-attach danmaku.
       if (seq !== mpvLastLoadSeq) {
         mpvLastLoadSeq = seq
-        if (seq > 0) queueDanmakuPush(0)
+        if (seq > 0) {
+          queueDanmakuPush(0)
+          // queueDanmakuPush(0) above rebuilds the combined ASS with both danmaku and any selected Bilibili captions,
+          // so a quality/page reload restores captions without competing for mpv's single subtitle selection.
+        }
         historyVideoId = ''; historyVideoPos = -1; historyVideoSeq = 0
       }
       player.mpvHwdec = st.hwdec; player.mpvVo = st.vo; player.mpvSubtitle = st.subtitle
@@ -651,7 +709,7 @@ function startMpvSync() {
       // Native libmpv does not fire the DOM <video> ended event. Keep the UI in sync and advance
       // the queue once per natural EOF, exactly like the built-in player path.
       if (st.ended) {
-        if (!mpvEndedHandled) { mpvEndedHandled = true; player.playing = false; player.engineState = 'ended'; player.onEnded() }
+        if (!mpvEndedHandled) { mpvEndedHandled = true; const endedId = player.current?.id || ''; player.playing = false; player.engineState = 'ended'; player.onEnded(); void maybeAutoPlayRecommendation(endedId, seq) }
       } else mpvEndedHandled = false
       // Track a genuinely empty native surface over consecutive polls (~3s). A working video can
       // briefly report 0 frames while seeking/buffering, so require a few stable polls and reset
@@ -690,7 +748,7 @@ async function toggleMpvSubs() {
 }
 async function cycleMpvSubtitle() {
   const st = await api.mpvState().catch(() => null)
-  const tracks = (st?.tracks ?? []).filter((x) => x.kind === 'sub' && !x.title.startsWith('WPlayer 弹幕'))
+  const tracks = (st?.tracks ?? []).filter((x) => x.kind === 'sub' && !x.title.startsWith('WPlayer 弹幕') && x.title !== 'WPlayer 字幕')
   if (!tracks.length) { player.toast('未检测到字幕轨', 'info'); return }
   const cur = tracks.findIndex((x) => x.selected)
   const next = tracks[(cur + 1) % tracks.length]
@@ -726,10 +784,13 @@ async function pushDanmakuToMpv() {
   const on = player.danmakuOn
   const list = on ? (player.danmaku as Danmaku[]) : []
   const aspect = stats.value.width > 0 && stats.value.height > 0 ? stats.value.width / stats.value.height : 0
-  const ass = buildDanmakuAss(list, dmOpts.value, aspect)
+  // mpv only draws one selected subtitle track: online captions (when chosen) are merged into the same generated
+  // ASS as the danmaku so neither suppresses the other, and toggling danmaku does not hide active captions.
+  const captions = activeSub.value ? subLines.value : []
+  const ass = buildDanmakuAndCaptionsAss(list, dmOpts.value, captions, aspect)
   try {
     if (seq !== dmPushSeq) return
-    await api.mpvLoadDanmaku(ass)
+    await api.mpvLoadDanmaku(ass, seq)
   } catch (e) {
     if (seq !== dmPushSeq) return
     if (!ipcWarned) { ipcWarned = true; console.warn('[video-stage] 弹幕加载失败：' + ((e as Error)?.message || e)) }
@@ -789,6 +850,9 @@ function onError() { if (videoRef.value?.getAttribute('src')) { player.loading =
 function onRateChange() { if (videoRef.value) rate.value = videoRef.value.playbackRate }
 
 function updateSub() {
+  // During native mpv playback libass draws the online captions through the `WPlayer 字幕` ASS track. A DOM caption
+  // would be hidden behind the native child window and would duplicate the burned native caption in screenshots.
+  if (player.mpvActive) { if (subText.value) subText.value = ''; return }
   // Do not float an old timed caption over a blank failed native surface; it returns once frames load.
   if (nativeStalled.value) { if (subText.value) subText.value = ''; return }
   if (!subLines.value.length) { if (subText.value) subText.value = ''; return }
@@ -799,12 +863,32 @@ function updateSub() {
 }
 async function selectSub(url: string, token = extrasToken) {
   activeSub.value = url
-  if (!url) { subLines.value = []; subText.value = ''; return }
-  const lyr = await api.biliSubtitle(url).catch(() => null)
+  if (!url) { subLines.value = []; subText.value = ''; if (player.mpvActive) queueDanmakuPush(0); return }
+  let lyr = await api.biliSubtitle(url).catch(() => null)
+  // Bilibili subtitle URLs are signed and can expire while the video stage stays open. Refresh the
+  // per-cid subtitle list once and retry with the newly signed URL before giving up.
+  if (!lyr?.lines?.length) {
+    const b = bvidOf(current.value || {}); const cid = activeCid.value || Number(current.value?.cid || 0) || 0
+    if (b && cid) {
+      const fresh = await api.biliSubtitles(b, cid, aid.value || 0).catch(() => [])
+      if (token !== extrasToken || activeSub.value !== url) return
+      if (fresh.length) subtitles.value = fresh
+      const retryUrl = fresh.find((s) => s.lan === subtitles.value.find((x) => x.url === url)?.lan)?.url || fresh[0]?.url || ''
+      if (retryUrl) {
+        if (retryUrl !== url) activeSub.value = retryUrl
+        lyr = await api.biliSubtitle(retryUrl).catch(() => null)
+        if (token !== extrasToken) return
+      }
+    }
+  }
   // Stale subtitle responses must not overwrite a different page/language or a newly opened video.
-  if (token !== extrasToken || activeSub.value !== url) return
+  if (token !== extrasToken || !activeSub.value) return
   subLines.value = lyr?.lines ?? []
   subText.value = ''
+  if (!subLines.value.length) { player.toast('在线字幕暂时无法载入，请刷新或切换其他字幕', 'info'); if (player.mpvActive) queueDanmakuPush(0); return }
+  // Native mpv only shows one selected subtitle track; captions are merged into the generated danmaku ASS and
+  // rebuilt whenever the chosen caption changes (also when it is switched off).
+  if (player.mpvActive) queueDanmakuPush(0)
 }
 async function cycleOnlineSubtitle() {
   if (!subtitles.value.length) return
@@ -1108,8 +1192,16 @@ function removeDmRule(rule: string) {
 </script>
 
 <template>
-  <section v-if="current" ref="wrap" class="video-stage fade-up" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen && !rateOpen && !subOpen && !chaptersOpen && !heatOpen, 'native-active': player.mpvActive }" :style="{ '--vs-top-inset': canvasInsets.top + 'px', '--vs-bottom-inset': canvasInsets.bottom + 'px' }" @pointerdown="gestureStart" @pointermove="onStagePointerMove" @pointerup="gestureEnd" @pointercancel="gestureCancel">
-    <div class="vs-backdrop"></div>
+  <section v-if="current" ref="wrap" class="video-stage fade-up" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen && !rateOpen && !subOpen && !chaptersOpen && !heatOpen, 'native-active': player.mpvActive, 'native-live': player.mpvActive, 'native-opaque': snapshotShown || blockingOverlayOpen, 'has-rail': railPanelOpen }" :style="{ '--vs-top-inset': canvasInsets.top + 'px', '--vs-bottom-inset': canvasInsets.bottom + 'px', '--vs-rail-top': railTop + 'px' }" @pointerdown="gestureStart" @pointermove="onStagePointerMove" @pointerup="gestureEnd" @pointercancel="gestureCancel">
+        <div class="vs-win-strip" data-tauri-drag-region @pointerdown="vsWinStartDrag">
+      <div class="vs-win-space"></div>
+      <div class="vs-win-btns">
+        <button class="vs-win-btn" title="最小化" @pointerdown.stop @click.stop="vsWinMin"><Minus :size="14" /></button>
+        <button class="vs-win-btn" :title="vsWinMax ? '还原' : '最大化'" @pointerdown.stop @click.stop="vsWinMaxToggle"><Copy v-if="vsWinMax" :size="12" /><Square v-else :size="11" /></button>
+        <button class="vs-win-btn close" title="关闭" @pointerdown.stop @click.stop="vsWinClose"><X :size="14" /></button>
+      </div>
+    </div>
+<div class="vs-backdrop"></div>
     <!-- Native libmpv surface placeholder (mouse-transparent child window positioned over the measured video region). -->
     <div v-show="player.mpvActive" ref="mpvSurface" class="mpv-surface" aria-hidden="true"></div>
     <!-- Freeze frame of the native surface while DOM popovers / drawers cover it (or paused): the picture stays visible. -->
@@ -1133,6 +1225,7 @@ function removeDmRule(rule: string) {
       </div>
       <div class="vs-top-actions">
         <span class="chip violet" v-if="isBili">{{ isBangumi ? '哔哩哔哩 · 番剧' : '哔哩哔哩' }}</span>
+        <div class="vs-action-group vs-social-group">
         <button v-if="isBiliArchive" class="glass-chip" :class="{ on: isLikedVideo }" title="点赞视频" @click="likeVideo"><ThumbsUp :size="15" :fill="isLikedVideo ? 'currentColor' : 'none'" /> {{ isLikedVideo ? '已赞' : '点赞' }}</button>
         <div v-if="isBiliArchive" class="coin-wrap"><button class="glass-chip" :class="{ on: coinOpen }" title="给视频投币" @click="openCoin"><Coins :size="15" /> 投币</button>
           <div v-if="coinOpen" class="coin-pop glass-strong"><div class="coin-title">投币支持 UP 主</div><button class="btn sm primary" :disabled="coinBusy" @click="coinVideo(1)">投 1 枚硬币</button><button class="btn sm" :disabled="coinBusy" @click="coinVideo(2)">投 2 枚硬币</button><div class="muted small">硬币不可退回，请确认后再投</div></div>
@@ -1140,7 +1233,10 @@ function removeDmRule(rule: string) {
         <button v-if="isBiliArchive" class="glass-chip" :class="{ on: isFav }" title="收藏视频" @click="openFav"><Star :size="15" :fill="isFav ? 'currentColor' : 'none'" /> {{ isFav ? '已收藏' : '收藏' }}</button>
         <button v-if="isBiliArchive" class="glass-chip" :class="{ on: inLater }" title="稍后再看" @click="toggleLater"><component :is="inLater ? BookmarkCheck : Bookmark" :size="15" /> {{ inLater ? '已在稍后再看' : '稍后再看' }}</button>
         <button v-if="isBiliArchive" class="glass-chip" title="查看评论" @click="openComments"><MessageSquareText :size="15" /> 评论</button>
+        </div>
+        <div class="vs-action-group vs-tool-group">
         <button v-if="isBili" class="glass-chip" :class="{ on: descOpen }" title="简介与推荐视频" @click="toggleDesc"><Sparkles :size="15" /> {{ descOpen ? '收起推荐' : '推荐视频' }}</button>
+        <button v-if="isBili" class="glass-chip" :class="{ on: autoPlayRcmd }" :aria-label="autoPlayRcmd ? '自动连播推荐视频，已开启' : '自动连播推荐视频，已关闭'" :aria-pressed="autoPlayRcmd ? 'true' : 'false'" :title="autoPlayRcmd ? '队列结束后自动播放相关/推荐视频（已开启）' : '队列结束后自动播放相关/推荐视频（当前关闭）'" @click="toggleAutoPlayRcmd"><ListVideo :size="15" /> 自动连播 <span class="auto-dot" :class="{ on: autoPlayRcmd }"></span></button>
         <button v-if="isBili && (highlights.length || heatPeaks.length)" class="glass-chip heat-chip" :class="{ on: heatOpen }" :title="heatTooltip || '查看高能看点与本地弹幕热度'" @click="toggleHeat"><Flame :size="15" /> {{ highlights.length ? '高能看点 ' + highlights.length : '弹幕高能' }} <ChevronDown :size="12" :style="{ transform: heatOpen ? 'rotate(180deg)' : '' }" /></button>
         <button v-if="isBili && chapters.length" class="glass-chip" :class="{ on: chaptersOpen }" title="视频章节（点击跳转对应进度；[ 上一章/重播，] 下一章）" @click="toggleChapters"><ListVideo :size="15" /> 章节 {{ chapters.length }} <ChevronDown :size="12" :style="{ transform: chaptersOpen ? 'rotate(180deg)' : '' }" /></button>
         <button v-if="resumeBookmarkMs > 0" class="glass-chip resume-chip" :class="{ on: resumePercent > 0 }" :title="'上次看到 ' + formatVideoResumeTime(resumeBookmarkMs) + '（约 ' + resumePercent + '%）· 点击从头播放并清除续播进度'" @click="restartFromBeginning"><RotateCcw :size="15" /> 已看到 {{ formatVideoResumeTime(resumeBookmarkMs) }} · 从头播</button>
@@ -1148,16 +1244,21 @@ function removeDmRule(rule: string) {
         <button v-if="player.mpvActive && !isBili" class="glass-chip" title="切换内封/外挂字幕轨" @click="cycleMpvSubtitle"><Captions :size="15" /> 字幕轨</button>
         <button v-if="player.mpvActive && !isBili" class="glass-chip" title="开关字幕显示" @click="toggleMpvSubs"><CaptionsOff :size="15" /> 字幕开关</button>
         <button v-if="player.mpvActive && !isBili" class="glass-chip" title="切换音轨" @click="cycleMpvAudio"><Radio :size="15" /> 音轨</button>
-        <div v-if="subtitles.length && isBili" class="pop-wrap sub-wrap">
-          <button class="glass-chip" title="选择 B 站在线字幕（可多轨切换或关闭）" @click="const next = !subOpen; closeOtherPopovers('sub'); subOpen = next"><CaptionsOff v-if="!activeSub" :size="15" /><Captions v-else :size="15" /> {{ activeSub ? (activeSubDoc || '在线字幕') : '在线字幕（已关）' }}</button>
+        <div v-if="isBili" class="pop-wrap sub-wrap">
+          <button class="glass-chip" title="选择 B 站在线字幕（可多轨切换或关闭）" @aria-expanded="subOpen ? 'true' : 'false'" @click="toggleSubPanel"><CaptionsOff v-if="!activeSub" :size="15" /><Captions v-else :size="15" /> {{ activeSub ? (activeSubDoc || '在线字幕') : (subLoading ? '字幕查询中…' : (subtitles.length ? '在线字幕（已关）' : '在线字幕')) }}</button>
           <Transition name="pop"><div v-if="subOpen" class="pop-panel glass-strong narrow">
-            <div class="pop-title">B 站在线字幕</div>
-            <button class="pop-item" :class="{ on: !activeSub }" @click="selectSub(''); subOpen = false"><span class="pop-label">关闭在线字幕</span><Check v-if="!activeSub" :size="15" /></button>
-            <button v-for="s in subtitles" :key="s.url" class="pop-item" :class="{ on: activeSub === s.url }" @click="selectSub(s.url); subOpen = false"><span class="pop-label ellipsis">{{ s.lanDoc || s.lan }}</span><Check v-if="activeSub === s.url" :size="15" /></button>
+            <div class="pop-title">B 站在线字幕 <button class="reset-btn" :disabled="subLoading" @click="refreshSubtitles">{{ subLoading ? '查询中…' : '刷新' }}</button></div>
+            <div v-if="subLoading && !subtitles.length" class="pop-note muted">正在查询在线字幕…</div>
+            <div v-else-if="!subtitles.length" class="pop-note muted">当前视频未提供在线字幕（可点右上角刷新重试）。<br>如需播放本地字幕，可在同目录放置同名 .srt/.ass 文件。</div>
+            <template v-else>
+              <button class="pop-item" :class="{ on: !activeSub }" @click="selectSub(''); subOpen = false"><span class="pop-label">关闭在线字幕</span><Check v-if="!activeSub" :size="15" /></button>
+              <button v-for="s in subtitles" :key="s.url" class="pop-item" :class="{ on: activeSub === s.url }" @click="selectSub(s.url); subOpen = false"><span class="pop-label ellipsis">{{ s.lanDoc || s.lan }}</span><span v-if="/ai|自动/i.test(s.lanDoc || s.lan || '')" class="chip muted">AI</span><Check v-if="activeSub === s.url" :size="15" /></button>
+            </template>
           </div></Transition>
         </div>
         <button v-if="isNetease" class="glass-chip" @click="toggleLike"><Heart :size="15" :fill="likedNow ? 'currentColor' : 'none'" /> {{ likedNow ? '已喜欢' : '喜欢' }}</button>
         <button class="glass-chip" @click="togglePip"><PictureInPicture2 :size="15" /> 画中画</button>
+        </div>
       </div>
       <Transition name="pop"><div v-if="chaptersOpen && chapters.length" class="vs-chapters glass-strong" role="menu" aria-label="视频章节">
         <div class="vs-chapters-head"><ListVideo :size="14" /> 视频章节 <span class="muted">· 来自 B 站公开章节</span><button class="icon-btn" title="关闭章节" @click="chaptersOpen = false"><X :size="14" /></button></div>
@@ -1181,7 +1282,7 @@ function removeDmRule(rule: string) {
     </div>
 
     <!-- Danmaku layer -->
-    <div v-if="subText && !nativeStalled" class="vs-subtitle">{{ subText }}</div>
+    <div v-if="subText && !nativeStalled && !player.mpvActive" class="vs-subtitle">{{ subText }}</div>
 
     <!-- Center loading / play hint -->
     <div v-if="player.loading || player.videoResolving" class="vs-center"><LoaderCircle :size="40" class="spin" /><span>正在解析视频流…</span></div>
@@ -1329,8 +1430,26 @@ function removeDmRule(rule: string) {
 .video-stage { position: absolute; inset: 0; background: #03040a; overflow: hidden; display: flex; flex-direction: column; touch-action: none; user-select: none; }
 /* While the native video surface is active, keep the stage below drawers/modals/queue (z-index tokens) so comments, login and EQ are never hidden behind the video window. */
 .video-stage { z-index: 5; }
+/* Transparent draggable window strip: no visual overhead, controls appear on hover/focus. */
+.vs-win-strip { position: absolute; z-index: 8; top: 0; right: 0; left: 0; height: 28px; display: flex; justify-content: flex-end; pointer-events: none; }
+.vs-win-btns { display: flex; gap: 2px; padding: 2px 6px 0 0; pointer-events: auto; opacity: 0; transition: opacity .18s; }
+.video-stage:hover .vs-win-btns, .vs-win-btns:focus-within { opacity: .92; }
+.video-stage:fullscreen .vs-win-strip { display: none; }
+.vs-win-btn { width: 30px; height: 24px; border-radius: 7px; display: grid; place-items: center; color: rgba(255,255,255,.8); background: rgba(3,5,12,.38); border: 1px solid rgba(255,255,255,.08); }
+.vs-win-btn:hover { color: #fff; background: rgba(255,255,255,.16); }
+.vs-win-btn.close:hover { background: rgba(210,50,70,.78); }
+.video-stage.native-live { background: transparent !important; }
+.video-stage.native-live .vs-backdrop { display: none; }
+.video-stage.native-live .vs-top { padding: 6px 14px 10px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); }
+.video-stage.native-live .vs-bottom { padding: 10px 16px 4px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); }
+.video-stage.native-live .vs-video { object-fit: cover; }
+/* While a modal overlay hides the native child or shows a paused frame, keep the stage opaque so desktop never shows through. */
+.video-stage.native-live.native-opaque { background: #03040a !important; }
+.video-stage.native-live.native-opaque .vs-backdrop { display: block; }
+.video-stage.native-live .vs-snapshot { background: #03040a; }
+
 .vs-backdrop { position: absolute; inset: 0; background: radial-gradient(60% 60% at 50% 45%, color-mix(in srgb, var(--accent-b) 26%, #05070f), #03040a 80%); }
-.vs-video { position: relative; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: transparent; will-change: transform; transform: translateZ(0); }
+.vs-video { position: absolute; inset: 0; z-index: 1; width: 100%; height: 100%; object-fit: contain; background: transparent; will-change: transform; transform: translateZ(0); }
 .mpv-surface { position: absolute; z-index: 1; left: 0; right: 0; top: 0; bottom: 0; background: transparent; pointer-events: none; }
 /* Freeze-frame shown while the native child window is hidden under a DOM panel or paused: the picture (with libass danmaku) stays visible. */
 .vs-snapshot { position: absolute; z-index: 1; object-fit: fill; pointer-events: none; user-select: none; -webkit-user-drag: none; background: #03040a; }
@@ -1342,7 +1461,8 @@ function removeDmRule(rule: string) {
 .hw-badge { color: var(--accent-a); font-weight: 700; }
 /* Canvas fallback danmaku: exactly the video region between the DOM top/bottom insets measured from the real bars. */
 .dm-canvas { position: absolute; z-index: 2; left: 0; right: 0; top: var(--vs-top-inset, 72px); width: 100%; height: calc(100% - var(--vs-top-inset, 72px) - var(--vs-bottom-inset, 104px)); pointer-events: none; }
-.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: flex-start; gap: 16px; padding: 14px 20px 34px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
+/* Floating info strip: hugs the top edge with a gradient scrim instead of taking layout height from the picture. */
+.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px; padding: 4px 14px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
 .video-stage.idle .vs-top { opacity: 0; transform: translateY(-10px); pointer-events: none; }
 .video-stage.idle .vs-bottom { opacity: 0; transform: translateY(10px); pointer-events: none; }
 .video-stage.idle { cursor: none; }
@@ -1350,13 +1470,30 @@ function removeDmRule(rule: string) {
 .glass-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: #fff; background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(16px); transition: background var(--dur-fast); white-space: nowrap; }
 .glass-chip:hover { background: rgba(255,255,255,0.18); }
 .glass-chip.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 40%, transparent); }
-.vs-ctl-chip { height: 30px; padding: 0 11px; font-size: 12px; }
-.vs-title { flex: 1; min-width: 0; text-align: left; }
-.vs-eyebrow { font-size: 10px; letter-spacing: 0.22em; color: var(--accent-a); }
-.vs-name { font-size: 17px; font-weight: 700; margin-top: 2px; text-shadow: 0 2px 12px rgba(0,0,0,0.6); }
-.vs-owner { font-size: 12px; color: rgba(255,255,255,0.62); margin-top: 2px; }
-.vs-ended-tag { font-size: 12px; color: var(--accent-a); margin-top: 4px; font-weight: 600; }
-.vs-top-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.vs-ctl-chip { height: 26px; padding: 0 9px; font-size: 11.5px; }
+/* One compact line keeps the top overlay slim so the native picture gets more vertical room. */
+.vs-title { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 120px; max-width: 430px; text-align: left; overflow: hidden; white-space: nowrap; line-height: 20px; }
+.vs-eyebrow { font-size: 9.5px; letter-spacing: 0.16em; color: var(--accent-a); flex-shrink: 0; }
+.vs-name { font-size: 14px; font-weight: 700; margin-top: 0; text-shadow: 0 2px 10px rgba(0,0,0,0.7); line-height: 20px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.vs-owner { font-size: 11.5px; color: rgba(255,255,255,0.66); margin-top: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
+.vs-ended-tag { font-size: 11px; color: var(--accent-a); margin-top: 0; font-weight: 600; flex-shrink: 0; }
+/* Non-modal control panels live in a dedicated right rail; the native mpv window shrinks to the left region and keeps playing. */
+.video-stage.has-rail .pop-panel { position: fixed; right: 20px; top: var(--vs-rail-top, 116px); bottom: auto; width: 340px; min-width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); z-index: 40; border: 1px solid rgba(255,255,255,0.14); background: rgba(12,16,30,0.94); box-shadow: 0 22px 60px rgba(0,0,0,0.55); }
+.video-stage.has-rail .vs-chapters { position: fixed; right: 20px; left: auto; top: var(--vs-rail-top, 116px); width: 340px; min-width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); z-index: 40; background: rgba(12,16,30,0.94); border: 1px solid rgba(255,255,255,0.14); }
+.video-stage.has-rail .vs-heat-panel { position: fixed; right: 20px; top: var(--vs-rail-top, 116px); width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); overflow-y: auto; z-index: 40; margin-top: 0; background: rgba(12,16,30,0.94); border: 1px solid rgba(255,255,255,0.14); }
+.video-stage.has-rail .vs-info { right: 20px; top: 70px; width: 320px; }
+.vs-top-actions { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; justify-content: flex-end; overflow-x: auto; overflow-y: visible; scrollbar-width: none; padding: 0; margin: 0; height: 34px; }
+.vs-top-actions::-webkit-scrollbar { display: none; }
+.vs-action-group { display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 999px; background: rgba(8,12,24,0.52); border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 24px rgba(0,0,0,0.22); backdrop-filter: blur(18px); flex-shrink: 0; }
+.vs-action-group .glass-chip { height: 28px; padding: 0 9px; gap: 5px; font-size: 12px; color: rgba(255,255,255,0.82); background: transparent; border-color: transparent; backdrop-filter: none; border-radius: 999px; }
+.vs-action-group .glass-chip:hover { background: rgba(255,255,255,0.13); color: #fff; }
+.vs-action-group .glass-chip.on { color: var(--accent-a); background: color-mix(in srgb, var(--accent-a) 13%, transparent); border-color: transparent; }
+.vs-action-group .glass-chip.resume-chip { color: rgba(255,255,255,0.62); font-variant-numeric: tabular-nums; }
+.vs-tool-group { gap: 1px; }
+.vs-tool-group .glass-chip { padding: 0 8px; }
+.vs-top > .glass-chip { height: 28px; padding: 0 10px; flex-shrink: 0; }
+.auto-dot { width: 6px; height: 6px; border-radius: 50%; background: rgba(255,255,255,0.26); flex-shrink: 0; }
+.auto-dot.on { background: var(--accent-a); box-shadow: 0 0 7px var(--accent-a); }
 .vs-subtitle { position: absolute; z-index: 4; left: 50%; bottom: 128px; transform: translateX(-50%); max-width: 78%; text-align: center; font-size: clamp(17px, 2vw, 25px); font-weight: 700; color: #fff; padding: 5px 16px; border-radius: 10px; background: rgba(0,0,0,0.42); backdrop-filter: blur(8px); text-shadow: 0 2px 4px rgba(0,0,0,0.8); }
 .vs-center { position: absolute; z-index: 4; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; color: rgba(255,255,255,0.85); font-size: 13px; pointer-events: none; }
 .vs-stalled { z-index: 7; pointer-events: auto; gap: 14px; padding: 28px; text-align: center; background: rgba(4, 8, 18, 0.56); }
@@ -1367,17 +1504,18 @@ function removeDmRule(rule: string) {
 .vs-stalled .btn:disabled { opacity: 0.5; }
 .vs-bigplay { position: absolute; z-index: 4; left: 50%; top: 50%; width: 84px; height: 84px; transform: translate(-50%, -50%); border-radius: 50%; display: grid; place-items: center; color: #050a14; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); box-shadow: 0 16px 50px -8px color-mix(in srgb, var(--accent-b) 80%, transparent); transition: transform var(--dur-fast) var(--ease-spring); }
 .vs-bigplay:hover { transform: translate(-50%, -50%) scale(1.08); }
-.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 40px 22px 10px; background: linear-gradient(to top, rgba(3,5,12,0.92), rgba(3,5,12,0.45) 62%, transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
-.vs-progress { position: relative; height: 16px; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
+/* Floating transport bar: overlays the bottom edge of the stage with a translucent scrim. */
+.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 6px 16px 2px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); transition: opacity 0.3s, transform 0.3s var(--ease-out); }
+.vs-progress { position: relative; height: 14px; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
 .vs-progress::before { content: ''; position: absolute; left: 0; right: 0; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.18); }
 .vs-progress-fill { position: relative; height: 4px; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); box-shadow: 0 0 12px color-mix(in srgb, var(--accent-b) 60%, transparent); pointer-events: none; }
 .vs-progress-thumb { position: absolute; top: 50%; width: 12px; height: 12px; border-radius: 50%; background: #fff; transform: translate(-50%, -50%); box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent-b) 50%, transparent); pointer-events: none; }
-.vs-ctrls { display: flex; align-items: center; gap: 4px; margin-top: 6px; color: #fff; }
-.vs-btn { width: 36px; height: 36px; border-radius: 50%; display: grid; place-items: center; color: rgba(255,255,255,0.88); transition: background var(--dur-fast), color var(--dur-fast); flex-shrink: 0; }
+.vs-ctrls { display: flex; align-items: center; gap: 3px; margin-top: 2px; color: #fff; }
+.vs-btn { width: 30px; height: 30px; border-radius: 50%; display: grid; place-items: center; color: rgba(255,255,255,0.88); transition: background var(--dur-fast), color var(--dur-fast); flex-shrink: 0; }
 .vs-btn:hover { background: rgba(255,255,255,0.12); color: #fff; }
-.vs-time { font-size: 12.5px; margin-left: 8px; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.vs-time { font-size: 12px; margin-left: 7px; line-height: 20px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .vs-vol { width: 76px; accent-color: var(--accent-a); cursor: pointer; margin: 0 4px; }
-.vs-statline { display: flex; align-items: center; gap: 6px; padding: 5px 2px 0; font-size: 10.5px; color: rgba(255,255,255,0.5); }
+.vs-statline { display: flex; align-items: center; gap: 6px; padding: 1px 2px 0; font-size: 10px; line-height: 14px; color: rgba(255,255,255,0.55); }
 .vs-statline .warn { color: #ffcf6b; }
 .pop-wrap { position: relative; }
 .pop-panel { position: absolute; right: 0; bottom: 44px; min-width: 230px; max-width: 300px; padding: 10px; border-radius: 18px; box-shadow: var(--shadow-deep); display: flex; flex-direction: column; gap: 2px; color: var(--text-hi); z-index: 20; max-height: 62vh; overflow-y: auto; }

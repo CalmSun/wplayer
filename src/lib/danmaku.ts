@@ -408,8 +408,8 @@ export function buildDanmakuAss(list: DanmakuItem[], options: Partial<DanmakuOpt
   const outline = '&H' + assAlpha(Math.min(1, 0.45 + o.opacity * 0.25)) + '000000'
   const head = '[Script Info]\nScriptType: v4.00+\nPlayResX: ' + W + '\nPlayResY: ' + H + '\nWrapStyle: 2\nScaledBorderAndShadow: yes\nYCbCr Matrix: TV.709\n\n'
     + '[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
-    + 'Style: Scroll,Microsoft YaHei,' + fs + ',&H' + alpha + 'FFFFFF,&H' + alpha + 'FFFFFF,' + outline + ',&H00000000,-1,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\n'
-    + 'Style: Fix,Microsoft YaHei,' + fs + ',&H' + alpha + 'FFFFFF,&H' + alpha + 'FFFFFF,' + outline + ',&H00000000,-1,0,0,0,100,100,0,0,1,2,0,8,0,0,0,1\n\n'
+    + 'Style: Scroll,Microsoft YaHei UI,' + fs + ',&H' + alpha + 'FFFFFF,&H' + alpha + 'FFFFFF,' + outline + ',&H00000000,-1,0,0,0,100,100,0,0,1,2,0,7,0,0,0,1\n'
+    + 'Style: Fix,Microsoft YaHei UI,' + fs + ',&H' + alpha + 'FFFFFF,&H' + alpha + 'FFFFFF,' + outline + ',&H00000000,-1,0,0,0,100,100,0,0,1,2,0,8,0,0,0,1\n\n'
     + '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
   const items = (list || []).filter((d) => d && typeof d.text === 'string' && d.text.trim() && isSupportedMode(Number(d.mode))).slice().sort((a, b) => a.timeMs - b.timeMs)
   const lines: string[] = []
@@ -490,3 +490,51 @@ export function buildDanmakuAss(list: DanmakuItem[], options: Partial<DanmakuOpt
 }
 /** libass sizes fonts in script resolution units; density is normalised against the 1080p reference. */
 function mpyDensityFactor(W: number, H: number): number { return Math.max(0.5, Math.min(2.5, H / 1080)) }
+
+/**
+ * Build a plain bottom-centred ASS subtitle script for Bilibili online captions. mpv draws this on its native
+ * video surface via libass, so captions stay visible during hardware playback where a DOM overlay would be
+ * covered by the native child window. Times are converted from subtitle timeline milliseconds.
+ */
+export interface NativeSubtitleLine { startMs: number; endMs?: number | null; text: string }
+export function buildOnlineSubtitleAss(lines: readonly NativeSubtitleLine[], videoAspect?: number): string {
+  const { W, H } = playRes(videoAspect)
+  const fs = Math.round(H / 1080 * 46)
+  const head = '[Script Info]\nScriptType: v4.00+\nPlayResX: ' + W + '\nPlayResY: ' + H + '\nWrapStyle: 0\nScaledBorderAndShadow: yes\n\n'
+    + '[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n'
+    + 'Style: Caption,Microsoft YaHei UI,' + fs + ',&H00FFFFFF,&H00FFFFFF,&H00101010,&H80000000,-1,0,0,0,100,100,0,0,1,2,0,2,40,40,' + Math.round(H * 0.075) + ',1\n\n'
+    + '[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n'
+  const rows: string[] = []
+  for (const line of lines || []) {
+    // ASS text cannot contain raw newlines or override blocks. Online AI captions occasionally carry
+    // HTML/markup fragments or control characters; strip those so no malformed/garbled caption is emitted.
+    const raw = String(line?.text ?? '')
+      .replace(/<[^>]+>/g, '')
+      .replace(/\{\\[^}]*\}/g, '')
+      .replace(/[\u0000-\u0008\u000b-\u001f]/g, '')
+      .replace(/\r?\n/g, '\\N')
+      .replace(/[{}]/g, '')
+      .trim()
+    if (!raw) continue
+    const start = Math.max(0, Number.isFinite(Number(line.startMs)) ? Number(line.startMs) : 0)
+    const end = Number.isFinite(Number(line.endMs)) && Number(line.endMs) > start ? Number(line.endMs) : start + 3500
+    if (end <= start || start > 20 * 3600 * 1000) continue
+    rows.push('Dialogue: 0,' + assTime(start) + ',' + assTime(end) + ',Caption,,0,0,0,,' + raw)
+  }
+  return head + rows.join('\n') + (rows.length ? '\n' : '')
+}
+
+/** Combine scrolling/pinned danmaku and timed captions into ONE libmpv subtitle track. mpv allows only one selected
+ * subtitle id, so separate `WPlayer 弹幕` and caption tracks would suppress each other; this lays timed captions into
+ * the danmaku ASS instead (both rely on libass). Empty danmaku keeps captions visible; empty captions return base.
+ */
+export function buildDanmakuAndCaptionsAss(list: DanmakuItem[], options: Partial<DanmakuOptions> = {}, captions: readonly NativeSubtitleLine[] = [], videoAspect?: number): string {
+  const base = buildDanmakuAss(list, options, videoAspect)
+  if (!captions || !captions.length) return base
+  const cap = buildOnlineSubtitleAss(captions, videoAspect)
+  const style = cap.split('\n').find((l) => l.startsWith('Style: Caption,'))
+  const dialogues = cap.split('\n').filter((l) => l.startsWith('Dialogue:'))
+  if (!style || !dialogues.length) return base
+  const merged = base.replace('\n\n[Events]', '\n' + style + '\n\n[Events]')
+  return merged + (merged.endsWith('\n') ? '' : '\n') + dialogues.join('\n') + '\n'
+}

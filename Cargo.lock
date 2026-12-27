@@ -4744,6 +4744,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "tauri-plugin-single-instance"
+version = "2.5.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "726b6da0dd5bd1344f84f4108a622c07d01923baacb5c803a605189672c5352f"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "windows-sys 0.61.2",
+ "zbus",
+]
+
+[[package]]
 name = "tauri-runtime"
 version = "2.13.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5978,7 +5994,7 @@ checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "wplayer"
-version = "0.1.8"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "keyring",
@@ -5991,7 +6007,9 @@ dependencies = [
  "tauri-plugin-dialog",
  "tauri-plugin-global-shortcut",
  "tauri-plugin-opener",
+ "tauri-plugin-single-instance",
  "tokio",
+ "winreg",
  "wplayer-audio",
  "wplayer-bilibili",
  "wplayer-core",
@@ -6001,7 +6019,7 @@ dependencies = [
 
 [[package]]
 name = "wplayer-audio"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "num-complex",
  "realfft",
@@ -6014,7 +6032,7 @@ dependencies = [
 
 [[package]]
 name = "wplayer-bilibili"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "axum",
  "futures-util",
@@ -6030,7 +6048,7 @@ dependencies = [
 
 [[package]]
 name = "wplayer-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -6039,7 +6057,7 @@ dependencies = [
 
 [[package]]
 name = "wplayer-library"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.22.1",
  "lofty",
@@ -6052,7 +6070,7 @@ dependencies = [
 
 [[package]]
 name = "wplayer-netease"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "aes",
  "base64 0.22.1",

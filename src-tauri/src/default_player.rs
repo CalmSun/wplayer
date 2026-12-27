@@ -1,0 +1,277 @@
+//! Default music/video player registration for the current user (HKCU only).
+//!
+//! Windows protects the per-user `UserChoice` hash. Instead of editing that hash, this module
+//! publishes a ProgId and a `RegisteredApplications` / `Capabilities` entry so WPlayer appears
+//! as a selectable default in Windows Settings; the user confirms the final choice there.
+
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+pub const PROGID: &str = "WPlayer.MediaFile";
+pub const CAPABILITIES_KEY: &str = r"Software\WPlayer\Capabilities";
+pub const REGISTERED_APPS_KEY: &str = r"Software\RegisteredApplications";
+pub const AUDIO_EXTS: &[&str] = &["mp3", "flac", "wav", "ogg", "opus", "m4a", "aac", "wma", "aiff", "aif", "ape", "dsf"];
+pub const VIDEO_EXTS: &[&str] = &["mp4", "mkv", "webm", "mov", "m4v", "avi", "flv", "ts", "wmv", "rmvb"];
+
+static PENDING_OPEN_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+pub fn push_open_files(paths: Vec<String>) {
+    if paths.is_empty() { return; }
+    if let Ok(mut q) = PENDING_OPEN_FILES.lock() {
+        for p in paths { if !q.iter().any(|x| x.eq_ignore_ascii_case(&p)) { q.push(p); } }
+    }
+}
+
+pub fn take_open_files() -> Vec<String> {
+    PENDING_OPEN_FILES.lock().map(|mut q| std::mem::take(&mut *q)).unwrap_or_default()
+}
+
+/// Test-only throwaway HKCU root; real registration never uses this override.
+fn test_root() -> Option<String> {
+    std::env::var("WPLAYER_ASSOC_TEST_ROOT").ok().filter(|s| s.starts_with("Software\\WPlayerTest"))
+}
+fn progid_key() -> String { test_root().map(|r| format!(r"{r}\ProgId")).unwrap_or_else(|| format!(r"Software\Classes\{PROGID}")) }
+fn classes_prefix() -> String { test_root().map(|r| format!(r"{r}\Classes")).unwrap_or_else(|| r"Software\Classes".to_string()) }
+fn capabilities_key() -> String { test_root().map(|r| format!(r"{r}\Capabilities")).unwrap_or_else(|| CAPABILITIES_KEY.to_string()) }
+fn registered_apps_key() -> String { test_root().map(|r| format!(r"{r}\RegisteredApplications")).unwrap_or_else(|| REGISTERED_APPS_KEY.to_string()) }
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DefaultPlayerStatus {
+    pub supported: bool,
+    pub platform: String,
+    pub exe: String,
+    pub registered: bool,
+    /// True when the registered WPlayer ProgId command points at this executable.
+    pub points_to_current: bool,
+    pub audio_exts: Vec<String>,
+    pub video_exts: Vec<String>,
+    pub audio_total: usize,
+    pub video_total: usize,
+    pub default_audio_count: usize,
+    pub default_video_count: usize,
+    pub registered_apps: bool,
+    pub message: String,
+}
+
+/// Extract existing local media files from command-line args (the first arg is the executable).
+pub fn media_args<I: IntoIterator<Item = String>>(args: I, cwd: Option<&Path>) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for (i, raw) in args.into_iter().enumerate() {
+        if i == 0 { continue; }
+        let a = raw.trim().trim_matches('"').trim();
+        if a.is_empty() || a.starts_with('-') { continue; }
+        let Some(ext) = Path::new(a).extension().and_then(|e| e.to_str()) else { continue; };
+        let ext = ext.to_ascii_lowercase();
+        if !is_media_ext(&ext) { continue; }
+        let p = Path::new(a);
+        let abs = if p.is_absolute() { p.to_path_buf() } else { cwd.map(|c| c.join(p)).unwrap_or_else(|| p.to_path_buf()) };
+        if !abs.is_file() { continue; }
+        let key = abs.to_string_lossy().to_string();
+        if seen.insert(key.to_ascii_lowercase()) { out.push(key); }
+    }
+    out
+}
+
+pub fn is_media_ext(ext: &str) -> bool { let e = ext.to_ascii_lowercase(); AUDIO_EXTS.contains(&e.as_str()) || VIDEO_EXTS.contains(&e.as_str()) }
+#[allow(dead_code)]
+pub fn is_video_ext(ext: &str) -> bool { let e = ext.to_ascii_lowercase(); VIDEO_EXTS.contains(&e.as_str()) }
+
+fn current_exe() -> PathBuf { std::env::current_exe().unwrap_or_else(|_| PathBuf::from("wplayer.exe")) }
+
+#[cfg(windows)]
+fn read_hkcu(subkey: &str, name: &str) -> Option<String> {
+    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ};
+    use winreg::RegKey;
+    RegKey::predef(HKEY_CURRENT_USER).open_subkey_with_flags(subkey, KEY_READ).ok()?
+        .get_value::<String, _>(name).ok()
+}
+
+#[cfg(windows)]
+fn user_choice_for(ext: &str) -> Option<String> {
+    let path = format!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\.{ext}\UserChoice");
+    read_hkcu(&path, "ProgId")
+}
+
+#[cfg(windows)]
+fn is_default(ext: &str) -> bool {
+    // Windows 11 stores UserChoice; fall back to the classic extension key where UserChoice is absent.
+    if let Some(p) = user_choice_for(ext) {
+        let p = p.to_ascii_lowercase();
+        return p == PROGID.to_ascii_lowercase() || p.starts_with("wplayer");
+    }
+    use winreg::enums::{HKEY_CLASSES_ROOT, KEY_READ};
+    use winreg::RegKey;
+    RegKey::predef(HKEY_CLASSES_ROOT).open_subkey_with_flags(format!(".{ext}"), KEY_READ)
+        .ok().and_then(|k| k.get_value::<String, _>("").ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case(PROGID))
+}
+
+#[cfg(not(windows))]
+fn is_default(_ext: &str) -> bool { false }
+
+fn quote_exe(path: &Path) -> String { format!("\"{}\" \"%1\"", path.to_string_lossy()) }
+
+fn read_command() -> Option<String> {
+    #[cfg(windows)] { let path = format!(r"{}\shell\open\command", progid_key()); read_hkcu(&path, "") }
+    #[cfg(not(windows))] { None }
+}
+
+pub fn build_status() -> DefaultPlayerStatus {
+    let exe = current_exe();
+    let exe_str = exe.to_string_lossy().to_string();
+    let cmd = read_command().unwrap_or_default();
+    let registered = !cmd.is_empty();
+    let points = registered && cmd.to_ascii_lowercase().contains(&exe_str.to_ascii_lowercase());
+    let regapps = {
+        #[cfg(windows)] { read_hkcu(&registered_apps_key(), "WPlayer").is_some() }
+        #[cfg(not(windows))] { false }
+    };
+    let audio_defaults = AUDIO_EXTS.iter().filter(|e| is_default(e)).count();
+    let video_defaults = VIDEO_EXTS.iter().filter(|e| is_default(e)).count();
+    let supported = cfg!(target_os = "windows");
+    let message = if !supported { "默认播放器注册目前仅支持 Windows。".to_string() }
+        else if !registered { "尚未注册为默认播放器。先注册为可选播放器，再到 Windows 默认应用中确认。".to_string() }
+        else if !points { "WPlayer 的打开命令指向其他可执行文件，请点击「重新注册」修正。".to_string() }
+        else if audio_defaults + video_defaults > 0 { format!("当前已是 {audio_defaults} 种音频与 {video_defaults} 种视频扩展的默认打开方式。") }
+        else { "已注册为可选播放器；点击「打开 Windows 默认应用设置」，在列表中选择 WPlayer 并设为默认。".to_string() };
+    DefaultPlayerStatus {
+        supported, platform: std::env::consts::OS.to_string(), exe: exe_str, registered, points_to_current: points,
+        audio_exts: AUDIO_EXTS.iter().map(|s| s.to_string()).collect(),
+        video_exts: VIDEO_EXTS.iter().map(|s| s.to_string()).collect(),
+        audio_total: AUDIO_EXTS.len(), video_total: VIDEO_EXTS.len(),
+        default_audio_count: audio_defaults, default_video_count: video_defaults,
+        registered_apps: regapps, message,
+    }
+}
+
+/// Register WPlayer as an optional default audio/video player under HKCU.
+/// Never writes `UserChoice`; Windows Settings remains the authority for the final default.
+pub fn register_default_player() -> Result<DefaultPlayerStatus, String> {
+    #[cfg(windows)] {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        let exe = current_exe();
+        if !exe.is_file() { return Err(format!("找不到当前 WPlayer 可执行文件：{}", exe.display())); }
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let pid = progid_key();
+        let classes = classes_prefix();
+        let (prog, _) = hkcu.create_subkey(&pid).map_err(|e| format!("写入 ProgId 失败：{e}"))?;
+        prog.set_value("", &"WPlayer 媒体文件").map_err(|e| e.to_string())?;
+        prog.set_value("FriendlyTypeName", &"WPlayer 媒体文件").map_err(|e| e.to_string())?;
+        let (icon, _) = prog.create_subkey("DefaultIcon").map_err(|e| e.to_string())?;
+        icon.set_value("", &format!("\"{}\",0", exe.to_string_lossy())).map_err(|e| e.to_string())?;
+        let (shell, _) = prog.create_subkey(r"shell\open").map_err(|e| e.to_string())?;
+        shell.set_value("", &"打开").ok();
+        let (cmd, _) = shell.create_subkey("command").map_err(|e| e.to_string())?;
+        cmd.set_value("", &quote_exe(&exe)).map_err(|e| e.to_string())?;
+        for ext in AUDIO_EXTS.iter().chain(VIDEO_EXTS.iter()) {
+            let (k, _) = hkcu.create_subkey(format!(r"{classes}\.{ext}\OpenWithProgids")).map_err(|e| e.to_string())?;
+            k.set_value(&pid, &"").map_err(|e| e.to_string())?;
+        }
+        let cap_path = capabilities_key();
+        let (cap, _) = hkcu.create_subkey(&cap_path).map_err(|e| e.to_string())?;
+        cap.set_value("ApplicationName", &"WPlayer").map_err(|e| e.to_string())?;
+        cap.set_value("ApplicationDescription", &"WPlayer 极光声场：本地音乐、视频与在线媒体播放器").map_err(|e| e.to_string())?;
+        cap.set_value("ApplicationIcon", &format!("\"{}\",0", exe.to_string_lossy())).map_err(|e| e.to_string())?;
+        let (fa, _) = cap.create_subkey("FileAssociations").map_err(|e| e.to_string())?;
+        for ext in AUDIO_EXTS.iter().chain(VIDEO_EXTS.iter()) {
+            fa.set_value(format!(".{ext}"), &pid).map_err(|e| e.to_string())?;
+        }
+        let (regapps, _) = hkcu.create_subkey(registered_apps_key()).map_err(|e| e.to_string())?;
+        regapps.set_value("WPlayer", &cap_path).map_err(|e| e.to_string())?;
+        return Ok(build_status());
+    }
+    #[cfg(not(windows))] { Err("默认播放器注册目前仅支持 Windows".into()) }
+}
+
+/// Remove only the WPlayer-owned registration keys from HKCU. UserChoice and system defaults untouched.
+pub fn unregister_default_player() -> Result<DefaultPlayerStatus, String> {
+    #[cfg(windows)] {
+        use winreg::enums::{HKEY_CURRENT_USER, KEY_WRITE};
+        use winreg::RegKey;
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let pid = progid_key();
+        let classes = classes_prefix();
+        let _ = hkcu.delete_subkey_all(&pid);
+        for ext in AUDIO_EXTS.iter().chain(VIDEO_EXTS.iter()) {
+            if let Ok(k) = hkcu.open_subkey_with_flags(format!(r"{classes}\.{ext}\OpenWithProgids"), KEY_WRITE) {
+                let _ = k.delete_value(&pid);
+            }
+        }
+        let _ = hkcu.delete_subkey_all(capabilities_key());
+        if let Ok(k) = hkcu.open_subkey_with_flags(registered_apps_key(), KEY_WRITE) { let _ = k.delete_value("WPlayer"); }
+        return Ok(build_status());
+    }
+    #[cfg(not(windows))] { Err("默认播放器注册目前仅支持 Windows".into()) }
+}
+
+pub fn launch_default_apps_settings() -> Result<(), String> {
+    #[cfg(windows)] {
+        std::process::Command::new("cmd.exe")
+            .args(["/C", "start", "", "ms-settings:defaultapps"])
+            .spawn().map(|_| ()).map_err(|e| format!("无法打开 Windows 默认应用设置：{e}"))
+    }
+    #[cfg(not(windows))] { Err("仅支持 Windows".into()) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn media_args_only_accept_existing_known_files_and_skip_flags() {
+        let dir = std::env::temp_dir().join(format!("wplayer-open-args-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let audio = dir.join("a.MP3"); let video = dir.join("b.mkv"); let txt = dir.join("c.txt");
+        std::fs::write(&audio, b"x").unwrap(); std::fs::write(&video, b"x").unwrap(); std::fs::write(&txt, b"x").unwrap();
+        let out = media_args(vec!["wplayer.exe".into(), "--flag".into(), audio.to_string_lossy().to_string(), video.to_string_lossy().to_string(), txt.to_string_lossy().to_string(), dir.join("missing.mp4").to_string_lossy().to_string(), audio.to_string_lossy().to_string()], None);
+        assert_eq!(out.len(), 2, "{out:?}");
+        assert!(out[0].to_ascii_lowercase().ends_with("a.mp3"));
+        assert!(out[1].to_ascii_lowercase().ends_with("b.mkv"));
+        assert!(is_media_ext("mp4") && is_video_ext("MP4") && !is_media_ext("txt"));
+        let rel = media_args(vec!["wplayer.exe".into(), "b.mkv".into()], Some(&dir));
+        assert_eq!(rel.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn registry_roundtrip_stays_in_throwaway_test_root() {
+        // WPLAYER_ASSOC_TEST_ROOT isolates writes under HKCU\Software\WPlayerTest\... This test never
+        // touches real RegisteredApplications, Capabilities, ProgId or UserChoice.
+        let root = format!("Software\\WPlayerTest\\dp-test-{}", std::process::id());
+        std::env::set_var("WPLAYER_ASSOC_TEST_ROOT", &root);
+        let before = build_status();
+        assert!(!before.registered); assert!(!before.registered_apps);
+        let reg = register_default_player().expect("register in test root");
+        assert!(reg.registered); assert!(reg.points_to_current, "command should point to test exe: {}", reg.exe); assert!(reg.registered_apps);
+        assert_eq!(reg.audio_total, AUDIO_EXTS.len()); assert_eq!(reg.video_total, VIDEO_EXTS.len());
+        assert!(read_command().unwrap_or_default().contains("wplayer"));
+        assert!(read_hkcu(&format!("{root}\\Capabilities\\FileAssociations"), ".mp4").is_some());
+        assert!(read_hkcu(&format!("{root}\\Classes\\.mkv\\OpenWithProgids"), &progid_key()).is_some());
+        assert_eq!(read_hkcu(&registered_apps_key(), "WPlayer").as_deref(), Some(capabilities_key().as_str()));
+        let un = unregister_default_player().expect("unregister in test root");
+        assert!(!un.registered); assert!(!un.registered_apps);
+        assert!(read_command().is_none());
+        assert!(read_hkcu(&format!("{root}\\Classes\\.mp4\\OpenWithProgids"), &progid_key()).is_none());
+        // Clean up the temporary test root itself.
+        use winreg::enums::HKEY_CURRENT_USER; use winreg::RegKey;
+        let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(root);
+        std::env::remove_var("WPLAYER_ASSOC_TEST_ROOT");
+    }
+    #[test]
+    fn exts_cover_audio_and_video_and_quote_command() {
+        assert!(AUDIO_EXTS.contains(&"mp3") && AUDIO_EXTS.contains(&"flac"));
+        assert!(VIDEO_EXTS.contains(&"mp4") && VIDEO_EXTS.contains(&"mkv"));
+        assert_eq!(quote_exe(Path::new(r"C:\Program Files\WPlayer\wplayer.exe")), "\"C:\\Program Files\\WPlayer\\wplayer.exe\" \"%1\"");
+        let dir = std::env::temp_dir().join(format!("wplayer-open-queue-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("queue.mp4"); std::fs::write(&f, b"x").unwrap();
+        let p = f.to_string_lossy().to_string();
+        push_open_files(vec![p.clone(), p.clone()]); push_open_files(vec![p.clone()]);
+        assert_eq!(take_open_files(), vec![p]);
+        assert!(take_open_files().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

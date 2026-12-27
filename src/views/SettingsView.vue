@@ -16,6 +16,12 @@ const player = usePlayerStore()
 const nav = useNavStore()
 const emit = defineEmits<{ login: [provider: 'netease' | 'bilibili'] }>()
 const info = ref<{ version: string; dataDir: string; platform: string; arch: string } | null>(null)
+const defaultPlayer = ref<import('@/api').DefaultPlayerStatus | null>(null)
+const defaultPlayerBusy = ref(false)
+async function loadDefaultPlayer() { if (!isTauri()) return; try { defaultPlayer.value = await api.defaultPlayerStatus() } catch { defaultPlayer.value = null } }
+async function registerDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerRegister(); player.toast(defaultPlayer.value?.message || '已注册为可选播放器', 'success') } catch (e) { player.toast((e as Error).message || '注册默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
+async function unregisterDefaultPlayer() { if (defaultPlayerBusy.value) return; const cur = defaultPlayer.value; if (cur && cur.defaultAudioCount + cur.defaultVideoCount > 0) { player.toast('当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器，再取消注册', 'info'); return } defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerUnregister(); player.toast('已移除 WPlayer 的默认播放器注册', 'info') } catch (e) { player.toast((e as Error).message || '取消注册失败', 'error') } finally { defaultPlayerBusy.value = false } }
+async function openDefaultAppSettings() { try { await api.defaultPlayerOpenSettings() } catch (e) { player.toast((e as Error).message || '无法打开 Windows 默认应用设置', 'error') } }
 const manualPath = ref('')
 const downloadDir = ref('')
 const cacheDir = ref('')
@@ -56,6 +62,7 @@ async function listenLyricsStyle() {
 const activeSection = ref<'library' | 'accounts' | 'appearance' | 'downloads' | 'shortcuts' | 'about'>('library')
 // A two-click confirmation is only valid while its target section stays on screen.
 watch(activeSection, (section) => { if (section !== 'library') resetBookmarkConfirm() })
+watch(() => nav.settingsSectionSeed, () => { if (nav.view !== 'settings') return; const sec = nav.consumeSettingsSectionRequest(); if (sec) { activeSection.value = sec as typeof activeSection.value; if (sec === 'about') scrollToUpdateCard() } }, { immediate: true })
 const qualities = NETEASE_QUALITY_OPTIONS
 // Video quality / hardware acceleration preferences shared with VideoStage and BangumiView via localStorage.
 import { BILI_QUALITY_CAPS, biliQualityCapLabel, normalizeBiliQualityCap, readBiliQualityCap } from '@/lib/biliQualityCap'
@@ -114,17 +121,38 @@ async function setSyncMode(v: string) { const ok = await player.setVideoSyncMode
 // NetEase audio quality lives in the player store so Settings and the cached NetEase page stay in sync both ways.
 const quality = computed(() => player.neteaseQuality)
 const theme = computed(() => nav.theme)
-const updateState = ref<'idle' | 'checking' | 'latest' | 'available' | 'error'>('idle')
-const updateInfo = ref<any>(null)
-async function doCheckUpdate() { if (!isTauri()) { player.toast('检查更新仅在桌面端可用', 'info'); return } updateState.value = 'checking'; try { const info = await api.checkUpdate(); updateInfo.value = info; if (info.error) updateState.value = 'error'; else if (info.hasUpdate) updateState.value = 'available'; else updateState.value = 'latest' } catch (e) { updateState.value = 'error'; updateInfo.value = { error: (e as Error).message } } }
-function downloadUpdate() { const url = updateInfo.value?.assetUrl || updateInfo.value?.url; if (url) void api.openExternal(url).catch(() => {}) }
-
+import { useUpdaterStore } from '@/stores/updater'
+import { downloadLabel, formatBytes, updateAssetLabel, updatePublishedText, updateSourceLabel, updateStatusDetail, updateStatusTitle } from '@/lib/updater'
+const updater = useUpdaterStore()
+const updateCardRef = ref<HTMLElement | null>(null)
+function scrollToUpdateCard() { window.setTimeout(() => { updateCardRef.value?.scrollIntoView({ block: 'center', behavior: 'smooth' }) }, 120) }
+const updateBusy = computed(() => updater.checking || !!updater.download?.active)
+async function doCheckUpdate() {
+  if (!isTauri()) { player.toast('检查更新仅在桌面端可用', 'info'); return }
+  const info = await updater.check(false)
+  if (info?.error) player.toast(info.error, 'error')
+  else if (info?.hasUpdate) player.toast(`发现新版本 v${info.latest}，可在此直接下载安装包`, 'success')
+  else if (info?.latest) player.toast(`当前已是最新版本 v${info.latest}`, 'info')
+}
+async function downloadUpdate() {
+  if (!updater.info?.assetUrl) { const url = updater.info?.url; if (url) void api.openExternal(url).catch(() => {}); return }
+  const started = await updater.startDownload()
+  if (started) player.toast('已开始下载更新安装包，可继续使用播放器', 'info')
+  else if (updater.download?.error) player.toast(updater.download.error, 'error')
+}
+async function cancelUpdateDownload() { await updater.cancelDownload(); player.toast('已请求取消下载', 'info') }
+async function openDownloadedInstaller(reveal = false) { try { await updater.openDownloaded(reveal); if (!reveal) player.toast('已调用安装程序，请按安装向导完成更新', 'info') } catch (e) { player.toast((e as Error).message || '无法打开更新安装包', 'error') } }
+function openReleasePage() { const url = updater.info?.url; if (url) void api.openExternal(url).catch(() => {}) }
+const updateTitle = computed(() => { const cur = updater.info?.current || info.value?.version; return `${cur ? '当前版本 v' + cur + ' · ' : ''}${updateStatusTitle(updater.info, updater.checking)}`.trim() })
+const updateNotesLines = computed(() => (updater.info?.notes || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 8))
+onMounted(() => { void loadDefaultPlayer() })
 onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } }
   void loadDirs()
   await loadLyricsStyle()
   void listenLyricsStyle()
 })
 onActivated(() => { resetBookmarkConfirm(); void loadLyricsStyle() })
+onActivated(() => { if (activeSection.value === 'library') void loadDefaultPlayer() })
 onBeforeUnmount(() => { resetBookmarkConfirm(); stopLyricsStyleListener?.(); stopLyricsStyleListener = null })
 async function persistFolders() { if (!isTauri()) return; try { const i = await api.appInfo(); await api.savePrefs({ ...i.prefs, folders: library.folders }) } catch { /* ignore */ } }
 async function addFolder() { const rep = await library.addFolders(); if (rep) player.toast(`扫描完成：新增 ${rep.audioAdded} 首音乐、${rep.videoAdded} 个视频`, 'success') }
@@ -238,6 +266,23 @@ async function clearAudioCache() {
             <div class="stat-box"><b class="mono">{{ library.videos.length }}</b><span>个视频</span></div>
             <div class="stat-box"><b class="mono">{{ library.albums.length }}</b><span>张专辑</span></div>
             <div class="stat-box"><b class="mono">{{ library.artists.length }}</b><span>位艺术家</span></div>
+          </div>
+          <div class="default-player-box glass">
+            <div class="dp-main">
+              <div class="acct-title">默认音乐与视频播放器</div>
+              <div class="muted acct-desc">{{ defaultPlayer?.message || '在 Windows 中把 WPlayer 注册为可选的默认音视频播放器。' }}</div>
+              <div v-if="defaultPlayer?.supported" class="dp-meta muted">
+                <span>支持 {{ defaultPlayer.audioTotal }} 种音频扩展与 {{ defaultPlayer.videoTotal }} 种视频扩展（.mp3 .flac .mp4 .mkv 等）</span>
+                <span v-if="defaultPlayer.registered">当前打开命令：<code class="mono">{{ defaultPlayer.exe }}</code></span>
+                <span>已是默认打开方式：音频 {{ defaultPlayer.defaultAudioCount }}/{{ defaultPlayer.audioTotal }} · 视频 {{ defaultPlayer.defaultVideoCount }}/{{ defaultPlayer.videoTotal }}</span>
+              </div>
+              <div class="muted small dp-note">WPlayer 只写入当前用户的可选播放器信息与打开命令，不修改系统受保护的默认应用哈希；是否设为默认由你在 Windows 设置中确认。</div>
+            </div>
+            <div class="dp-actions">
+              <button class="btn sm primary" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="registerDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Save v-else :size="14" /> {{ defaultPlayer?.registered ? '重新注册 / 更新命令' : '注册为可选播放器' }}</button>
+              <button class="btn sm" :disabled="!defaultPlayer?.supported" @click="openDefaultAppSettings"><ExternalLink :size="14" /> 打开 Windows 默认应用设置</button>
+              <button v-if="defaultPlayer?.registered" class="btn sm" :disabled="defaultPlayerBusy || (defaultPlayer.defaultAudioCount + defaultPlayer.defaultVideoCount > 0)" :title="(defaultPlayer.defaultAudioCount + defaultPlayer.defaultVideoCount > 0) ? '当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器' : '移除 WPlayer 的可选播放器注册'" @click="unregisterDefaultPlayer"><Trash2 :size="14" /> 取消注册</button>
+            </div>
           </div>
           <div class="video-bookmarks">
             <div class="vb-head">
@@ -389,11 +434,37 @@ async function clearAudioCache() {
           </div>
           <h3 class="sub-h">致谢与参考</h3>
           <p class="muted small">感谢 <a @click.prevent="open('https://github.com/SPlayer-Dev/ncm-api-rs')" href="#">ncm-api-rs</a>（WTFPL，网易云 Rust SDK）以及参考项目 <a @click.prevent="open('https://github.com/bggRGjQaUbCoE/PiliPlus')" href="#">PiliPlus</a>、<a @click.prevent="open('https://github.com/SPlayer-Dev/SPlayer')" href="#">SPlayer</a>、<a @click.prevent="open('https://github.com/qier222/YesPlayMusic')" href="#">YesPlayMusic</a>。WPlayer 未复制任何 GPL/AGPL 项目的源码或素材，仅借鉴其公开功能思路。网易云兜底传输逻辑整理自用户自有项目 kaoyan-helper-next。</p>
-          <h3 class="sub-h">检查更新</h3>
-          <div class="update-box glass">
-            <div class="grow"><div class="acct-title">当前版本 v{{ info?.version ?? '0.1.7' }}</div><div class="muted acct-desc"><template v-if="updateState === 'idle'">从 GitHub Releases 检查最新版本，下载安装包后手动安装（不强制自动替换文件）。</template><template v-else-if="updateState === 'checking'">正在检查更新…</template><template v-else-if="updateState === 'latest'">已是最新版本 v{{ updateInfo?.latest }}。</template><template v-else-if="updateState === 'available'">发现新版本 <b>v{{ updateInfo?.latest }}</b> · {{ updateInfo?.publishedAt ? new Date(updateInfo.publishedAt).toLocaleDateString('zh-CN') : '' }}</template><template v-else>{{ updateInfo?.error || '检查更新失败' }}</template></div></div>
-            <button class="btn sm" :disabled="updateState === 'checking'" @click="doCheckUpdate"><LoaderCircle v-if="updateState === 'checking'" :size="14" class="spin" /><RefreshCw v-else :size="14" /> 检查更新</button>
-            <button v-if="updateState === 'available'" class="btn sm primary" @click="downloadUpdate"><DownloadCloud :size="14" /> 获取新版</button>
+          <h3 id="update-title" class="sub-h">检查更新</h3>
+          <div ref="updateCardRef" class="update-card glass">
+            <div class="update-head">
+              <div class="grow">
+                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.0' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
+                <div class="muted acct-desc">{{ updateStatusDetail(updater.info, updater.checking) }}</div>
+                <div v-if="updater.info?.latest" class="update-meta muted small">
+                  <span v-if="updater.info.publishedAt">发布时间：{{ updatePublishedText(updater.info) }}</span>
+                  <span v-if="updateAssetLabel(updater.info)">安装包：{{ updateAssetLabel(updater.info) }}</span>
+                  <span v-if="updateSourceLabel(updater.info)">来源：{{ updateSourceLabel(updater.info) }}</span>
+                </div>
+              </div>
+              <div class="update-actions">
+                <button class="btn sm" :disabled="updateBusy" @click="doCheckUpdate"><LoaderCircle v-if="updater.checking" :size="14" class="spin" /><RefreshCw v-else :size="14" /> {{ updater.checking ? '检查中…' : '检查更新' }}</button>
+                <button v-if="updater.info?.hasUpdate && updater.info?.assetUrl && !updater.download?.active && !updater.download?.done" class="btn sm primary" @click="downloadUpdate"><DownloadCloud :size="14" /> {{ updater.info.assetName ? '下载安装包' : '获取新版' }}</button>
+                <button v-if="updater.download?.active" class="btn sm" @click="cancelUpdateDownload"><X :size="14" /> 取消下载</button>
+                <button v-if="updater.download?.done" class="btn sm primary" @click="openDownloadedInstaller(false)"><Play :size="14" /> 运行安装包</button>
+                <button v-if="updater.download?.done" class="btn sm" @click="openDownloadedInstaller(true)"><FolderOpen :size="14" /> 打开所在文件夹</button>
+                <button v-else-if="updater.info?.hasUpdate" class="btn sm ghost" @click="openReleasePage"><ExternalLink :size="14" /> 打开发布页</button>
+              </div>
+            </div>
+            <div v-if="updater.download && (updater.download.active || updater.download.done || updater.download.error || updater.download.cancelled)" class="update-download">
+              <div class="update-progress-row"><span class="small">{{ downloadLabel(updater.download) }}</span><b v-if="updater.download.active" class="mono small">{{ updater.download.percent.toFixed(1) }}%</b></div>
+              <div v-if="updater.download.active || updater.download.done" class="update-progress"><i :style="{ width: Math.max(updater.download.active ? 2 : 100, updater.download.percent) + '%' }"></i></div>
+              <div v-if="updater.download.error" class="update-error small">{{ updater.download.error }}</div>
+            </div>
+            <div v-if="updateNotesLines.length" class="update-notes">
+              <div class="update-notes-title small">更新说明</div>
+              <div v-for="(line, i) in updateNotesLines" :key="i" class="update-note-line muted small">{{ line }}</div>
+            </div>
+            <div v-if="updater.info?.latest && !updater.info.hasUpdate" class="muted small update-hint">更新包由 GitHub Releases 下载；应用不会在后台静默替换你的文件，下载完成后由你确认安装。</div>
           </div>
           <h3 class="sub-h">播放缓存</h3>
           <div class="update-box glass">
@@ -489,6 +560,28 @@ async function clearAudioCache() {
 .about-text a, .set-card p a { color: var(--accent-a); cursor: pointer; }
 @media (max-width: 1100px) { .settings-layout { grid-template-columns: 1fr; } .set-nav { flex-direction: row; flex-wrap: wrap; position: static; } .about-grid, .crates, .shortcut-grid { grid-template-columns: 1fr; } }
 .update-box { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 16px; margin-bottom: 6px; flex-wrap: wrap; }
+.update-card { display: flex; flex-direction: column; gap: 10px; padding: 16px; border-radius: 18px; margin-bottom: 8px; }
+.update-head { display: flex; align-items: flex-start; gap: 12px; flex-wrap: wrap; justify-content: space-between; }
+.update-latest { margin-left: 8px; color: var(--accent-a); font-weight: 600; }
+.update-meta { display: flex; flex-wrap: wrap; gap: 6px 16px; margin-top: 6px; }
+.update-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.update-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
+.update-download { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,0.035); }
+.update-progress-row { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.update-progress { height: 8px; border-radius: 99px; background: rgba(255,255,255,0.1); overflow: hidden; }
+.update-progress i { display: block; height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); transition: width .2s; }
+.update-error { color: #ff8a9c; }
+.update-notes { padding: 10px 12px; border-radius: 12px; background: rgba(255,255,255,0.03); display: flex; flex-direction: column; gap: 3px; max-height: 180px; overflow: auto; }
+.update-notes-title { font-weight: 650; color: var(--text-hi); margin-bottom: 2px; }
+.update-note-line { line-height: 1.6; word-break: break-word; }
+.update-hint { line-height: 1.6; }
+.default-player-box { display: flex; flex-direction: column; gap: 12px; padding: 14px 16px; border-radius: 16px; margin: 18px 0 12px; }
+.dp-main { display: flex; flex-direction: column; gap: 5px; }
+.dp-meta { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; line-height: 1.65; }
+.dp-meta code { word-break: break-all; font-size: 11px; }
+.dp-note { line-height: 1.65; }
+.dp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.dp-actions .btn { display: inline-flex; align-items: center; gap: 6px; }
 .dir-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; border-radius: 16px; margin-top: 8px; }
 .dir-box :deep(svg) { color: var(--accent-a); flex-shrink: 0; }
 .dir-input { flex: 1; min-width: 200px; height: 34px; padding: 0 12px; border-radius: 10px; background: var(--glass-1); border: 1px solid var(--glass-stroke); color: var(--text-hi); font-size: 12px; outline: none; user-select: text; }

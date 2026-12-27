@@ -26,6 +26,9 @@ export const useNavStore = defineStore('nav', {
     /** Sticky one-shot request for a specific LocalView tab from Home shortcuts. */
     localTabSeed: 0,
     pendingLocalTab: null as LocalLibraryTab | null,
+    /** One-shot request to open a specific Settings section (e.g. about for updates). */
+    settingsSectionSeed: 0,
+    pendingSettingsSection: null as string | null,
     tick: 0,
     loginOpen: false,
     loginProvider: 'netease' as 'netease' | 'bilibili',
@@ -46,6 +49,8 @@ export const useNavStore = defineStore('nav', {
     openLocalTab(tab: LocalLibraryTab) { this.pendingLocalTab = tab; this.localTabSeed += 1; this.go('local') },
     /** Take the pending Home -> Local tab request exactly once. */
     consumeLocalTabRequest(): LocalLibraryTab | null { const tab = this.pendingLocalTab; this.pendingLocalTab = null; return tab },
+    openSettingsSection(section: string) { this.pendingSettingsSection = section; this.settingsSectionSeed += 1; this.go('settings') },
+    consumeSettingsSectionRequest(): string | null { const s = this.pendingSettingsSection; this.pendingSettingsSection = null; return s },
     openLogin(provider: 'netease' | 'bilibili') { this.loginProvider = provider; this.loginOpen = true; this.bumpOverlay() },
     closeLogin() { this.loginOpen = false; this.bumpOverlay() },
     go(view: ViewName, opts: { playlistId?: string; title?: string } = {}) {

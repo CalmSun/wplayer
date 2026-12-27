@@ -81,7 +81,7 @@ function go(v: ViewName) { nav.go(v) }
     </div>
 
     <div class="side-foot">
-      <div class="ver"><span class="gradient-text">WPlayer</span> <span class="muted">v0.2.3</span></div>
+      <div class="ver"><span class="gradient-text">WPlayer</span> <span class="muted">v0.2.4</span></div>
       <div class="muted tiny">Rust · Tauri 2 · 极光声场</div>
     </div>
   </aside>

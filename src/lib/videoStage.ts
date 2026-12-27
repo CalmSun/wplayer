@@ -43,3 +43,19 @@ export function defaultPlayerProgressLabel(input: { audioTotal: number; videoTot
 export function defaultPlayerRemaining(input: { audioTotal: number; videoTotal: number; defaultAudioCount: number; defaultVideoCount: number }): number {
   return Math.max(0, input.audioTotal + input.videoTotal - Math.max(0, input.defaultAudioCount) - Math.max(0, input.defaultVideoCount))
 }
+
+/** Compute the largest rectangle with the source aspect ratio that fits entirely inside the container
+ *  (contain), centered. Used to keep the picture's original proportions when the window is resized or
+ *  when a video has a different ratio from the stage. */
+export function containRect(container: { width: number; height: number }, source: { width: number; height: number }): { left: number; top: number; width: number; height: number } {
+  const cw = Math.max(0, container.width), ch = Math.max(0, container.height)
+  const sw = source.width > 0 ? source.width : 16, sh = source.height > 0 ? source.height : 9
+  const scale = Math.min(cw / sw, ch / sh)
+  const width = sw * scale, height = sh * scale
+  return { left: (cw - width) / 2, top: (ch - height) / 2, width, height }
+}
+
+/** True when the pointer target is inside an interactive element that must handle its own drag/click
+ *  (buttons, inputs, links, sliders, popovers, the picture hit layer, the bottom transport bar).
+ *  Anywhere else on the video stage chrome/empty top bar is safe for starting a native window drag. */
+export function isInteractiveDragBlocker(selector: string | null | undefined): boolean { return !!selector }

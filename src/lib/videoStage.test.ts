@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { measureStageRegion, nativeBoundsForStage, shouldHideNativeVideoForOverlay, isFloatingVideoPanel, VIDEO_FLOATING_PANEL_KEYS, defaultPlayerProgressLabel, defaultPlayerRemaining } from './videoStage'
+import { containRect, measureStageRegion, nativeBoundsForStage, shouldHideNativeVideoForOverlay, isFloatingVideoPanel, VIDEO_FLOATING_PANEL_KEYS, defaultPlayerProgressLabel, defaultPlayerRemaining } from './videoStage'
 
 describe('video stage layout', () => {
   it('keeps the whole stage for native video no matter which floating panels are open', () => {
@@ -28,6 +28,23 @@ describe('video stage layout', () => {
     expect(shouldHideNativeVideoForOverlay({ ...base, paletteOpen: true })).toBe(true)
     expect(shouldHideNativeVideoForOverlay({ ...base, eqOpen: true })).toBe(true)
     expect(shouldHideNativeVideoForOverlay({ ...base, pagesOpen: true })).toBe(true)
+  })
+  it('fits the whole video inside the window at its original aspect ratio (contain, centered)', () => {
+    const wide = containRect({ width: 1481, height: 920 }, { width: 1280, height: 720 })
+    expect(wide.width / wide.height).toBeCloseTo(16 / 9, 6)
+    expect(wide.width).toBeCloseTo(1481, 6)
+    expect(wide.height).toBeCloseTo(1481 * 9 / 16, 6)
+    expect(wide.left).toBeCloseTo(0, 6)
+    expect(wide.top).toBeGreaterThan(0)
+    expect(wide.top + wide.height).toBeLessThanOrEqual(920)
+    const narrow = containRect({ width: 1481, height: 920 }, { width: 406, height: 720 })
+    expect(narrow.width / narrow.height).toBeCloseTo(406 / 720, 6)
+    expect(narrow.height).toBeCloseTo(920, 6)
+    expect(narrow.left).toBeGreaterThan(0)
+    expect(narrow.left + narrow.width).toBeLessThanOrEqual(1481)
+    const square = containRect({ width: 800, height: 800 }, { width: 960, height: 720 })
+    expect(square.width).toBeCloseTo(800, 6); expect(square.height).toBeCloseTo(600, 6); expect(square.top).toBeCloseTo(100, 6)
+    expect(containRect({ width: 0, height: 0 }, { width: 0, height: 0 })).toEqual({ left: 0, top: 0, width: 0, height: 0 })
   })
   it('reports default player progress and remaining formats', () => {
     expect(defaultPlayerProgressLabel({ audioTotal: 12, videoTotal: 10, defaultAudioCount: 5, defaultVideoCount: 3 })).toBe('8/22')

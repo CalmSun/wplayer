@@ -611,7 +611,9 @@ export const usePlayerStore = defineStore('player', {
       await api.mpvSetOption('hdr-compute-peak', 'no').catch(() => {})
       await api.mpvSetOption('target-colorspace-hint', 'yes').catch(() => {})
       await api.mpvSetOption('tone-mapping', 'bt.2446a').catch(() => {})
-      await api.mpvSetOption('panscan', '1.0').catch(() => {})
+      // Keep the full video visible with its original aspect ratio (contain, no zoom-crop). Explicitly set
+      // on every load because mpv retains options across files, so an older panscan value can never crop.
+      await api.mpvSetOption('panscan', '0').catch(() => {})
     },
     /** Shared decode-pref application: capture the current edit token; if a newer user choice exists before the delayed native success replies, re-assert the newest saved mode; never roll the visible preference back over a newer choice. */
     async applyNativeDecode(mode: string) {

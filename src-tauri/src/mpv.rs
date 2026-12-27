@@ -337,8 +337,10 @@ impl MpvEngine {
         // picture visibly pulse between bright and dim while scenes or moving highlights change. SDR files
         // are unaffected because the mapping chain only runs for HDR/BT.2020 sources.
         set_opt("target-colorspace-hint", "yes"); set_opt("tone-mapping", "bt.2446a"); set_opt("hdr-compute-peak", "no");
-        // Overlay video stage: fill the full native rectangle proportionally (cover), cropping any excess edge instead of letterboxing.
-        set_opt("panscan", "1.0"); set_opt("keepaspect", "yes");
+        // Fit the complete video inside the native rectangle while preserving its original aspect ratio
+        // (contain, centered). panscan must stay 0 so a window whose ratio differs from the video never
+        // crops the edges; the unused area is letterboxed/pillarboxed by mpv instead.
+        set_opt("panscan", "0"); set_opt("keepaspect", "yes");
         set_opt("keep-open", "yes"); set_opt("force-window", "yes"); set_opt("sub-auto", "fuzzy"); set_opt("sub-codepage", "utf8");
         set_opt("volume", "85"); set_opt("audio-file-auto", "no"); set_opt("resume-playback", "no");
         set_opt("user-agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36");

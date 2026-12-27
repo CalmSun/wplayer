@@ -474,7 +474,7 @@ async function clearAudioCache() {
           <div ref="updateCardRef" class="update-card glass">
             <div class="update-head">
               <div class="grow">
-                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.3' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
+                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.4' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
                 <div class="muted acct-desc">{{ updateStatusDetail(updater.info, updater.checking) }}</div>
                 <div v-if="updater.info?.latest" class="update-meta muted small">
                   <span v-if="updater.info.publishedAt">发布时间：{{ updatePublishedText(updater.info) }}</span>

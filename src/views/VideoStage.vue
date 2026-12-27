@@ -22,7 +22,7 @@ import { clampVideoRate, readPersistedVideoRate } from '@/lib/videoRate'
 import { isPlainEnterSubmit } from '@/lib/replySubmit'
 import { isTextEntryTarget, videoStageEscapeAction } from '@/lib/modalKeys'
 import { nextAutoPlayRecommendation, readBiliAutoPlay, writeBiliAutoPlay } from '@/lib/biliAutoPlay'
-import { isFloatingVideoPanel, measureStageRegion, nativeBoundsForStage, shouldHideNativeVideoForOverlay } from '@/lib/videoStage'
+import { containRect, isFloatingVideoPanel, measureStageRegion, nativeBoundsForStage, shouldHideNativeVideoForOverlay } from '@/lib/videoStage'
 
 const player = usePlayerStore()
 const nav = useNavStore()
@@ -39,7 +39,25 @@ async function getVsWin() { if (!vsWin) { const { getCurrentWindow } = await imp
 async function vsWinMin() { try { (await getVsWin()).minimize() } catch { /* browser preview */ } }
 async function vsWinMaxToggle() { try { const w = await getVsWin(); const wasMax = await w.isMaximized(); const scale = await w.scaleFactor(); if (!wasMax) { const sz = await w.innerSize(); vsWinRestoreSize = { width: sz.width / scale, height: sz.height / scale } } await w.toggleMaximize(); const nowMax = await w.isMaximized(); if (wasMax && vsWinRestoreSize) { const target = vsWinRestoreSize; vsWinRestoreSize = null; const cur = await w.innerSize(); if (Math.abs(cur.width - target.width * scale) > 4 || Math.abs(cur.height - target.height * scale) > 4) { const { LogicalSize } = await import('@tauri-apps/api/window'); await w.setSize(new LogicalSize(Math.round(target.width), Math.round(target.height))).catch(() => {}) } } vsWinMax.value = nowMax } catch { /* browser preview */ } }
 async function vsWinClose() { try { (await getVsWin()).close() } catch { /* browser preview */ } }
-async function vsWinStartDrag(e: PointerEvent) { if (e.button !== 0) return; if ((e.target as HTMLElement)?.closest('button,.vs-top,.vs-top-actions')) return; try { (await getVsWin()).startDragging() } catch { /* not Tauri */ } }
+// Dragging the window from the video stage. A transparent children-ignoring host window means drags
+// must be started explicitly from the WebView, and only on empty/non-interactive chrome: buttons,
+// inputs, links, scrollers, popovers and the clickable picture surface stay interactive.
+const VS_DRAG_BLOCKERS = 'button, input, select, textarea, a, label, [role="slider"], [role="menu"], [role="dialog"], .pop-panel, .coin-pop, .vs-info, .vs-chapters, .vs-heat-panel, .vs-pages, .vs-related, .vs-fav-item, .vs-chapter-row, .vs-heat-peak, .vs-hit, .vs-subtitle, .vs-gesture-hud, .vs-win-btns, .vs-bottom, .vs-progress, .pop-wrap'
+function vsCanStartDrag(e: PointerEvent): boolean {
+  if (e.button !== 0) return false
+  const target = e.target as HTMLElement | null
+  if (!target) return false
+  if (target.closest(VS_DRAG_BLOCKERS)) return false
+  if (target.closest('button, input, select, textarea, a')) return false
+  return true
+}
+async function vsWinStartDrag(e: PointerEvent) {
+  if (!vsCanStartDrag(e)) return
+  // Do not let the gesture handler treat a window-drag press as a play/pause tap or swipe.
+  e.stopPropagation()
+  e.preventDefault()
+  try { (await getVsWin()).startDragging() } catch { /* browser preview or drag unavailable */ }
+}
 async function initVsWinWatch() { if (!isTauri()) return; try { const w = await getVsWin(); vsWinMax.value = await w.isMaximized(); vsWinOffResize = await w.onResized(async () => { try { vsWinMax.value = await w!.isMaximized() } catch { /* ignore */ } }) } catch { /* ignore */ } }
 initVsWinWatch()
 
@@ -269,7 +287,7 @@ const showSnapshot = computed(() => snapshotShown.value && !!snapshotSrc.value &
 const canvasInsets = ref({ top: 72, bottom: 104, height: 600 })
 // The snapshot is the full 16:9 native frame (with libass comments and letterboxing baked in),
 // not a crop of the stage: fit it inside the same video rectangle the native surface occupies.
-const snapshotStyle = computed(() => { const b = snapshotBox.value; const ratio = stats.value.width > 0 && stats.value.height > 0 ? stats.value.width / stats.value.height : 16 / 9; let w = b.width, h = w / ratio; if (h > b.height) { h = b.height; w = h * ratio } return { left: (b.left + (b.width - w) / 2) + 'px', top: (b.top + (b.height - h) / 2) + 'px', width: w + 'px', height: h + 'px' } })
+const snapshotStyle = computed(() => { const b = snapshotBox.value; const fit = containRect({ width: b.width, height: b.height }, { width: stats.value.width || 16, height: stats.value.height || 9 }); return { left: (b.left + fit.left) + 'px', top: (b.top + fit.top) + 'px', width: fit.width + 'px', height: fit.height + 'px' } })
 // The native surface stays mapped whenever the video stage owns the picture; only DOM popovers/drawers (which cannot be drawn over it) and leaving the stage hide it. Pausing keeps the frozen native frame visible.
 const mpvNativeWanted = computed(() => player.mpvActive && player.stage === 'video' && !blockingOverlayOpen.value)
 
@@ -1194,7 +1212,7 @@ function removeDmRule(rule: string) {
 
 <template>
   <section v-if="current" ref="wrap" class="video-stage" :class="{ idle: !controlsVisible && player.playing && !qualityOpen && !dmSettingsOpen && !rateOpen && !subOpen && !chaptersOpen && !heatOpen, 'native-active': player.mpvActive, 'native-live': player.mpvActive, 'native-opaque': snapshotShown || blockingOverlayOpen, 'has-rail': railPanelOpen }" :style="{ '--vs-top-inset': canvasInsets.top + 'px', '--vs-bottom-inset': canvasInsets.bottom + 'px', '--vs-rail-top': railTop + 'px' }" @pointerdown="gestureStart" @pointermove="onStagePointerMove" @pointerup="gestureEnd" @pointercancel="gestureCancel">
-        <div class="vs-win-strip" data-tauri-drag-region @pointerdown="vsWinStartDrag">
+        <div class="vs-win-strip" data-tauri-drag-region="" @pointerdown="vsWinStartDrag">
       <div class="vs-win-space"></div>
       <div class="vs-win-btns">
         <button class="vs-win-btn" title="最小化" @pointerdown.stop @click.stop="vsWinMin"><Minus :size="14" /></button>
@@ -1215,10 +1233,13 @@ function removeDmRule(rule: string) {
     <!-- Canvas danmaku overlay (GPU-friendly, single layer) -->
     <canvas v-show="showCanvasDm" ref="dmCanvas" class="dm-canvas" :style="{ top: canvasInsets.top + 'px', height: canvasInsets.height + 'px' }" aria-hidden="true"></canvas>
 
+    <!-- Always-available window drag zone along the top edge; stays active even while controls are idle. -->
+    <div class="vs-drag-zone" data-tauri-drag-region="" title="按住拖动窗口" @pointerdown="vsWinStartDrag"></div>
+
     <!-- Top overlay -->
-    <div ref="topRef" class="vs-top">
+    <div ref="topRef" class="vs-top" data-tauri-drag-region="" @pointerdown="vsWinStartDrag">
       <button class="glass-chip" title="返回页面（视频在后台继续播放）" @click="exitStage"><ArrowLeft :size="16" /> 返回</button>
-      <div class="vs-title">
+      <div class="vs-title" data-tauri-drag-region="" title="按住拖动窗口">
         <div class="vs-eyebrow mono">{{ current.source === 'local' ? 'LOCAL VIDEO' : current.source === 'netease' ? 'NETEASE MV' : 'BILIBILI' }}</div>
         <div class="vs-name ellipsis">{{ current.title }}</div>
         <div v-if="player.engineState === 'ended'" class="vs-ended-tag">播放已结束 · 点击重播</div>
@@ -1433,6 +1454,15 @@ function removeDmRule(rule: string) {
 .video-stage { z-index: 5; }
 /* Transparent draggable window strip: no visual overhead, controls appear on hover/focus. */
 .vs-win-strip { position: absolute; z-index: 8; top: 0; right: 0; left: 0; height: 28px; display: flex; justify-content: flex-end; pointer-events: none; }
+/* Always-on drag surface along the top edge of the video stage. It sits above the transparent hit layer
+   (z-index 3) but below the bars/controls (z-index 5+), so empty title-bar space can move the window at
+   any time, while buttons and the picture remain fully interactive. */
+.vs-drag-zone { position: absolute; z-index: 4; top: 0; left: 0; right: 112px; height: 50px; cursor: grab; touch-action: none; }
+.vs-drag-zone:active { cursor: grabbing; }
+.video-stage:fullscreen .vs-drag-zone { display: none; }
+.vs-top, .vs-title, .vs-drag-zone { cursor: grab; -webkit-app-region: drag; app-region: drag; }
+.vs-top button, .vs-title button, .vs-top-actions button, .vs-win-btns button, .vs-top .pop-wrap, .vs-top .coin-wrap, .vs-top-actions, .vs-win-strip, .vs-win-btns, .vs-top .pop-panel, .vs-top .coin-pop { cursor: pointer; -webkit-app-region: no-drag; app-region: no-drag; }
+.video-stage:fullscreen .vs-top, .video-stage:fullscreen .vs-title, .video-stage:fullscreen .vs-drag-zone { -webkit-app-region: no-drag; app-region: no-drag; }
 .vs-win-btns { display: flex; gap: 2px; padding: 2px 6px 0 0; pointer-events: auto; opacity: 0; transition: opacity .18s; }
 .video-stage:hover .vs-win-btns, .vs-win-btns:focus-within { opacity: .92; }
 .video-stage:fullscreen .vs-win-strip { display: none; }
@@ -1441,7 +1471,7 @@ function removeDmRule(rule: string) {
 .vs-win-btn.close:hover { background: rgba(210,50,70,.78); }
 .video-stage.native-live { background: transparent !important; }
 .vs-backdrop { display: none !important; }
-.video-stage.native-live .vs-video { object-fit: cover; }
+.video-stage.native-live .vs-video { object-fit: contain; }
 /* While a modal overlay hides the native child or shows a paused frame, keep the stage opaque so desktop never shows through. */
 .video-stage.native-live.native-opaque { background: #03040a !important; }
 .video-stage.native-live.native-opaque .vs-backdrop { display: block; }

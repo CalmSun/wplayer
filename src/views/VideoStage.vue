@@ -1459,15 +1459,20 @@ function removeDmRule(rule: string) {
 .hw-badge { color: var(--accent-a); font-weight: 700; }
 /* Canvas fallback danmaku: exactly the video region between the DOM top/bottom insets measured from the real bars. */
 .dm-canvas { position: absolute; z-index: 2; left: 0; right: 0; top: var(--vs-top-inset, 72px); width: 100%; height: calc(100% - var(--vs-top-inset, 72px) - var(--vs-bottom-inset, 104px)); pointer-events: none; }
-/* Floating info strip: hugs the top edge with a gradient scrim instead of taking layout height from the picture. */
-.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px; padding: 6px 14px 10px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); transition: opacity 0.22s ease; }
-.video-stage.idle .vs-top { opacity: 0; pointer-events: none; }
-.video-stage.idle .vs-bottom { opacity: 0; pointer-events: none; }
+/* Floating info strip + transport bar: one shared base for both edges. They are always mounted and only
+   fade opacity while idle; no transform/position/background change and no duplicated .native-live rules,
+   so showing/hiding controls never flashes an older bar style over the live picture. */
+.vs-top, .vs-bottom { transition: opacity 0.18s linear; will-change: opacity; }
+.vs-top { position: absolute; z-index: 5; top: 0; left: 0; right: 0; display: flex; align-items: center; gap: 10px; padding: 6px 14px 10px; background: linear-gradient(to bottom, rgba(3,5,12,0.82), rgba(3,5,12,0.42) 72%, transparent); }
+.video-stage.idle .vs-top, .video-stage.idle .vs-bottom { opacity: 0; pointer-events: none; }
 .video-stage.idle { cursor: none; }
 .video-stage.idle .vs-hit { cursor: none; }
-.glass-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: #fff; background: rgba(255,255,255,0.09); border: 1px solid rgba(255,255,255,0.12); backdrop-filter: blur(16px); transition: background var(--dur-fast); white-space: nowrap; }
-.glass-chip:hover { background: rgba(255,255,255,0.18); }
-.glass-chip.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 40%, transparent); }
+/* Overlay chips sit on top of the transparent native-video WebView. A backdrop blur here re-rasterises the
+   whole transparent surface on every hover/fade and caused the old-style flicker; a slightly stronger
+   translucent fill looks the same over video and costs no extra compositing layer. */
+.glass-chip { display: inline-flex; align-items: center; gap: 6px; height: 32px; padding: 0 13px; border-radius: 99px; font-size: 12.5px; font-weight: 550; color: #fff; background: rgba(12,16,30,0.52); border: 1px solid rgba(255,255,255,0.14); transition: background var(--dur-fast), color var(--dur-fast); white-space: nowrap; }
+.glass-chip:hover { background: rgba(255,255,255,0.20); }
+.glass-chip.on { color: var(--accent-a); border-color: color-mix(in srgb, var(--accent-a) 40%, transparent); background: color-mix(in srgb, var(--accent-a) 14%, rgba(12,16,30,0.52)); }
 .vs-ctl-chip { height: 26px; padding: 0 9px; font-size: 11.5px; }
 /* One compact line keeps the top overlay slim so the native picture gets more vertical room. */
 .vs-title { display: flex; align-items: center; gap: 8px; flex: 0 1 auto; min-width: 120px; max-width: 430px; text-align: left; overflow: hidden; white-space: nowrap; line-height: 20px; }
@@ -1482,7 +1487,7 @@ function removeDmRule(rule: string) {
 .video-stage.has-rail .vs-info { right: 20px; top: 70px; width: 320px; }
 .vs-top-actions { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; justify-content: flex-end; overflow-x: auto; overflow-y: visible; scrollbar-width: none; padding: 0; margin: 0; height: 34px; }
 .vs-top-actions::-webkit-scrollbar { display: none; }
-.vs-action-group { display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 999px; background: rgba(8,12,24,0.52); border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 24px rgba(0,0,0,0.22); backdrop-filter: blur(18px); flex-shrink: 0; }
+.vs-action-group { display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 999px; background: rgba(8,12,24,0.62); border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 24px rgba(0,0,0,0.22); flex-shrink: 0; }
 .vs-action-group .glass-chip { height: 28px; padding: 0 9px; gap: 5px; font-size: 12px; color: rgba(255,255,255,0.82); background: transparent; border-color: transparent; backdrop-filter: none; border-radius: 999px; }
 .vs-action-group .glass-chip:hover { background: rgba(255,255,255,0.13); color: #fff; }
 .vs-action-group .glass-chip.on { color: var(--accent-a); background: color-mix(in srgb, var(--accent-a) 13%, transparent); border-color: transparent; }
@@ -1503,7 +1508,7 @@ function removeDmRule(rule: string) {
 .vs-bigplay { position: absolute; z-index: 4; left: 50%; top: 50%; width: 84px; height: 84px; transform: translate(-50%, -50%); border-radius: 50%; display: grid; place-items: center; color: #050a14; background: linear-gradient(135deg, var(--accent-a), var(--accent-b)); box-shadow: 0 16px 50px -8px color-mix(in srgb, var(--accent-b) 80%, transparent); transition: transform var(--dur-fast) var(--ease-spring); }
 .vs-bigplay:hover { transform: translate(-50%, -50%) scale(1.08); }
 /* Floating transport bar: overlays the bottom edge of the stage with a translucent scrim. */
-.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 10px 16px 4px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); transition: opacity 0.22s ease; }
+.vs-bottom { position: absolute; z-index: 6; left: 0; right: 0; bottom: 0; padding: 10px 16px 4px; background: linear-gradient(to top, rgba(3,5,12,0.88), rgba(3,5,12,0.5) 72%, transparent); }
 .vs-progress { position: relative; height: 14px; display: flex; align-items: center; cursor: pointer; touch-action: none; user-select: none; -webkit-user-select: none; }
 .vs-progress::before { content: ''; position: absolute; left: 0; right: 0; height: 4px; border-radius: 99px; background: rgba(255,255,255,0.18); }
 .vs-progress-fill { position: relative; height: 4px; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); box-shadow: 0 0 12px color-mix(in srgb, var(--accent-b) 60%, transparent); pointer-events: none; }

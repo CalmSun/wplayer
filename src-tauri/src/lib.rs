@@ -940,8 +940,10 @@ fn create_main_window(app: &tauri::App, isolated_data_dir: Option<std::path::Pat
     let mut builder = tauri::WebviewWindowBuilder::new(app, "main", url)
         .title("WPlayer").inner_size(1480.0, 920.0).min_inner_size(1120.0, 700.0).center()
         .decorations(false).shadow(true).resizable(true).visible(true);
-    // Windows: transparent WebView + WS_EX_NOREDIRECTIONBITMAP (no DWM blur) lets the native mpv child sit below
-    // DOM, so top/bottom overlays float over the actual picture. Other platforms keep the opaque window.
+    // Windows: a transparent WebView without a redirection bitmap lets DOM bars float over the picture. The
+    // mpv host is a separate top-level window kept directly behind the main window (see mpv.rs), so the native
+    // picture is composited by DWM normally and shows through the transparent WebView pixels. A WS_CHILD mpv
+    // host under this window would not be composited at all (the v0.2.1 picture-loss bug).
     #[cfg(windows)]
     { builder = builder.transparent(true).no_redirection_bitmap(true); }
     #[cfg(not(windows))]

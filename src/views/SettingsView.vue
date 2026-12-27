@@ -18,11 +18,18 @@ const emit = defineEmits<{ login: [provider: 'netease' | 'bilibili'] }>()
 const info = ref<{ version: string; dataDir: string; platform: string; arch: string } | null>(null)
 const defaultPlayer = ref<import('@/api').DefaultPlayerStatus | null>(null)
 const defaultPlayerBusy = ref(false)
+let defaultPlayerRefresh = 0
 async function loadDefaultPlayer() { if (!isTauri()) return; try { defaultPlayer.value = await api.defaultPlayerStatus() } catch { defaultPlayer.value = null } }
-async function setDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerSetDefault(); player.toast(defaultPlayer.value?.message || '已打开 Windows 默认应用确认页面', defaultPlayer.value?.needsUserConfirm ? 'info' : 'success') } catch (e) { player.toast((e as Error).message || '设置默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
+/** Refresh the status shortly after a one-click action while the user confirms in Windows Settings. */
+function scheduleDefaultPlayerRefresh() {
+  window.clearTimeout(defaultPlayerRefresh)
+  defaultPlayerRefresh = window.setTimeout(() => { void loadDefaultPlayer() }, 1600)
+}
+async function setDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerSetDefault(); player.toast(defaultPlayer.value?.message || '已打开 Windows 默认应用确认页面', defaultPlayer.value?.needsUserConfirm ? 'info' : 'success'); if (defaultPlayer.value?.needsUserConfirm) scheduleDefaultPlayerRefresh() } catch (e) { player.toast((e as Error).message || '设置默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function registerDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerRegister(); player.toast(defaultPlayer.value?.message || '已注册为可选播放器', 'success') } catch (e) { player.toast((e as Error).message || '注册默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function unregisterDefaultPlayer() { if (defaultPlayerBusy.value) return; const cur = defaultPlayer.value; if (cur && cur.defaultAudioCount + cur.defaultVideoCount > 0) { player.toast('当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器，再取消注册', 'info'); return } defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerUnregister(); player.toast('已移除 WPlayer 的默认播放器注册', 'info') } catch (e) { player.toast((e as Error).message || '取消注册失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function openDefaultAppSettings() { try { await api.defaultPlayerOpenSettings() } catch (e) { player.toast((e as Error).message || '无法打开 Windows 默认应用设置', 'error') } }
+const defaultPlayerRemaining = computed(() => { const d = defaultPlayer.value; return d ? Math.max(0, d.audioTotal + d.videoTotal - d.defaultAudioCount - d.defaultVideoCount) : 0 })
 const manualPath = ref('')
 const downloadDir = ref('')
 const cacheDir = ref('')
@@ -147,6 +154,9 @@ function openReleasePage() { const url = updater.info?.url; if (url) void api.op
 const updateTitle = computed(() => { const cur = updater.info?.current || info.value?.version; return `${cur ? '当前版本 v' + cur + ' · ' : ''}${updateStatusTitle(updater.info, updater.checking)}`.trim() })
 const updateNotesLines = computed(() => (updater.info?.notes || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 8))
 onMounted(() => { void loadDefaultPlayer() })
+// When the user switches back from Windows Settings after confirming, refresh the default-player status.
+const onSettingsFocus = () => { if (activeSection.value === 'library') void loadDefaultPlayer() }
+onMounted(() => { window.addEventListener('focus', onSettingsFocus) })
 onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } }
   void loadDirs()
   await loadLyricsStyle()
@@ -154,7 +164,7 @@ onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() 
 })
 onActivated(() => { resetBookmarkConfirm(); void loadLyricsStyle() })
 onActivated(() => { if (activeSection.value === 'library') void loadDefaultPlayer() })
-onBeforeUnmount(() => { resetBookmarkConfirm(); stopLyricsStyleListener?.(); stopLyricsStyleListener = null })
+onBeforeUnmount(() => { resetBookmarkConfirm(); stopLyricsStyleListener?.(); stopLyricsStyleListener = null; window.removeEventListener('focus', onSettingsFocus); window.clearTimeout(defaultPlayerRefresh) })
 async function persistFolders() { if (!isTauri()) return; try { const i = await api.appInfo(); await api.savePrefs({ ...i.prefs, folders: library.folders }) } catch { /* ignore */ } }
 async function addFolder() { const rep = await library.addFolders(); if (rep) player.toast(`扫描完成：新增 ${rep.audioAdded} 首音乐、${rep.videoAdded} 个视频`, 'success') }
 function onManualKeydown(e: KeyboardEvent) {
@@ -273,11 +283,16 @@ async function clearAudioCache() {
               <div class="acct-title">默认音乐与视频播放器</div>
               <div class="muted acct-desc">{{ defaultPlayer?.message || '在 Windows 中把 WPlayer 注册为可选的默认音视频播放器。' }}</div>
               <div v-if="defaultPlayer?.supported" class="dp-meta muted">
+                <div class="dp-stats">
+                  <span class="dp-stat"><b class="mono">{{ defaultPlayer.defaultAudioCount }}/{{ defaultPlayer.audioTotal }}</b> 音频默认</span>
+                  <span class="dp-stat"><b class="mono">{{ defaultPlayer.defaultVideoCount }}/{{ defaultPlayer.videoTotal }}</b> 视频默认</span>
+                  <span class="chip" :class="defaultPlayerRemaining === 0 ? '' : 'amber'">{{ defaultPlayerRemaining === 0 ? '已全部设为默认' : '还需确认 ' + defaultPlayerRemaining + ' 项' }}</span>
+                </div>
                 <span>支持 {{ defaultPlayer.audioTotal }} 种音频扩展与 {{ defaultPlayer.videoTotal }} 种视频扩展（.mp3 .flac .mp4 .mkv 等）</span>
                 <span v-if="defaultPlayer.registered">当前打开命令：<code class="mono">{{ defaultPlayer.exe }}</code></span>
-                <span>已是默认打开方式：音频 {{ defaultPlayer.defaultAudioCount }}/{{ defaultPlayer.audioTotal }} · 视频 {{ defaultPlayer.defaultVideoCount }}/{{ defaultPlayer.videoTotal }}</span>
+                <span v-else-if="defaultPlayer.pointsToCurrent === false">打开命令未指向当前程序，请点击「重新注册 / 更新命令」</span>
               </div>
-              <div class="muted small dp-note">点击「一键设为默认播放器」会自动注册并修正 WPlayer 的 ProgId 与打开命令，再打开 Windows 默认应用中 WPlayer 的专属页面。Windows 10/11 禁止应用静默改写受保护的默认应用哈希，因此首次设置需要在系统页面点击「设为默认」确认；确认后这里会显示已是默认的扩展数量。</div>
+              <div class="muted small dp-note">点击「一键设为默认播放器」会先自动注册并修正 WPlayer 的 ProgId、打开命令与「打开方式」条目，再尝试由系统设置默认；若 Windows 要求确认，会自动打开默认应用中的 WPlayer 专属页面，请点击「设为默认」。Windows 11 禁止应用绕过用户确认改写受保护的默认应用哈希，从系统页面返回后这里会自动刷新结果。</div>
             </div>
             <div class="dp-actions">
               <button class="btn sm primary" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="setDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Sparkles v-else :size="14" /> 一键设为默认播放器</button>
@@ -440,7 +455,7 @@ async function clearAudioCache() {
           <div ref="updateCardRef" class="update-card glass">
             <div class="update-head">
               <div class="grow">
-                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.1' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
+                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.2' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
                 <div class="muted acct-desc">{{ updateStatusDetail(updater.info, updater.checking) }}</div>
                 <div v-if="updater.info?.latest" class="update-meta muted small">
                   <span v-if="updater.info.publishedAt">发布时间：{{ updatePublishedText(updater.info) }}</span>
@@ -581,6 +596,9 @@ async function clearAudioCache() {
 .dp-main { display: flex; flex-direction: column; gap: 5px; }
 .dp-meta { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; line-height: 1.65; }
 .dp-meta code { word-break: break-all; font-size: 11px; }
+.dp-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 2px; }
+.dp-stat { display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 10px; border-radius: 99px; color: var(--text-mid); background: var(--glass-2); border: 1px solid var(--glass-stroke); }
+.dp-stat b { color: var(--text-hi); font-size: 12.5px; }
 .dp-note { line-height: 1.65; }
 .dp-actions { display: flex; flex-wrap: wrap; gap: 8px; }
 .dp-actions .btn { display: inline-flex; align-items: center; gap: 6px; }

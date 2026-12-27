@@ -174,28 +174,28 @@ mod win {
         pub fn CreateWindowExW(ex: u32, class: *const u16, title: *const u16, style: u32, x: i32, y: i32, w: i32, h: i32, parent: isize, menu: isize, inst: isize, param: *mut c_void) -> isize;
         pub fn DestroyWindow(h: isize) -> i32;
         pub fn ShowWindow(h: isize, cmd: i32) -> i32;
-        pub fn MoveWindow(h: isize, x: i32, y: i32, w: i32, h: i32, repaint: i32) -> i32;
         pub fn IsWindow(h: isize) -> i32;
+        pub fn IsWindowVisible(h: isize) -> i32;
+        pub fn IsIconic(h: isize) -> i32;
         pub fn SetWindowPos(h: isize, after: isize, x: i32, y: i32, cx: i32, cy: i32, flags: u32) -> i32;
         pub fn GetClientRect(h: isize, r: *mut RECT) -> i32;
-        pub fn ScreenToClient(h: isize, p: *mut POINT) -> i32;
+        pub fn ClientToScreen(h: isize, p: *mut POINT) -> i32;
         pub fn GetWindowRect(h: isize, r: *mut RECT) -> i32;
+        pub fn GetForegroundWindow() -> isize;
+        pub fn GetWindow(h: isize, cmd: u32) -> isize;
         pub fn SetTimer(h: isize, id: usize, elapse: u32, func: Option<unsafe extern "system" fn(isize, u32, usize, u32)>) -> usize;
         pub fn KillTimer(h: isize, id: usize) -> i32;
     }
     #[repr(C)] pub struct POINT { pub x: i32, pub y: i32 }
-    pub const WS_CHILD: u32 = 0x4000_0000;
-    pub const WS_VISIBLE: u32 = 0x1000_0000;
+    pub const WS_POPUP: u32 = 0x8000_0000;
     pub const WS_CLIPCHILDREN: u32 = 0x0200_0000;
     pub const WS_CLIPSIBLINGS: u32 = 0x0400_0000;
-    pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
+    pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
     pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
-    pub const HWND_TOP: isize = 0;
-    pub const HWND_BOTTOM: isize = 1;
+    pub const SWP_NOSIZE: u32 = 0x0001;
+    pub const SWP_NOMOVE: u32 = 0x0002;
     pub const SWP_NOACTIVATE: u32 = 0x0010;
-    pub const SWP_NOZORDER: u32 = 0x0004;
-    pub const SWP_SHOWWINDOW: u32 = 0x0040;
-    pub const SWP_HIDEWINDOW: u32 = 0x0080;
+    pub const GW_HWNDNEXT: u32 = 2;
     pub static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
     pub static HOST_HWND: AtomicIsize = AtomicIsize::new(0);
     pub static HOST_POS: Mutex<(i32, i32, i32, i32)> = Mutex::new((0, 0, 0, 0));
@@ -203,34 +203,43 @@ mod win {
     pub static HOST_SHOWN: AtomicBool = AtomicBool::new(false);
     /// Video aspect ratio (width / height) reported by the engine; 0 means unknown.
     pub static HOST_ASPECT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-    /// 30 Hz sync timer owned by the Win32 message loop: keeps the native video rectangle glued to
-    /// the placeholder while the user scrolls, resizes or switches stage.
+    /// 30 Hz sync timer owned by the Win32 message loop: keeps the native video window glued directly
+    /// below the transparent main window while it is on screen, without touching it on idle ticks.
     pub unsafe extern "system" fn sync_timer(_hwnd: isize, _msg: u32, _id: usize, _time: u32) {
         let host = HOST_HWND.load(Ordering::Relaxed);
+        let main = MAIN_HWND.load(Ordering::Relaxed);
         if host == 0 || IsWindow(host) == 0 { return; }
-        let visible = HOST_VISIBLE.load(Ordering::Relaxed);
-        if !visible {
-            if HOST_SHOWN.load(Ordering::Relaxed) { ShowWindow(host, 0); HOST_SHOWN.store(false, Ordering::Relaxed); }
-            return;
-        }
+        let hide = || {
+            if HOST_SHOWN.swap(false, Ordering::Relaxed) { ShowWindow(host, 0); }
+        };
+        let main_ok = main != 0 && IsWindow(main) != 0 && IsWindowVisible(main) != 0 && IsIconic(main) == 0;
+        if !HOST_VISIBLE.load(Ordering::Relaxed) || !main_ok { hide(); return; }
         let (x, y, w, h) = *HOST_POS.lock().unwrap();
-        if w < 8 || h < 8 {
-            if HOST_SHOWN.load(Ordering::Relaxed) { ShowWindow(host, 0); HOST_SHOWN.store(false, Ordering::Relaxed); }
-            return;
-        }
-        // mpv fills its host using panscan/keepaspect; do not re-crop the host rectangle here.
+        if w < 8 || h < 8 { hide(); return; }
+        // HOST_POS is in physical pixels relative to the main window's client area (the WebView viewport).
+        let mut pt = POINT { x, y };
+        if ClientToScreen(main, &mut pt) == 0 { hide(); return; }
+        let (sx, sy) = (pt.x, pt.y);
+        let was_shown = HOST_SHOWN.load(Ordering::Relaxed);
         let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetWindowRect(host, &mut cr);
-        let cur_w = cr.right - cr.left; let cur_h = cr.bottom - cr.top;
-        let cur_x = cr.left; let cur_y = cr.top;
-        let was_shown = HOST_SHOWN.load(Ordering::Relaxed);
-        // Keep the native host behind the transparent WebView (HWND_BOTTOM). Reposition only on geometry change and never
-        // call SWP_SHOWWINDOW every 30 Hz tick: that re-raised the host and caused picture loss/flicker.
-        if !was_shown || cur_w != w || cur_h != h || cur_x != x || cur_y != y {
-            let _ = SetWindowPos(host, if was_shown { 0 } else { HWND_BOTTOM }, x, y, w, h, SWP_NOACTIVATE | (if was_shown { SWP_NOZORDER } else { 0 }));
+        let moved = cr.left != sx || cr.top != sy || (cr.right - cr.left) != w || (cr.bottom - cr.top) != h;
+        let directly_below_main = GetWindow(main, GW_HWNDNEXT) == host;
+        if !was_shown {
+            // SW_SHOWNOACTIVATE (4) shows the video window without stealing focus from the WebView, then
+            // it is inserted directly BELOW the transparent main window in z-order. DWM composites the
+            // main window's transparent WebView pixels over it, so DOM bars float above the real picture.
+            ShowWindow(host, 4);
+            HOST_SHOWN.store(true, Ordering::Relaxed);
+            let _ = SetWindowPos(host, main, sx, sy, w, h, SWP_NOACTIVATE);
+        } else if moved {
+            let _ = SetWindowPos(host, main, sx, sy, w, h, SWP_NOACTIVATE);
+        } else if !directly_below_main {
+            // Activating the main window from the taskbar/Alt+Tab raises all owned tool windows together,
+            // which can push the mpv window above the WebView (the picture then hides the controls).
+            // Re-insert it directly below the main window; SWP_NOMOVE|SWP_NOSIZE keeps it cheap.
+            let _ = SetWindowPos(host, main, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
         }
-        // SW_SHOWNOACTIVATE (4) shows the child without stealing focus from the WebView.
-        if !was_shown { ShowWindow(host, 4); HOST_SHOWN.store(true, Ordering::Relaxed); }
     }
 }
 
@@ -292,11 +301,15 @@ fn ensure_host() -> isize {
     if main == 0 || unsafe { win::IsWindow(main) } == 0 { eprintln!("[wplayer-mpv] main window handle unavailable"); return 0; }
     let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
     let title: Vec<u16> = "WPlayerMpvHost\0".encode_utf16().collect();
-    let h = unsafe { win::CreateWindowExW(win::WS_EX_TRANSPARENT | win::WS_EX_NOACTIVATE, class.as_ptr(), title.as_ptr(), win::WS_CHILD | win::WS_CLIPCHILDREN | win::WS_CLIPSIBLINGS, 0, 0, 16, 16, main, 0, 0, std::ptr::null_mut()) };
+    // A normal top-level popup (not a WS_CHILD of the transparent WebView): mpv renders into a real DWM
+    // redirection surface. The sync timer keeps it directly below the main window, so the transparent
+    // WebView pixels composite over the live video. Tool window + no-activate keeps it off the taskbar
+    // and prevents it from stealing keyboard focus from the WebView.
+    let h = unsafe { win::CreateWindowExW(win::WS_EX_TOOLWINDOW | win::WS_EX_NOACTIVATE, class.as_ptr(), title.as_ptr(), win::WS_POPUP | win::WS_CLIPCHILDREN | win::WS_CLIPSIBLINGS, 0, 0, 16, 16, 0, 0, 0, std::ptr::null_mut()) };
     if h == 0 { eprintln!("[wplayer-mpv] CreateWindowExW failed"); return 0; }
     win::HOST_HWND.store(h, Ordering::SeqCst);
     unsafe { win::SetTimer(main, 0x5750, 33, Some(win::sync_timer)); }
-    eprintln!("[wplayer-mpv] host child window created");
+    eprintln!("[wplayer-mpv] host window created");
     h
 }
 

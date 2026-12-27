@@ -332,9 +332,11 @@ impl MpvEngine {
         set_opt("hwdec", "auto-safe"); set_opt("vo", "gpu-next"); set_opt("gpu-api", "d3d11");
         // Bilibili 126 streams are HEVC Main10 profile 8 with HLG/BT.2020 and Dolby Vision RPU.
         // Without a tone-mapping chain gpu-next renders them as dark/washed-out SDR. Respect the display's
-        // HDR capability via target-colorspace-hint and apply a colour-preserving HDR->SDR mapping otherwise;
-        // hdr-compute-peak follows scene brightness. Local SDR files are unaffected.
-        set_opt("target-colorspace-hint", "yes"); set_opt("tone-mapping", "bt.2446a"); set_opt("hdr-compute-peak", "yes");
+        // HDR capability via target-colorspace-hint and apply a colour-preserving HDR->SDR mapping otherwise.
+        // Keep the peak static (hdr-compute-peak=no): per-scene/per-frame peak detection makes the whole
+        // picture visibly pulse between bright and dim while scenes or moving highlights change. SDR files
+        // are unaffected because the mapping chain only runs for HDR/BT.2020 sources.
+        set_opt("target-colorspace-hint", "yes"); set_opt("tone-mapping", "bt.2446a"); set_opt("hdr-compute-peak", "no");
         // Overlay video stage: fill the full native rectangle proportionally (cover), cropping any excess edge instead of letterboxing.
         set_opt("panscan", "1.0"); set_opt("keepaspect", "yes");
         set_opt("keep-open", "yes"); set_opt("force-window", "yes"); set_opt("sub-auto", "fuzzy"); set_opt("sub-codepage", "utf8");

@@ -27,7 +27,7 @@ export interface ScanReport { audioAdded: number; videoAdded: number; removed: n
 export interface DefaultPlayerStatus {
   supported: boolean; platform: string; exe: string; registered: boolean; pointsToCurrent: boolean;
   audioExts: string[]; videoExts: string[]; audioTotal: number; videoTotal: number;
-  defaultAudioCount: number; defaultVideoCount: number; registeredApps: boolean; needsUserConfirm?: boolean; pendingConfirm?: boolean; message: string;
+  defaultAudioCount: number; defaultVideoCount: number; registeredApps: boolean; needsUserConfirm?: boolean; pendingConfirm?: boolean; pendingAudioExts?: string[]; pendingVideoExts?: string[]; allDefault?: boolean; message: string;
 }
 export interface OpenedMedia { tracks: Track[]; videos: VideoItem[] }
 export interface AudioStatus { state: 'idle' | 'loading' | 'playing' | 'paused' | 'stopped' | 'ended' | 'error'; positionMs: number; durationMs: number; volume: number; trackId?: string | null }

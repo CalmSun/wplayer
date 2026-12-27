@@ -3,6 +3,15 @@
 
 /* Transparent native video stage: the mpv child window sits behind the WebView, so only the stage area is transparent while DOM overlays float above the picture. */
 html.native-video-stage, html.native-video-stage body, html.native-video-stage #app { background: transparent !important; }
+/* Fullscreen video: Chromium's default :fullscreen element and ::backdrop paint opaque black. On the
+   transparent native stage that black backdrop hides the live mpv surface whenever DOM fullscreen is
+   entered (the engine keeps decoding but the screen goes black). Keep both layers transparent for
+   the native stage only; the DOM <video> fallback keeps its opaque #03040a stage. */
+html.native-video-stage .video-stage:fullscreen,
+html.native-video-stage .video-stage:-webkit-full-screen { background: transparent !important; color-scheme: normal; }
+html.native-video-stage .video-stage:fullscreen::backdrop,
+html.native-video-stage .video-stage:-webkit-full-screen::backdrop { background: transparent !important; }
+html.native-video-stage .video-stage::backdrop { background: transparent !important; }
 html.native-video-stage .app-shell.is-video, html.native-video-stage .app-shell.is-video .app-main, html.native-video-stage .app-shell.is-video .app-body { background: transparent !important; }
 html.native-video-stage .app-shell.is-video .aurora-bg, html.native-video-stage .app-shell.is-video .aurora-noise { display: none !important; }
 html.native-video-stage .app-shell.is-video .vs-backdrop { display: none; }

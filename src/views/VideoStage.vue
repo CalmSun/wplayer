@@ -22,6 +22,7 @@ import { clampVideoRate, readPersistedVideoRate } from '@/lib/videoRate'
 import { isPlainEnterSubmit } from '@/lib/replySubmit'
 import { isTextEntryTarget, videoStageEscapeAction } from '@/lib/modalKeys'
 import { nextAutoPlayRecommendation, readBiliAutoPlay, writeBiliAutoPlay } from '@/lib/biliAutoPlay'
+import { isFloatingVideoPanel, measureStageRegion, nativeBoundsForStage, shouldHideNativeVideoForOverlay } from '@/lib/videoStage'
 
 const player = usePlayerStore()
 const nav = useNavStore()
@@ -233,15 +234,18 @@ function saveDmOptions() { try { localStorage.setItem('wplayer.danmakuOpts', JSO
 function applyDmOptions() { renderer?.setOptions(dmOpts.value); saveDmOptions(); queueDanmakuPush() }
 
 // Full-screen modals/drawers cover the native mpv child window (WebView cannot paint over it); only those use the snapshot fallback.
-// Non-modal controls (recommendations, quality, rate, danmaku settings, chapters, captions, favorites) stay live by shrinking
-// the native video rectangle to leave a right-hand rail for the panel, instead of hiding the video behind a frozen PNG.
-// In fullscreen the comments drawer is a live right rail beside the native picture, so it must not hide
+// Non-modal controls (recommendations, quality, rate, danmaku settings, chapters, captions, favorites, coin)
+// are translucent DOM popovers floating over the live picture. They never shrink, resize or change the
+// native video rectangle, so the playing picture keeps its exact size and aspect ratio while any panel is open.
+// In fullscreen the comments drawer is a live right drawer beside the native picture, so it must not hide
 // the mpv surface (and thereby trigger the freeze-frame PNG). Outside fullscreen it stays a blocking modal.
 const commentsFullscreenRail = ref(false)
 function syncCommentsFullscreenRail() { commentsFullscreenRail.value = !!document.fullscreenElement && !!nav.commentsOpen }
-const blockingOverlayOpen = computed(() => !!((nav.commentsOpen && !commentsFullscreenRail.value) || nav.loginOpen || nav.queueOpen || nav.paletteOpen || player.eqOpen || showPages.value))
-const railPanelOpen = computed(() => !!(descOpen.value || favOpen.value || qualityOpen.value || dmSettingsOpen.value || rateOpen.value || chaptersOpen.value || heatOpen.value || subOpen.value || commentsFullscreenRail.value))
-const overlayOpen = computed(() => !!(blockingOverlayOpen.value || railPanelOpen.value || coinOpen.value))
+const blockingOverlayOpen = computed(() => shouldHideNativeVideoForOverlay({ commentsOpen: nav.commentsOpen, commentsFullscreenRail: commentsFullscreenRail.value, loginOpen: nav.loginOpen, queueOpen: nav.queueOpen, paletteOpen: nav.paletteOpen, eqOpen: player.eqOpen, pagesOpen: showPages.value }))
+// Kept for template/class semantics only: `has-rail` marks that a floating panel is open, it no longer
+// reserves a rail or touches mpv bounds.
+const railPanelOpen = computed(() => !!(descOpen.value || favOpen.value || qualityOpen.value || dmSettingsOpen.value || rateOpen.value || chaptersOpen.value || heatOpen.value || subOpen.value || coinOpen.value || commentsFullscreenRail.value))
+const overlayOpen = computed(() => !!(blockingOverlayOpen.value || railPanelOpen.value))
 const railTop = ref(116)
 const current = computed(() => player.current)
 const isBili = computed(() => current.value?.source === 'bilibili')
@@ -589,19 +593,15 @@ function playRelated(v: any) { void player.playItem(v) }
 function shareVideo() { const c = current.value; if (!c) return; const url = c.webUrl ?? ''; if (url) { navigator.clipboard?.writeText(url).catch(() => {}); player.toast('已复制视频链接', 'success') } }
 
 // ── Native libmpv surface sync ─────────────────────────────────────────
-/** CSS-pixel rectangle of the video between the real DOM chrome (title/actions on top, progress bar and controls at the bottom). */
+/** CSS-pixel rectangle of the native video surface. Always the full stage: the translucent top/bottom
+ *  bars and every control popover float above the picture, so opening or closing any of them never
+ *  changes the native bounds or the picture's aspect ratio. */
 function measureVideoRegion(): { x: number; y: number; w: number; h: number; topInset: number; bottomInset: number; stageLeft: number; stageTop: number; stageW: number; stageH: number } | null {
   const el = wrap.value
   if (!el) return null
   const r = el.getBoundingClientRect()
-  if (r.width < 16 || r.height < 16) return null
-  // True overlay layout: the native video fills the whole stage, while the translucent top/bottom bars float
-  // above it. Keep an optional right rail only for live non-modal panels; controls remain hit-testable.
-  const railWidth = commentsFullscreenRail.value ? 440 : 356
-  const rail = railPanelOpen.value ? Math.min(railWidth, Math.max(0, r.width - 520)) : 0
   railTop.value = Math.round(r.top + 62)
-  const w = Math.max(1, r.width - rail), h = Math.max(1, r.height)
-  return { x: r.left, y: r.top, w, h, topInset: 0, bottomInset: 0, stageLeft: r.left, stageTop: r.top, stageW: r.width, stageH: r.height }
+  return measureStageRegion(r)
 }
 function syncMpvBounds() {
   if (!player.mpvActive) {
@@ -620,7 +620,8 @@ function syncMpvBounds() {
   snapshotBox.value = { left: geo.x - geo.stageLeft, top: geo.y - geo.stageTop, width: geo.w, height: geo.h }
   if (wanted) {
     snapshotShown.value = false; snapshotSrc.value = ''
-    void api.mpvSetBounds(Math.round(geo.x * dpr), Math.round(geo.y * dpr), Math.round(geo.w * dpr), Math.round(geo.h * dpr), true).catch(() => {})
+    const b = nativeBoundsForStage({ left: geo.x, top: geo.y, width: geo.w, height: geo.h }, dpr)
+    void api.mpvSetBounds(b.x, b.y, b.w, b.h, true).catch(() => {})
   } else {
     // Hide the native child immediately (it would cover DOM popovers/controls), then show a freeze-frame of the current picture instead of a black hole.
     void api.mpvSetBounds(0, 0, 0, 0, false).catch(() => {})
@@ -1480,11 +1481,15 @@ function removeDmRule(rule: string) {
 .vs-name { font-size: 14px; font-weight: 700; margin-top: 0; text-shadow: 0 2px 10px rgba(0,0,0,0.7); line-height: 20px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
 .vs-owner { font-size: 11.5px; color: rgba(255,255,255,0.66); margin-top: 0; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 0 1 auto; }
 .vs-ended-tag { font-size: 11px; color: var(--accent-a); margin-top: 0; font-weight: 600; flex-shrink: 0; }
-/* Non-modal control panels live in a dedicated right rail; the native mpv window shrinks to the left region and keeps playing. */
-.video-stage.has-rail .pop-panel { position: fixed; right: 20px; top: var(--vs-rail-top, 116px); bottom: auto; width: 340px; min-width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); z-index: 40; border: 1px solid rgba(255,255,255,0.14); background: rgba(12,16,30,0.94); box-shadow: 0 22px 60px rgba(0,0,0,0.55); }
-.video-stage.has-rail .vs-chapters { position: fixed; right: 20px; left: auto; top: var(--vs-rail-top, 116px); width: 340px; min-width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); z-index: 40; background: rgba(12,16,30,0.94); border: 1px solid rgba(255,255,255,0.14); }
-.video-stage.has-rail .vs-heat-panel { position: fixed; right: 20px; top: var(--vs-rail-top, 116px); width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); overflow-y: auto; z-index: 40; margin-top: 0; background: rgba(12,16,30,0.94); border: 1px solid rgba(255,255,255,0.14); }
-.video-stage.has-rail .vs-info { right: 20px; top: 70px; width: 320px; }
+/* Floating control panels: translucent glass cards anchored to the right edge above the video, never a layout rail.
+   They paint over the transparent WebView, so the native mpv picture behind them stays live and keeps
+   its full size and aspect ratio. z-index 40+ keeps them above both bars and the fullscreen backdrop. */
+.video-stage.has-rail .pop-panel { position: fixed; right: 20px; top: var(--vs-rail-top, 116px); bottom: auto; width: 340px; min-width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); z-index: 40; border: 1px solid rgba(255,255,255,0.16); background: rgba(12,16,30,0.86); box-shadow: 0 24px 70px rgba(0,0,0,0.55), 0 2px 12px rgba(0,0,0,0.35); }
+.video-stage.has-rail .pop-panel.narrow { width: auto; min-width: 150px; max-width: 260px; }
+.video-stage.has-rail .vs-chapters { position: fixed; right: 20px; left: auto; top: var(--vs-rail-top, 116px); width: 340px; min-width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); z-index: 40; background: rgba(12,16,30,0.86); border: 1px solid rgba(255,255,255,0.16); box-shadow: 0 24px 70px rgba(0,0,0,0.55), 0 2px 12px rgba(0,0,0,0.35); }
+.video-stage.has-rail .vs-heat-panel { position: fixed; right: 20px; top: var(--vs-rail-top, 116px); width: 340px; max-width: 340px; max-height: calc(100vh - var(--vs-rail-top, 116px) - 120px); overflow-y: auto; z-index: 40; margin-top: 0; background: rgba(12,16,30,0.86); border: 1px solid rgba(255,255,255,0.16); box-shadow: 0 24px 70px rgba(0,0,0,0.55), 0 2px 12px rgba(0,0,0,0.35); }
+.video-stage.has-rail .vs-info { right: 20px; top: 70px; width: 320px; z-index: 41; background: rgba(12,16,30,0.88); }
+.video-stage.has-rail .coin-pop { z-index: 42; background: rgba(12,16,30,0.9); }
 .vs-top-actions { display: flex; align-items: center; gap: 8px; flex: 1 1 auto; min-width: 0; flex-wrap: nowrap; justify-content: flex-end; overflow-x: auto; overflow-y: visible; scrollbar-width: none; padding: 0; margin: 0; height: 34px; }
 .vs-top-actions::-webkit-scrollbar { display: none; }
 .vs-action-group { display: flex; align-items: center; gap: 2px; padding: 2px; border-radius: 999px; background: rgba(8,12,24,0.62); border: 1px solid rgba(255,255,255,0.09); box-shadow: 0 8px 24px rgba(0,0,0,0.22); flex-shrink: 0; }

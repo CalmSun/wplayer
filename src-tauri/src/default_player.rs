@@ -65,6 +65,11 @@ pub struct DefaultPlayerStatus {
     pub needs_user_confirm: bool,
     /// True when Windows still requires the user to confirm in Default Apps (not all extensions are WPlayer).
     pub pending_confirm: bool,
+    /// Extensions that are still not handled by this WPlayer executable (shown in the Settings card).
+    pub pending_audio_exts: Vec<String>,
+    pub pending_video_exts: Vec<String>,
+    /// True only when every supported audio and video extension resolves to this WPlayer executable.
+    pub all_default: bool,
     pub message: String,
 }
 
@@ -189,12 +194,15 @@ pub fn build_status() -> DefaultPlayerStatus {
     };
     let audio_defaults = AUDIO_EXTS.iter().filter(|e| is_default(e)).count();
     let video_defaults = VIDEO_EXTS.iter().filter(|e| is_default(e)).count();
+    let pending_audio_exts: Vec<String> = AUDIO_EXTS.iter().filter(|e| !is_default(e)).map(|e| format!(".{e}")).collect();
+    let pending_video_exts: Vec<String> = VIDEO_EXTS.iter().filter(|e| !is_default(e)).map(|e| format!(".{e}")).collect();
     let total = AUDIO_EXTS.len() + VIDEO_EXTS.len();
+    let all_default = pending_audio_exts.is_empty() && pending_video_exts.is_empty();
     let supported = cfg!(target_os = "windows");
     let message = if !supported { "默认播放器注册目前仅支持 Windows。".to_string() }
         else if !registered { "尚未注册为默认播放器。点击「一键设为默认播放器」，WPlayer 会完成注册并打开系统确认页面。".to_string() }
-        else if !points { "WPlayer 的打开命令缺失或指向其他可执行文件，请点击「重新注册 / 更新命令」修正。".to_string() }
-        else if audio_defaults + video_defaults >= total { format!("WPlayer 已是 {audio_defaults} 种音频与 {video_defaults} 种视频扩展的默认打开方式。") }
+        else if !points { format!("WPlayer 的打开命令缺失或未指向当前程序（{exe_str}），请点击「重新注册 / 更新命令」修正。") }
+        else if all_default { format!("WPlayer 已是 {audio_defaults} 种音频与 {video_defaults} 种视频扩展的默认打开方式。") }
         else if audio_defaults + video_defaults > 0 { format!("当前已有 {audio_defaults} 种音频与 {video_defaults} 种视频扩展由 WPlayer 默认打开；点击「一键设为默认播放器」可设置其余格式。") }
         else { "WPlayer 已完成默认应用注册；点击「一键设为默认播放器」尝试设置，若系统需要确认会自动打开 Windows 默认应用页面。".to_string() };
     DefaultPlayerStatus {
@@ -204,7 +212,7 @@ pub fn build_status() -> DefaultPlayerStatus {
         audio_total: AUDIO_EXTS.len(), video_total: VIDEO_EXTS.len(),
         default_audio_count: audio_defaults, default_video_count: video_defaults,
         registered_apps: regapps, needs_user_confirm: false, message,
-        pending_confirm: audio_defaults + video_defaults < total,
+        pending_confirm: !all_default, pending_audio_exts, pending_video_exts, all_default,
     }
 }
 
@@ -296,18 +304,21 @@ pub fn register_default_player() -> Result<DefaultPlayerStatus, String> {
     #[cfg(not(windows))] { Err("默认播放器注册目前仅支持 Windows".into()) }
 }
 
-/// Best-effort legacy Windows API call. On Windows 10/11 the user must confirm in Settings;
+/// Best-effort legacy Windows API calls. On Windows 10/11 the user must confirm in Settings;
 /// failures are intentionally ignored so the caller can fall back to the system UI.
 #[cfg(windows)]
-fn try_set_os_defaults() -> usize {
+fn try_set_os_defaults() -> (usize, bool) {
     use windows::core::PCWSTR;
     use windows::Win32::System::Com::{CoCreateInstance, CoInitializeEx, COINIT_APARTMENTTHREADED, CLSCTX_INPROC_SERVER};
     use windows::Win32::UI::Shell::{ApplicationAssociationRegistration, IApplicationAssociationRegistration, AT_FILEEXTENSION};
     let initialized = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok() };
     let mut applied = 0usize;
+    let mut all_ok = false;
     unsafe {
         if let Ok(reg) = CoCreateInstance::<_, IApplicationAssociationRegistration>(&ApplicationAssociationRegistration, None, CLSCTX_INPROC_SERVER) {
             let app_w: Vec<u16> = "WPlayer".encode_utf16().chain(std::iter::once(0)).collect();
+            // Try the single all-formats request first (one prompt instead of one per extension on older Windows).
+            if reg.SetAppAsDefaultAll(PCWSTR(app_w.as_ptr())).is_ok() { all_ok = true; }
             for ext in AUDIO_EXTS.iter().chain(VIDEO_EXTS.iter()) {
                 let ext_w: Vec<u16> = format!(".{ext}").encode_utf16().chain(std::iter::once(0)).collect();
                 if reg.SetAppAsDefault(PCWSTR(app_w.as_ptr()), PCWSTR(ext_w.as_ptr()), AT_FILEEXTENSION).is_ok() { applied += 1; }
@@ -315,7 +326,7 @@ fn try_set_os_defaults() -> usize {
         }
     }
     if initialized { unsafe { windows::Win32::System::Com::CoUninitialize(); } }
-    applied
+    (applied, all_ok)
 }
 
 /// One-click action: register WPlayer, try the legacy association API where available, and if
@@ -335,13 +346,22 @@ pub fn set_default_player() -> Result<DefaultPlayerStatus, String> {
             }
             status = build_status();
             let done = status.default_audio_count + status.default_video_count;
-            if done < total {
-                launch_default_apps_settings()?;
-                status.needs_user_confirm = true;
-                status.pending_confirm = true;
-                status.message = format!(
-                    "已完成 WPlayer 默认播放器注册，已有 {done}/{total} 个格式由 WPlayer 默认打开；其余格式已打开 Windows 默认应用页面，请点击「设为默认」确认（Windows 11 不允许应用绕过用户确认）。"
-                );
+            if !status.all_default {
+                // Open WPlayer's own Default Apps page. If launching Settings fails, surface the real error
+                // but keep the completed registration and the pending list in the status so the user can retry.
+                match launch_default_apps_settings() {
+                    Ok(()) => {
+                        status.needs_user_confirm = true;
+                        status.message = format!(
+                            "已完成 WPlayer 默认播放器注册，已有 {done}/{total} 个格式由 WPlayer 默认打开；其余格式已打开 Windows 默认应用页面，请点击「设为默认」确认（Windows 11 不允许应用绕过用户确认）。"
+                        );
+                    }
+                    Err(e) => {
+                        status.message = format!(
+                            "WPlayer 默认播放器注册已完成（{done}/{total} 个格式已默认），但无法自动打开 Windows 默认应用页面：{e}。请点击「打开 Windows 默认应用设置」手动选择 WPlayer。"
+                        );
+                    }
+                }
             } else {
                 status.message = format!("已将 WPlayer 设为 {} 种音频与 {} 种视频扩展的默认打开方式。", status.default_audio_count, status.default_video_count);
             }
@@ -450,7 +470,9 @@ mod tests {
         let root = format!("Software\\WPlayerTest\\dp-test-{}", std::process::id());
         std::env::set_var("WPLAYER_ASSOC_TEST_ROOT", &root);
         let before = build_status();
-        assert!(!before.registered); assert!(!before.registered_apps); assert!(before.pending_confirm);
+        assert!(!before.registered); assert!(!before.registered_apps); assert!(before.pending_confirm); assert!(!before.all_default);
+        assert_eq!(before.pending_audio_exts.len() + before.pending_video_exts.len(), before.audio_total + before.video_total);
+        assert!(before.pending_audio_exts.iter().all(|e| e.starts_with('.')) && before.pending_video_exts.contains(&".mp4".to_string()));
         let reg = register_default_player().expect("register in test root");
         assert!(reg.registered); assert!(reg.points_to_current, "command should point to test exe: {}", reg.exe); assert!(reg.registered_apps);
         assert_eq!(reg.audio_total, AUDIO_EXTS.len()); assert_eq!(reg.video_total, VIDEO_EXTS.len());
@@ -474,6 +496,8 @@ mod tests {
         // One-click in the isolated test root registers only and never opens Settings or touches real defaults.
         let one = set_default_player().expect("one-click in test root");
         assert!(one.registered); assert!(!one.needs_user_confirm); assert!(!one.pending_confirm || one.points_to_current);
+        assert_eq!(one.all_default, !one.pending_confirm);
+        assert_eq!(one.pending_audio_exts.len() + one.pending_video_exts.len(), one.audio_total + one.video_total - one.default_audio_count - one.default_video_count);
         let un = unregister_default_player().expect("unregister in test root");
         assert!(!un.registered); assert!(!un.registered_apps);
         assert!(read_command().is_none());

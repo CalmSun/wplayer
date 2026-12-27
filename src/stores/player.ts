@@ -604,10 +604,13 @@ export const usePlayerStore = defineStore('player', {
       // Repair stale/unknown persisted values so the UI, the stored preference and mpv agree on the frame-pacing mode.
       if (storedSync !== sync) { try { localStorage.setItem(VIDEO_SYNC_STORAGE_KEY, sync) } catch { /* ignore */ } }
       await this.applyNativeSync(sync)
-      // Apply HDR/Dolby Vision processing for every native video; harmless for SDR sources.
+      // HDR/Dolby Vision processing for native HDR/HLG sources (SDR sources bypass the tone-mapping
+      // chain). The peak stays fixed instead of being re-detected per frame: hdr-compute-peak=yes made
+      // whole scenes brighten/dim as highlights moved, so it is explicitly disabled here as well as at
+      // engine startup so a previously saved/runtime value can never re-enable the pulsing.
+      await api.mpvSetOption('hdr-compute-peak', 'no').catch(() => {})
       await api.mpvSetOption('target-colorspace-hint', 'yes').catch(() => {})
       await api.mpvSetOption('tone-mapping', 'bt.2446a').catch(() => {})
-      await api.mpvSetOption('hdr-compute-peak', 'yes').catch(() => {})
       await api.mpvSetOption('panscan', '1.0').catch(() => {})
     },
     /** Shared decode-pref application: capture the current edit token; if a newer user choice exists before the delayed native success replies, re-assert the newest saved mode; never roll the visible preference back over a newer choice. */

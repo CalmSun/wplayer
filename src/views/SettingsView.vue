@@ -20,16 +20,31 @@ const defaultPlayer = ref<import('@/api').DefaultPlayerStatus | null>(null)
 const defaultPlayerBusy = ref(false)
 let defaultPlayerRefresh = 0
 async function loadDefaultPlayer() { if (!isTauri()) return; try { defaultPlayer.value = await api.defaultPlayerStatus() } catch { defaultPlayer.value = null } }
-/** Refresh the status shortly after a one-click action while the user confirms in Windows Settings. */
+/** Refresh the status after a one-click action while the user confirms in Windows Settings.
+ *  Windows applies the new choices asynchronously, so poll a few times and also refresh on focus. */
+let defaultPlayerPoll = 0
 function scheduleDefaultPlayerRefresh() {
-  window.clearTimeout(defaultPlayerRefresh)
-  defaultPlayerRefresh = window.setTimeout(() => { void loadDefaultPlayer() }, 1600)
+  window.clearTimeout(defaultPlayerRefresh); window.clearTimeout(defaultPlayerPoll)
+  const poll = (left: number) => {
+    defaultPlayerPoll = window.setTimeout(async () => {
+      await loadDefaultPlayer()
+      const d = defaultPlayer.value
+      if (d && d.pendingConfirm && left > 1) poll(left - 1)
+      else if (!d || !d.pendingConfirm) player.toast(d?.allDefault ? 'WPlayer 已设为全部音视频格式的默认播放器' : '已刷新默认播放器状态', d?.allDefault ? 'success' : 'info')
+    }, 1800)
+  }
+  poll(5)
 }
 async function setDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerSetDefault(); player.toast(defaultPlayer.value?.message || '已打开 Windows 默认应用确认页面', defaultPlayer.value?.needsUserConfirm ? 'info' : 'success'); if (defaultPlayer.value?.needsUserConfirm) scheduleDefaultPlayerRefresh() } catch (e) { player.toast((e as Error).message || '设置默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function registerDefaultPlayer() { if (defaultPlayerBusy.value) return; defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerRegister(); player.toast(defaultPlayer.value?.message || '已注册为可选播放器', 'success') } catch (e) { player.toast((e as Error).message || '注册默认播放器失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function unregisterDefaultPlayer() { if (defaultPlayerBusy.value) return; const cur = defaultPlayer.value; if (cur && cur.defaultAudioCount + cur.defaultVideoCount > 0) { player.toast('当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器，再取消注册', 'info'); return } defaultPlayerBusy.value = true; try { defaultPlayer.value = await api.defaultPlayerUnregister(); player.toast('已移除 WPlayer 的默认播放器注册', 'info') } catch (e) { player.toast((e as Error).message || '取消注册失败', 'error') } finally { defaultPlayerBusy.value = false } }
 async function openDefaultAppSettings() { try { await api.defaultPlayerOpenSettings() } catch (e) { player.toast((e as Error).message || '无法打开 Windows 默认应用设置', 'error') } }
 const defaultPlayerRemaining = computed(() => { const d = defaultPlayer.value; return d ? Math.max(0, d.audioTotal + d.videoTotal - d.defaultAudioCount - d.defaultVideoCount) : 0 })
+const defaultPlayerTotal = computed(() => { const d = defaultPlayer.value; return d ? d.audioTotal + d.videoTotal : 0 })
+const defaultPlayerDone = computed(() => { const d = defaultPlayer.value; return d ? Math.min(defaultPlayerTotal.value, d.defaultAudioCount + d.defaultVideoCount) : 0 })
+const defaultPlayerPercent = computed(() => defaultPlayerTotal.value > 0 ? Math.round((defaultPlayerDone.value / defaultPlayerTotal.value) * 100) : 0)
+const defaultPlayerPendingAudio = computed(() => defaultPlayer.value?.pendingAudioExts ?? [])
+const defaultPlayerPendingVideo = computed(() => defaultPlayer.value?.pendingVideoExts ?? [])
 const manualPath = ref('')
 const downloadDir = ref('')
 const cacheDir = ref('')
@@ -155,7 +170,7 @@ const updateTitle = computed(() => { const cur = updater.info?.current || info.v
 const updateNotesLines = computed(() => (updater.info?.notes || '').split(/\r?\n/).map(x => x.trim()).filter(Boolean).slice(0, 8))
 onMounted(() => { void loadDefaultPlayer() })
 // When the user switches back from Windows Settings after confirming, refresh the default-player status.
-const onSettingsFocus = () => { if (activeSection.value === 'library') void loadDefaultPlayer() }
+const onSettingsFocus = () => { if (activeSection.value === 'library') { void loadDefaultPlayer(); window.clearTimeout(defaultPlayerRefresh); defaultPlayerRefresh = window.setTimeout(() => { void loadDefaultPlayer() }, 900) } }
 onMounted(() => { window.addEventListener('focus', onSettingsFocus) })
 onMounted(async () => { if (isTauri()) { try { info.value = await api.appInfo() } catch { /* ignore */ } }
   void loadDirs()
@@ -286,16 +301,20 @@ async function clearAudioCache() {
                 <div class="dp-stats">
                   <span class="dp-stat"><b class="mono">{{ defaultPlayer.defaultAudioCount }}/{{ defaultPlayer.audioTotal }}</b> 音频默认</span>
                   <span class="dp-stat"><b class="mono">{{ defaultPlayer.defaultVideoCount }}/{{ defaultPlayer.videoTotal }}</b> 视频默认</span>
+                  <span class="dp-stat"><b class="mono">{{ defaultPlayerDone }}/{{ defaultPlayerTotal }}</b> 总进度</span>
                   <span class="chip" :class="defaultPlayerRemaining === 0 ? '' : 'amber'">{{ defaultPlayerRemaining === 0 ? '已全部设为默认' : '还需确认 ' + defaultPlayerRemaining + ' 项' }}</span>
                 </div>
+                <div class="dp-progress" role="progressbar" :aria-valuemin="0" :aria-valuemax="defaultPlayerTotal" :aria-valuenow="defaultPlayerDone" :aria-label="'默认播放器设置进度 ' + defaultPlayerPercent + '%'"><div class="dp-progress-fill" :style="{ width: defaultPlayerPercent + '%' }"></div></div>
                 <span>支持 {{ defaultPlayer.audioTotal }} 种音频扩展与 {{ defaultPlayer.videoTotal }} 种视频扩展（.mp3 .flac .mp4 .mkv 等）</span>
+                <span v-if="defaultPlayerPendingAudio.length" class="dp-pending">待确认音频：<code class="mono">{{ defaultPlayerPendingAudio.join(' ') }}</code></span>
+                <span v-if="defaultPlayerPendingVideo.length" class="dp-pending">待确认视频：<code class="mono">{{ defaultPlayerPendingVideo.join(' ') }}</code></span>
                 <span v-if="defaultPlayer.registered">当前打开命令：<code class="mono">{{ defaultPlayer.exe }}</code></span>
                 <span v-else-if="defaultPlayer.pointsToCurrent === false">打开命令未指向当前程序，请点击「重新注册 / 更新命令」</span>
               </div>
               <div class="muted small dp-note">点击「一键设为默认播放器」会先自动注册并修正 WPlayer 的 ProgId、打开命令与「打开方式」条目，再尝试由系统设置默认；若 Windows 要求确认，会自动打开默认应用中的 WPlayer 专属页面，请点击「设为默认」。Windows 11 禁止应用绕过用户确认改写受保护的默认应用哈希，从系统页面返回后这里会自动刷新结果。</div>
             </div>
             <div class="dp-actions">
-              <button class="btn sm primary" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="setDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Sparkles v-else :size="14" /> 一键设为默认播放器</button>
+              <button class="btn sm primary" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="setDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Sparkles v-else :size="14" /> {{ defaultPlayerRemaining === 0 && defaultPlayer?.registered ? '已全部设为默认 · 重新校验' : (defaultPlayerRemaining < defaultPlayerTotal ? '继续设为默认播放器' : '一键设为默认播放器') }}</button>
               <button class="btn sm" :disabled="defaultPlayerBusy || !defaultPlayer?.supported" @click="registerDefaultPlayer"><LoaderCircle v-if="defaultPlayerBusy" :size="14" class="spin" /><Save v-else :size="14" /> {{ defaultPlayer?.registered ? '重新注册 / 更新命令' : '注册为可选播放器' }}</button>
               <button class="btn sm" :disabled="!defaultPlayer?.supported" @click="openDefaultAppSettings"><ExternalLink :size="14" /> 打开 Windows 默认应用设置</button>
               <button v-if="defaultPlayer?.registered" class="btn sm" :disabled="defaultPlayerBusy || (defaultPlayer.defaultAudioCount + defaultPlayer.defaultVideoCount > 0)" :title="(defaultPlayer.defaultAudioCount + defaultPlayer.defaultVideoCount > 0) ? '当前仍被 Windows 用作默认打开方式，请先在默认应用设置中改为其他播放器' : '移除 WPlayer 的可选播放器注册'" @click="unregisterDefaultPlayer"><Trash2 :size="14" /> 取消注册</button>
@@ -455,7 +474,7 @@ async function clearAudioCache() {
           <div ref="updateCardRef" class="update-card glass">
             <div class="update-head">
               <div class="grow">
-                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.2' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
+                <div class="acct-title">当前版本 v{{ info?.version ?? updater.info?.current ?? '0.2.3' }}<span v-if="updater.info?.latest" class="update-latest">· 发布站最新 v{{ updater.info.latest }}</span></div>
                 <div class="muted acct-desc">{{ updateStatusDetail(updater.info, updater.checking) }}</div>
                 <div v-if="updater.info?.latest" class="update-meta muted small">
                   <span v-if="updater.info.publishedAt">发布时间：{{ updatePublishedText(updater.info) }}</span>
@@ -597,6 +616,9 @@ async function clearAudioCache() {
 .dp-meta { display: flex; flex-direction: column; gap: 3px; font-size: 11.5px; line-height: 1.65; }
 .dp-meta code { word-break: break-all; font-size: 11px; }
 .dp-stats { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 2px; }
+.dp-progress { height: 8px; border-radius: 99px; background: rgba(255,255,255,0.08); border: 1px solid var(--glass-stroke); overflow: hidden; }
+.dp-progress-fill { height: 100%; border-radius: 99px; background: linear-gradient(90deg, var(--accent-a), var(--accent-b)); transition: width 0.35s var(--ease-out); }
+.dp-pending code { word-break: break-word; }
 .dp-stat { display: inline-flex; align-items: baseline; gap: 5px; padding: 3px 10px; border-radius: 99px; color: var(--text-mid); background: var(--glass-2); border: 1px solid var(--glass-stroke); }
 .dp-stat b { color: var(--text-hi); font-size: 12.5px; }
 .dp-note { line-height: 1.65; }
